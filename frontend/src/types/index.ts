@@ -196,12 +196,12 @@ export interface SemanticFact {
   id: string;
   subject: string;
   predicate: string;
-  object: string;
+  object: string | null;
   confidence: number;
   source_provenance: string;
   data_classification: DataClassification;
-  verified: boolean;
-  is_inferred: boolean;
+  is_verified: boolean;
+  conflict_status: string;
   created_at: string;
 }
 
@@ -209,7 +209,7 @@ export interface ProceduralMemoryItem {
   id: string;
   name: string;
   description: string;
-  status: 'draft' | 'pending_approval' | 'approved' | 'deprecated';
+  lifecycle_status: 'draft' | 'reviewed' | 'approved' | 'active' | 'retired';
   version: string;
   created_at: string;
 }

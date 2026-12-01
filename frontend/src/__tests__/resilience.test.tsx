@@ -461,8 +461,8 @@ describe('UI Resilience & Safe Degradation', () => {
           confidence: 0.95,
           source_provenance: 'direct_observation',
           data_classification: 'INTERNAL',
-          verified: true,
-          is_inferred: false,
+          is_verified: true,
+          conflict_status: 'confirmed',
           created_at: new Date().toISOString(),
         },
       ];
