@@ -1,0 +1,374 @@
+/* ==========================================================================
+   PICO Design Tokens — Foundation
+   Centralized design tokens for consistent visual language
+   ========================================================================== */
+
+/* ==========================================================================
+   Color Primitives — Raw color values
+   ========================================================================== */
+:root {
+  /* --color-primitive-<name>: <hex>; */
+  /* Neutral grays */
+  --color-neutral-50:  #f8fafc;
+  --color-neutral-100: #f1f5f9;
+  --color-neutral-200: #e2e8f0;
+  --color-neutral-300: #cbd5e1;
+  --color-neutral-400: #94a3b8;
+  --color-neutral-500: #64748b;
+  --color-neutral-600: #475569;
+  --color-neutral-700: #334155;
+  --color-neutral-800: #1e293b;
+  --color-neutral-900: #0f172a;
+  --color-neutral-950: #020617;
+
+  /* Primary - Indigo/Violet (PICO brand) */
+  --color-primary-50:  #eef2ff;
+  --color-primary-100: #e0e7ff;
+  --color-primary-200: #c7d2fe;
+  --color-primary-300: #a5b4fc;
+  --color-primary-400: #818cf8;
+  --color-primary-500: #6366f1;
+  --color-primary-600: #4f46e5;
+  --color-primary-700: #4338ca;
+  --color-primary-800: #3730a3;
+  --color-primary-900: #312e81;
+  --color-primary-950: #1e1b4b;
+
+  /* Success - Emerald */
+  --color-success-50:  #ecfdf5;
+  --color-success-100: #d1fae5;
+  --color-success-200: #a7f3d0;
+  --color-success-300: #6ee7b7;
+  --color-success-400: #34d399;
+  --color-success-500: #22c55e;
+  --color-success-600: #16a34a;
+  --color-success-700: #15803d;
+  --color-success-800: #166534;
+  --color-success-900: #14532d;
+
+  /* Warning - Amber */
+  --color-warning-50:  #fffbeb;
+  --color-warning-100: #fef3c7;
+  --color-warning-200: #fde68a;
+  --color-warning-300: #fcd34d;
+  --color-warning-400: #fbbf24;
+  --color-warning-500: #f59e0b;
+  --color-warning-600: #d97706;
+  --color-warning-700: #b45309;
+  --color-warning-800: #92400e;
+  --color-warning-900: #78350f;
+
+  /* Danger - Red */
+  --color-danger-50:  #fef2f2;
+  --color-danger-100: #fee2e2;
+  --color-danger-200: #fecaca;
+  --color-danger-300: #fca5a5;
+  --color-danger-400: #f87171;
+  --color-danger-500: #ef4444;
+  --color-danger-600: #dc2626;
+  --color-danger-700: #b91c1c;
+  --color-danger-800: #991b1b;
+  --color-danger-900: #7f1d1d;
+
+  /* Info - Cyan/Sky */
+  --color-info-50:  #ecfeff;
+  --color-info-100: #cffafe;
+  --color-info-200: #a5f3fc;
+  --color-info-300: #67e8f9;
+  --color-info-400: #22d3ee;
+  --color-info-500: #06b6d4;
+  --color-info-600: #0891b2;
+  --color-info-700: #0e7490;
+  --color-info-800: #155e75;
+  --color-info-900: #164e63;
+
+  /* Classification */
+  --color-class-public:    #22d3ee;
+  --color-class-internal:  #3b82f6;
+  --color-class-sensitive: #f59e0b;
+  --color-class-secret:    #ef4444;
+
+  /* Classification Subtle */
+  --color-class-public-subtle:    rgba(34, 211, 238, 0.12);
+  --color-class-internal-subtle:  rgba(59, 130, 246, 0.12);
+  --color-class-sensitive-subtle: rgba(245, 158, 11, 0.12);
+  --color-class-secret-subtle:    rgba(239, 68, 68, 0.12);
+
+  /* Semantic Subtle */
+  --color-success-subtle: rgba(34, 197, 94, 0.12);
+  --color-warning-subtle: rgba(245, 158, 11, 0.12);
+  --color-danger-subtle:  rgba(239, 68, 68, 0.12);
+  --color-info-subtle:    rgba(6, 182, 212, 0.12);
+  --color-primary-subtle:  rgba(99, 102, 241, 0.12);
+  --color-danger-subtle:  rgba(239, 68, 68, 0.12);
+  --color-warning-subtle: rgba(245, 158, 11, 0.12);
+  --color-info-subtle:    rgba(6, 182, 212, 0.12);
+
+  /* Status Dots */
+  --color-status-healthy:  #22c55e;
+  --color-status-degraded: #f59e0b;
+  --color-status-failed:   #ef4444;
+  --color-status-unknown:  #64748b;
+
+/* ==========================================================================
+   Typography Tokens
+   ========================================================================== */
+--font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+--font-mono:   ui-monospace, SFMono-Regular, 'Consolas', 'Liberation Mono', Menlo, monospace;
+--font-display: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+
+--font-weight-normal:   400;
+--font-weight-medium:   500;
+--font-weight-semibold: 600;
+--font-weight-bold:     700;
+
+--font-size-xs:  0.75rem;    /* 12px */
+--font-size-sm:  0.875rem;   /* 14px */
+--font-size-base: 1rem;      /* 16px */
+--font-size-lg:  1.125rem;   /* 18px */
+--font-size-xl:  1.25rem;    /* 20px */
+--font-size-2xl: 1.5rem;     /* 24px */
+--font-size-3xl: 1.875rem;   /* 30px */
+--font-size-4xl: 2.25rem;    /* 36px */
+
+--font-weight-normal:   400;
+--font-weight-medium:   500;
+--font-weight-semibold: 600;
+--font-weight-bold:     700;
+
+--line-height-tight:   1.25;
+--line-height-normal:  1.5;
+--line-height-relaxed: 1.75;
+
+/* ==========================================================================
+   Spacing Tokens (4px base grid)
+   ========================================================================== */
+--space-0: 0;
+--space-1: 0.25rem;   /* 4px */
+--space-2: 0.5rem;    /* 8px */
+--space-3: 0.75rem;   /* 12px */
+--space-4: 1rem;      /* 16px */
+--space-5: 1.25rem;   /* 20px */
+--space-6: 1.5rem;    /* 24px */
+--space-8: 2rem;      /* 32px */
+--space-10: 2.5rem;   /* 40px */
+--space-12: 3rem;     /* 48px */
+--space-16: 4rem;     /* 64px */
+
+/* ==========================================================================
+   Border Radius
+   ========================================================================== */
+--radius-sm:  4px;
+--radius-md:  6px;
+--radius-lg:  8px;
+--radius-xl:  12px;
+--radius-2xl: 16px;
+--radius-full: 9999px;
+
+/* ==========================================================================
+   Shadows — Restrained, depth through layering
+   ========================================================================== */
+--shadow-sm:   0 1px 2px rgba(0, 0, 0, 0.4);
+--shadow-md:   0 4px 6px -1px rgba(0, 0, 0, 0.5), 0 2px 4px -2px rgba(0, 0, 0, 0.4);
+--shadow-lg:   0 10px 15px -3px rgba(0, 0, 0, 0.5), 0 4px 6px -4px rgba(0, 0, 0, 0.4);
+--shadow-xl:   0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 4px 6px -6px rgba(0, 0, 0, 0.3);
+--shadow-inner: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+
+/* ==========================================================================
+   Breakpoints
+   ========================================================================== */
+--breakpoint-sm:  640px;
+--breakpoint-md:  768px;
+--breakpoint-lg:  1024px;
+--breakpoint-xl:  1280px;
+--breakpoint-2xl: 1536px;
+
+/* ==========================================================================
+   Z-Index Scale
+   ========================================================================== */
+--z-index-dropdown:   100;
+--z-index-sticky:     200;
+--z-index-modal:      300;
+--z-index-popover:    400;
+--z-index-tooltip:    500;
+--z-index-toast:      600;
+--z-index-overlay:    700;
+
+/* ==========================================================================
+   Motion Tokens — Durations, Easings, Delays
+   ========================================================================== */
+/* Durations */
+--duration-instant:  0ms;
+--duration-fast:     100ms;
+--duration-fast-plus: 150ms;
+--duration-normal:   200ms;
+--duration-normal-plus: 250ms;
+--duration-slow:     300ms;
+--duration-slow-plus: 350ms;
+--duration-slower:   500ms;
+--duration-slowest:  700ms;
+
+/* Easings — Material-inspired, natural feel */
+--ease-linear:       linear;
+--ease-in:           cubic-bezier(0.4, 0, 1, 1);
+--ease-out:          cubic-bezier(0, 0, 0.2, 1);
+--ease-in-out:       cubic-bezier(0.4, 0, 0.2, 1);
+--ease-out-quart:    cubic-bezier(0.25, 1, 0.5, 1);
+--ease-out-expo:     cubic-bezier(0.19, 1, 0.22, 1);
+--ease-out-back:     cubic-bezier(0.34, 1.56, 0.64, 1);
+--ease-in-out-back:  cubic-bezier(0.68, -0.55, 0.27, 1.55);
+--ease-spring:       cubic-bezier(0.34, 1.56, 0.64, 1);
+--ease-spring-gentle: cubic-bezier(0.25, 1, 0.5, 1);
+
+/* Delay Steps */
+--delay-step-1: 0ms;
+--delay-step-2: 50ms;
+--delay-step-3: 100ms;
+--delay-step-4: 150ms;
+--delay-step-5: 200ms;
+
+/* ==========================================================================
+   Motion Tokens — Component-specific
+   ========================================================================== */
+/* Entrance/Exit */
+--motion-duration-enter:  var(--duration-normal-plus);
+--motion-duration-exit:   var(--duration-fast-plus);
+--motion-ease-enter:      var(--ease-out-quart);
+--motion-ease-exit:       var(--ease-in);
+
+/* Hover/Tap Feedback */
+--motion-duration-tap:    var(--duration-fast);
+--motion-duration-hover:  var(--duration-fast-plus);
+--motion-ease-tap:        var(--ease-out);
+--motion-ease-hover:      var(--ease-out-quart);
+
+/* Panel/Modal */
+--motion-duration-panel-enter: var(--duration-normal-plus);
+--motion-duration-panel-exit:  var(--duration-fast-plus);
+--motion-ease-panel-enter:     var(--ease-out-quart);
+--motion-ease-panel-exit:      var(--ease-in);
+
+/* Toast/Toast */
+--motion-duration-toast-enter: var(--duration-normal);
+--motion-duration-toast-exit:  var(--duration-fast-plus);
+--motion-ease-toast-enter:     var(--ease-out-quart);
+--motion-ease-toast-exit:      var(--ease-in);
+
+/* Stagger */
+--stagger-delay: 50ms;
+--stagger-delay-lg: 100ms;
+
+/* Loading/Spinner */
+--motion-duration-spin: 1000ms;
+--motion-ease-spin: linear;
+
+/* Pulse */
+--motion-duration-pulse: 1500ms;
+--motion-ease-pulse: ease-in-out;
+
+/* ==========================================================================
+   Border Radius
+   ========================================================================== */
+--radius-sm:  4px;
+--radius-md:  6px;
+--radius-lg:  8px;
+--radius-xl:  12px;
+--radius-2xl: 16px;
+--radius-full: 9999px;
+
+/* ==========================================================================
+   Shadows — Restrained, depth through layering
+   ========================================================================== */
+--shadow-sm:   0 1px 2px rgba(0, 0, 0, 0.4);
+--shadow-md:   0 4px 6px -1px rgba(0, 0, 0, 0.5), 0 2px 4px -2px rgba(0, 0, 0, 0.4);
+--shadow-lg:   0 10px 15px -3px rgba(0, 0, 0, 0.5), 0 4px 6px -4px rgba(0, 0, 0, 0.4);
+--shadow-xl:   0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 4px 6px -6px rgba(0, 0, 0, 0.3);
+--shadow-inner: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+
+/* ==========================================================================
+   Breakpoints
+   ========================================================================== */
+--breakpoint-sm:  640px;
+--breakpoint-md:  768px;
+--breakpoint-lg:  1024px;
+--breakpoint-xl:  1280px;
+--breakpoint-2xl: 1536px;
+
+/* ==========================================================================
+   Z-Index Scale
+   ========================================================================== */
+--z-index-dropdown:   100;
+--z-index-sticky:     200;
+--z-index-modal:      300;
+--z-index-popover:    400;
+--z-index-tooltip:    500;
+--z-index-toast:      600;
+--z-index-overlay:    700;
+
+/* ==========================================================================
+   Reduced Motion Support
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Motion-safe animations — only run when user hasn't reduced motion */
+@media (prefers-reduced-motion: no-preference) {
+  .motion-safe {
+    animation-duration: var(--motion-duration-enter);
+    transition-duration: var(--motion-duration-enter);
+  }
+}
+
+/* ==========================================================================
+   Semantic Color Tokens — Context-aware color assignments
+   ========================================================================== */
+/* Background hierarchy */
+--color-bg-canvas:       #080a0f;
+--color-bg-surface:      #0f1320;
+--color-bg-surface-elevated: #161c2e;
+--color-bg-surface-hover:    #1e283f;
+--color-bg-surface-active:   #26324f;
+
+/* Borders */
+--color-border-subtle:   #1c2333;
+--color-border-default:  #2d3750;
+--color-border-strong:   #44506a;
+--color-border-focus:    #7c8df0;
+
+/* Text */
+--color-text-primary:   #f1f5f9;
+--color-text-secondary: #a1a8b8;
+--color-text-muted:     #717a8c;
+--color-text-inverse:   #080a0f;
+
+/* Primary brand */
+--color-primary:        #6366f1;
+--color-primary-hover:  #4f46e5;
+--color-primary-active: #4338ca;
+--color-primary-subtle: rgba(99, 102, 241, 0.12);
+--color-primary-text:   #c7c2fe;
+
+/* Semantic */
+--color-success:  #22c55e;
+--color-warning:  #f59e0b;
+--color-danger:   #ef4444;
+--color-info:     #06b6d4;
+
+/* Classification */
+--color-class-public:    #22d3ee;
+--color-class-internal:  #3b82f6;
+--color-class-sensitive: #f59e0b;
+--color-class-secret:    #ef4444;
+
+/* Status Dots */
+--color-status-healthy:  #22c55e;
+--color-status-degraded: #f59e0b;
+--color-status-failed:   #ef4444;
+--color-status-unknown:  #64748b;
+}
