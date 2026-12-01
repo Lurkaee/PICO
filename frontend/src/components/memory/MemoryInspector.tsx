@@ -320,7 +320,7 @@ export const MemoryInspector: React.FC = () => {
                         <span>•</span>
                         <span>Confidence: {(fact.confidence * 100).toFixed(0)}%</span>
                         <span>•</span>
-                        {fact.conflict_status === 'ambiguous' ? (
+                        {fact.conflict_status === 'conflicted' ? (
                           <span style={{ color: 'var(--warning)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                             <Info style={{ width: 12, height: 12 }} /> Inferred Hypothesis
                           </span>

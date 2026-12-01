@@ -64,7 +64,7 @@ describe('MemoryInspector Component', () => {
         source_provenance: 'file_edit_inference',
         data_classification: 'INTERNAL',
         is_verified: false,
-        conflict_status: 'ambiguous',
+        conflict_status: 'conflicted',
         created_at: '2026-10-22T08:05:00Z',
       },
     ]);
