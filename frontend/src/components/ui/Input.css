@@ -1,0 +1,121 @@
+/* ==========================================================================
+   Input Component Styles
+   ========================================================================== */
+
+.input-wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+}
+
+.input-label {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--text-secondary);
+}
+
+.input-required {
+  color: var(--danger);
+  margin-left: var(--space-1);
+}
+
+.input-inner {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.input {
+  width: 100%;
+  font-family: var(--font-family);
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.input:focus {
+  border-color: var(--border-focus);
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(124, 141, 240, 0.2);
+}
+
+.input::placeholder {
+  color: var(--text-muted);
+}
+
+.input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.input-error {
+  border-color: var(--danger);
+}
+
+.input-error:focus {
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.2);
+}
+
+.input-icon {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.input-icon svg {
+  width: 1em;
+  height: 1em;
+}
+
+.input-icon-left {
+  left: var(--space-3);
+}
+
+.input-icon-right {
+  right: var(--space-3);
+}
+
+.input-sm {
+  padding: var(--space-1) var(--space-3) var(--space-1) var(--space-8);
+  font-size: var(--text-xs);
+  min-height: 28px;
+}
+
+.input-sm .input-icon-left {
+  left: var(--space-2);
+}
+
+.input-md {
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-10);
+  font-size: var(--text-sm);
+  min-height: 36px;
+}
+
+.input-lg {
+  padding: var(--space-3) var(--space-4) var(--space-3) var(--space-12);
+  font-size: var(--text-base);
+  min-height: 44px;
+}
+
+.input-helper-text {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.input-error-text {
+  font-size: var(--text-xs);
+  color: var(--danger);
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .input {
+    transition: none !important;
+  }
+}

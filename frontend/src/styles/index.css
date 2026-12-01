@@ -3,6 +3,7 @@
 
 @import './design-tokens.css';
 @import './motion-primitives.css';
+@import './components.css';
 @import './operational-workspaces.css';
 
 :root {
