@@ -12,7 +12,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { api } from '../../api/client';
-import { ProceduralMemoryItem, SemanticFact, WorkingMemoryItem } from '../../types';
+import { ProceduralMemoryItem, SemanticFact, WorkingMemoryItem, MemoryStatusResponse } from '../../types';
 import { useConnectivity } from '../../context/ConnectivityContext';
 
 type MemoryTab = 'semantic' | 'working' | 'procedural' | 'status';
@@ -51,7 +51,7 @@ export const MemoryInspector: React.FC = () => {
   const [semanticFacts, setSemanticFacts] = useState<SemanticFact[]>([]);
   const [workingItems, setWorkingItems] = useState<WorkingMemoryItem[]>([]);
   const [procedures, setProcedures] = useState<ProceduralMemoryItem[]>([]);
-  const [memoryStatus, setMemoryStatus] = useState<Record<string, unknown> | null>(null);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatusResponse | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(false);

@@ -241,6 +241,11 @@ export interface SystemHealth {
   timestamp: string;
 }
 
+export interface MemoryStatusResponse {
+  working_memory_active_items: number;
+  episodic_memory_total_events: number;
+}
+
 export interface SynthesizedStepDetail {
   step_key: string;
   capability_id: string;
