@@ -183,7 +183,7 @@ export const Skeleton = React.forwardRef<HTMLDivElement, SkeletonProps>(
     };
 
     return (
-      <div ref={ref} className={`skeleton ${className}`} aria-hidden="true">
+      <div ref={ref} className={`skeleton ${className}`} aria-hidden="true" data-testid="skeleton">
         {variant === 'circular' && (
           <div className="skeleton-circle" style={baseStyles} />
         )}
