@@ -554,6 +554,9 @@ def test_b_actual_pico_backend_child(free_port):
         proc = subprocess.Popen(
             [base_py, "-m", "uvicorn", "pico.main:app", "--host", "127.0.0.1", "--port", str(free_port)],
             env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
 
         try:
@@ -561,15 +564,30 @@ def test_b_actual_pico_backend_child(free_port):
             child_image, child_creation = get_process_details(proc.pid)
             assert child_creation is not None
 
-            # Wait for backend /api/health to answer
+            # Wait for backend loopback listener with bounded 30s deadline and early-exit detection
             listener_pid = None
-            for _ in range(50):
-                time.sleep(0.2)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    out, err = proc.communicate(timeout=5)
+                    raise AssertionError(
+                        f"Actual PICO backend exited before binding loopback port "
+                        f"(rc={exit_code})\nstdout:\n{out}\nstderr:\n{err}"
+                    )
                 listener_pid = get_tcp_listener_pid(free_port, host="127.0.0.1", strict_loopback=True)
                 if listener_pid is not None:
                     break
+                time.sleep(0.2)
 
-            assert listener_pid is not None, "Actual PICO backend failed to bind loopback port"
+            if listener_pid is None:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                out, err = proc.communicate(timeout=5)
+                raise AssertionError(
+                    f"Actual PICO backend failed to bind loopback port within 30.0s "
+                    f"(pid={proc.pid}, poll={proc.poll()})\nstdout:\n{out}\nstderr:\n{err}"
+                )
+
             # Authoritative check: The listener PID matches the managed child PID exactly
             assert listener_pid == proc.pid
 

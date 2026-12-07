@@ -70,7 +70,8 @@ CORE_FORBIDDEN_DIR_NAMES = frozenset(
         "bench_reports",
     }
 )
-PYTHON_FORBIDDEN_DIR_NAMES = CORE_FORBIDDEN_DIR_NAMES - frozenset({"tests", "logs"})
+PYTHON_FORBIDDEN_DIR_NAMES = CORE_FORBIDDEN_DIR_NAMES - frozenset({"tests"})
+_ALLOWED_PYTHON_LOGS_PREFIX = ("lib", "site-packages", "opentelemetry", "logs")
 
 
 def sha256_file(path: Path) -> str:
@@ -290,8 +291,21 @@ def verify_payload_hygiene(core_dir: Path, python_dir: Path) -> tuple[int, int, 
     ):
         for item in root.rglob("*"):
             rel = item.relative_to(root)
-            parts_lower = {part.lower() for part in rel.parts}
-            if parts_lower & forbidden_dirs:
+            parts_lower = [part.lower() for part in rel.parts]
+            has_forbidden_dir = False
+            for idx, part_lower in enumerate(parts_lower):
+                if part_lower not in forbidden_dirs:
+                    continue
+                if (
+                    label == "python"
+                    and part_lower == "logs"
+                    and idx == 3
+                    and tuple(parts_lower[:4]) == _ALLOWED_PYTHON_LOGS_PREFIX
+                ):
+                    continue
+                has_forbidden_dir = True
+                break
+            if has_forbidden_dir:
                 violations.append(f"{label}/{rel.as_posix()} (forbidden directory)")
                 continue
             if item.is_file():
@@ -308,10 +322,7 @@ def verify_payload_hygiene(core_dir: Path, python_dir: Path) -> tuple[int, int, 
                 else:
                     python_files += 1
 
-    # Explicitly confirm pytest / standalone tests package was not installed into site-packages,
-    # and reject any top-level runtime logs/ directory under python/
-    if (python_dir / "logs").exists():
-        violations.append("python/logs (forbidden directory)")
+    # Explicitly confirm pytest / standalone tests package was not installed into site-packages
     site_packages = python_dir / "Lib" / "site-packages"
     for forbidden_pkg in ("pytest", "tests"):
         if (site_packages / forbidden_pkg).exists():
