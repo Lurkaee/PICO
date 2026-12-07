@@ -1,0 +1,274 @@
+"""Local CPU-only OCR extraction for P11.5 Desktop Perception (zero disk persistence, zero VRAM)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+import subprocess
+import sys
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+from pico.core.config import settings
+from pico.core.errors import ValidationError
+
+_WINRT_OCR_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$bytes = $null
+$msIn = $null
+$ras = $null
+$writer = $null
+$decoder = $null
+$sbmp = $null
+try {
+    $inStream = [Console]::OpenStandardInput()
+    $msIn = New-Object System.IO.MemoryStream
+    $inStream.CopyTo($msIn)
+    $bytes = $msIn.ToArray()
+    if ($null -eq $bytes -or $bytes.Length -eq 0) {
+        throw 'Empty image payload'
+    }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    function Await-WinRt($WinRtTask, $ResultType) {
+        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        $netTask.Result
+    }
+
+    $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    $writer = New-Object Windows.Storage.Streams.DataWriter($ras)
+    $writer.WriteBytes($bytes)
+    Await-WinRt ($writer.StoreAsync()) ([uint32]) | Out-Null
+    $ras.Seek(0)
+    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $sbmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if ($null -eq $ocr) {
+        throw 'Windows.Media.Ocr.OcrEngine unavailable for current user profile languages'
+    }
+    $res = Await-WinRt ($ocr.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
+    $out = @{ text = $res.Text; lang = $ocr.RecognizerLanguage.LanguageTag }
+    $out | ConvertTo-Json -Compress
+} finally {
+    if ($null -ne $bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
+    if ($null -ne $sbmp) { $sbmp.Dispose() }
+    if ($null -ne $writer) { $writer.Dispose() }
+    if ($null -ne $ras) { $ras.Dispose() }
+    if ($null -ne $msIn) { $msIn.Dispose() }
+}
+"""
+
+
+@dataclass
+class OcrResult:
+    """Structured result from local OCR extraction.
+
+    confidence is None and confidence_available is False whenever the underlying
+    OCR runtime (such as Windows.Media.Ocr.OcrResult) does not emit a calibrated
+    confidence score. Unknown confidence is never fabricated as 0.0 or a constant.
+    """
+
+    text: str
+    engine_name: str
+    available: bool
+    confidence: float | None = None
+    confidence_available: bool = False
+    truncated: bool = False
+    error: str | None = None
+
+
+def validate_image_payload_bytes(
+    image_bytes: bytes | bytearray,
+    image_format: str = "bmp",
+    max_bytes: int | None = None,
+    max_dimension: int | None = None,
+) -> tuple[int, int]:
+    """Validate image payload size, header signature, and dimensions without disk writes."""
+    limit_bytes = max_bytes or settings.VISION_MAX_IMAGE_BYTES
+    limit_dim = max_dimension or settings.VISION_MAX_DIMENSION
+
+    if not image_bytes:
+        raise ValidationError("Image payload is empty.")
+    if len(image_bytes) > limit_bytes:
+        raise ValidationError(
+            f"Image size ({len(image_bytes)} bytes) exceeds limit of {limit_bytes} bytes."
+        )
+
+    fmt = (image_format or "").strip().lower()
+    raw = bytes(image_bytes[:64])
+
+    if fmt == "bmp" or raw.startswith(b"BM"):
+        if len(image_bytes) < 26 or not raw.startswith(b"BM"):
+            raise ValidationError("Malformed BMP image header.")
+        width, height = struct.unpack("<ii", image_bytes[18:26])
+        height = abs(height)
+    elif fmt == "png" or raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(image_bytes) < 24 or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValidationError("Malformed PNG image header.")
+        width, height = struct.unpack(">II", image_bytes[16:24])
+    elif fmt in ("jpg", "jpeg") or raw.startswith(b"\xff\xd8"):
+        if len(image_bytes) < 12 or not raw.startswith(b"\xff\xd8"):
+            raise ValidationError("Malformed JPEG image header.")
+        width, height = _parse_jpeg_dimensions(image_bytes)
+    else:
+        raise ValidationError(f"Unsupported or malformed image payload format: '{image_format}'.")
+
+    if width <= 0 or height <= 0:
+        raise ValidationError(f"Invalid image dimensions: {width}x{height}.")
+    if width > limit_dim or height > limit_dim:
+        raise ValidationError(
+            f"Image dimensions ({width}x{height}) exceed maximum allowed {limit_dim}px."
+        )
+    return width, height
+
+
+def _parse_jpeg_dimensions(data: bytes | bytearray) -> tuple[int, int]:
+    idx = 2
+    data_len = len(data)
+    while idx < data_len - 8:
+        if data[idx] == 0xFF:
+            marker = data[idx + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                h, w = struct.unpack(">HH", data[idx + 5 : idx + 9])
+                return w, h
+            if marker in (0xD8, 0xD9, 0x00):
+                idx += 2
+                continue
+            length = struct.unpack(">H", data[idx + 2 : idx + 4])[0]
+            if length < 2:
+                break
+            idx += 2 + length
+        else:
+            idx += 1
+    raise ValidationError("Malformed JPEG image: SOF dimension marker not found.")
+
+
+class BaseDesktopOcrEngine(ABC):
+    """Abstract interface for local CPU-only OCR engines."""
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return True if local OCR runtime is available."""
+
+    @abstractmethod
+    def get_engine_name(self) -> str:
+        """Return human-readable OCR engine identifier."""
+
+    @abstractmethod
+    def extract_text(
+        self,
+        image_bytes: bytes | bytearray,
+        image_format: str = "bmp",
+        max_chars: int = 4096,
+    ) -> OcrResult:
+        """Extract visible text from an in-memory image buffer."""
+
+
+class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
+    """Local CPU OCR using Windows 11 built-in Windows.Media.Ocr.OcrEngine via binary stdin pipe.
+
+    Transports raw image bytes over binary stdin without Python Base64 string copies,
+    zero disk writes, zero external wheels, zero model downloads, and zero GPU VRAM.
+    """
+
+    def __init__(self, timeout_seconds: float = 10.0) -> None:
+        self.timeout_seconds = timeout_seconds
+
+    def is_available(self) -> bool:
+        return sys.platform == "win32" and shutil.which("powershell") is not None
+
+    def get_engine_name(self) -> str:
+        return "windows_winrt_ocr"
+
+    def extract_text(
+        self,
+        image_bytes: bytes | bytearray,
+        image_format: str = "bmp",
+        max_chars: int = 4096,
+    ) -> OcrResult:
+        validate_image_payload_bytes(image_bytes, image_format=image_format)
+
+        if not self.is_available():
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error="Windows WinRT OCR runtime is unavailable on this host.",
+            )
+
+        proc = subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _WINRT_OCR_SCRIPT,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(memoryview(image_bytes))
+            proc.stdin.close()
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=self.timeout_seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error="Local WinRT OCR timed out.",
+            )
+
+        if proc.returncode != 0:
+            err = (stderr_bytes or stdout_bytes or b"WinRT OCR invocation failed").decode(
+                "utf-8", errors="replace"
+            ).strip()
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error=err[:300],
+            )
+
+        try:
+            parsed = json.loads(stdout_bytes.decode("utf-8", errors="replace").strip() or "{}")
+            raw_text = str(parsed.get("text") or "").strip()
+        except Exception as exc:
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error=f"Malformed OCR output: {exc}",
+            )
+
+        truncated = len(raw_text) > max_chars
+        bounded_text = raw_text[:max_chars] if truncated else raw_text
+        return OcrResult(
+            text=bounded_text,
+            engine_name=self.get_engine_name(),
+            available=True,
+            confidence=None,  # Windows.Media.Ocr.OcrResult does not provide a calibrated confidence score
+            confidence_available=False,
+            truncated=truncated,
+        )

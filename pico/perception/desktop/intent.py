@@ -1,0 +1,251 @@
+"""Single-use, short-lived ObservationIntent and native indicator management for P11.5 Desktop Perception."""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+
+from pico.core.config import settings
+from pico.core.errors import AuthorizationError
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class CaptureMode(str, Enum):
+    """Distinguishable desktop capture modes."""
+
+    ACTIVE_WINDOW = "active_window"
+    FULL_SCREEN = "full_screen"
+
+
+@dataclass
+class NativeIndicatorState:
+    """Server-side record of a verified native desktop companion ObservingDesktop indicator."""
+
+    active: bool = False
+    capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW
+    acknowledged_at: datetime | None = None
+    expires_at: datetime | None = None
+    acknowledged_by: str | None = None
+
+
+@dataclass
+class ObservationIntent:
+    """Ephemeral, single-use record of explicit human capture intent.
+
+    Not a bearer permission token: bound to one authenticated operator, one capture
+    mode, verified native companion UI indicator acknowledgment, and a short TTL (<= 5s).
+    """
+
+    intent_id: str
+    operator_id: str
+    capture_mode: CaptureMode
+    indicator_acknowledged: bool
+    created_at: datetime
+    expires_at: datetime
+    used: bool = False
+    cancelled: bool = False
+    completed: bool = False
+
+
+class ObservationIntentManager:
+    """Thread-safe, replay-protected manager for ObservationIntent and native indicator state."""
+
+    def __init__(self, max_ttl_seconds: int | None = None) -> None:
+        self._lock = threading.Lock()
+        self._intents: dict[str, ObservationIntent] = {}
+        self._max_ttl = max_ttl_seconds or settings.DESKTOP_OBSERVATION_INTENT_TTL_SECONDS
+        self._indicator = NativeIndicatorState()
+
+    def _prune_expired_locked(self, now: datetime) -> None:
+        expired = [k for k, v in self._intents.items() if now > v.expires_at + timedelta(seconds=60)]
+        for k in expired:
+            del self._intents[k]
+
+    def _clear_indicator_locked(self) -> None:
+        self._indicator = NativeIndicatorState()
+
+    def acknowledge_native_indicator(
+        self,
+        *,
+        bridge_principal: str,
+        capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW,
+        ttl_seconds: int = 10,
+    ) -> NativeIndicatorState:
+        """Record native companion UI ObservingDesktop indicator acknowledgment.
+
+        Must ONLY be called by a verified native bridge caller (`desktop_bridge` via
+        `X-Pico-Bridge-Proof: v2`), never by an unverified or token-only HTTP caller.
+        """
+        if bridge_principal != "desktop_bridge":
+            raise AuthorizationError("Only verified native desktop bridge may acknowledge capture indicator.")
+        if capture_mode != CaptureMode.ACTIVE_WINDOW:
+            raise AuthorizationError("Full-screen capture is unsupported and cannot be acknowledged.")
+
+        now = utc_now()
+        bounded_ttl = min(max(1, ttl_seconds), 15)
+        with self._lock:
+            self._indicator = NativeIndicatorState(
+                active=True,
+                capture_mode=capture_mode,
+                acknowledged_at=now,
+                expires_at=now + timedelta(seconds=bounded_ttl),
+                acknowledged_by=bridge_principal,
+            )
+            return self._indicator
+
+    def clear_native_indicator(self) -> None:
+        """Clear active native companion capture indicator state."""
+        with self._lock:
+            self._clear_indicator_locked()
+
+    def is_native_indicator_active(self, capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW) -> bool:
+        """Return True iff a verified, unexpired native indicator is active for capture_mode."""
+        now = utc_now()
+        with self._lock:
+            if not self._indicator.active or self._indicator.expires_at is None:
+                return False
+            if now > self._indicator.expires_at:
+                self._clear_indicator_locked()
+                return False
+            return (
+                self._indicator.acknowledged_by == "desktop_bridge"
+                and self._indicator.capture_mode == capture_mode
+            )
+
+    def issue_intent(
+        self,
+        *,
+        operator_id: str,
+        capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW,
+        ttl_seconds: int | None = None,
+    ) -> ObservationIntent:
+        """Issue a single-use ObservationIntent iff capture is enabled and native indicator is active."""
+        if not settings.PERCEPTION_ENABLED or not settings.DESKTOP_CAPTURE_ENABLED:
+            raise AuthorizationError("Desktop screen capture is disabled by default.")
+
+        if capture_mode != CaptureMode.ACTIVE_WINDOW:
+            raise AuthorizationError(
+                "Full-screen capture is unsupported and disabled. Only active-window capture is permitted."
+            )
+
+        if not operator_id or not operator_id.strip():
+            raise AuthorizationError("Authenticated operator identity is required for ObservationIntent.")
+
+        now = utc_now()
+        with self._lock:
+            if (
+                not self._indicator.active
+                or self._indicator.expires_at is None
+                or now > self._indicator.expires_at
+                or self._indicator.acknowledged_by != "desktop_bridge"
+                or self._indicator.capture_mode != capture_mode
+            ):
+                self._clear_indicator_locked()
+                raise AuthorizationError(
+                    "Verified native desktop companion ObservingDesktop indicator is not active."
+                )
+
+            effective_ttl = min(max(1, ttl_seconds or self._max_ttl), self._max_ttl)
+            intent = ObservationIntent(
+                intent_id=f"obs_{uuid.uuid4().hex[:16]}",
+                operator_id=operator_id.strip(),
+                capture_mode=capture_mode,
+                indicator_acknowledged=True,
+                created_at=now,
+                expires_at=now + timedelta(seconds=effective_ttl),
+            )
+            self._prune_expired_locked(now)
+            self._intents[intent.intent_id] = intent
+            return intent
+
+    def consume_intent(
+        self,
+        *,
+        intent_id: str,
+        operator_id: str,
+        capture_mode: CaptureMode,
+    ) -> ObservationIntent:
+        """Atomically validate and consume a single-use ObservationIntent."""
+        if not settings.PERCEPTION_ENABLED or not settings.DESKTOP_CAPTURE_ENABLED:
+            raise AuthorizationError("Desktop screen capture is disabled.")
+
+        if capture_mode != CaptureMode.ACTIVE_WINDOW:
+            raise AuthorizationError("Full-screen capture is unsupported and disabled.")
+
+        if not intent_id or not intent_id.strip():
+            raise AuthorizationError("Explicit ObservationIntent is required for screen capture.")
+
+        now = utc_now()
+        with self._lock:
+            intent = self._intents.get(intent_id.strip())
+            if intent is None:
+                raise AuthorizationError("Unknown or expired ObservationIntent.")
+            if intent.cancelled:
+                raise AuthorizationError("ObservationIntent was cancelled by the user.")
+            if intent.used:
+                raise AuthorizationError("ObservationIntent replay rejected: intent has already been consumed.")
+            if now > intent.expires_at:
+                raise AuthorizationError("ObservationIntent has expired.")
+            if intent.operator_id != operator_id.strip():
+                raise AuthorizationError("ObservationIntent operator binding mismatch.")
+            if intent.capture_mode != capture_mode:
+                raise AuthorizationError(
+                    f"ObservationIntent mode '{intent.capture_mode.value}' does not match requested mode '{capture_mode.value}'."
+                )
+            if (
+                not self._indicator.active
+                or self._indicator.expires_at is None
+                or now > self._indicator.expires_at
+                or self._indicator.acknowledged_by != "desktop_bridge"
+            ):
+                self._clear_indicator_locked()
+                raise AuthorizationError(
+                    "Verified native desktop companion ObservingDesktop indicator is no longer active."
+                )
+
+            intent.used = True
+            return intent
+
+    def cancel_intent(self, intent_id: str, *, operator_id: str) -> ObservationIntent:
+        """Cancel an ObservationIntent strictly owned by operator_id and clear indicator."""
+        if not operator_id or not operator_id.strip():
+            raise AuthorizationError("Authenticated operator identity is required to cancel ObservationIntent.")
+        if not intent_id or not intent_id.strip():
+            raise AuthorizationError("Unknown or expired ObservationIntent.")
+
+        now = utc_now()
+        with self._lock:
+            intent = self._intents.get(intent_id.strip())
+            if intent is None:
+                raise AuthorizationError("Unknown or expired ObservationIntent.")
+            if intent.operator_id != operator_id.strip():
+                raise AuthorizationError(
+                    "Cross-operator cancellation rejected: ObservationIntent belongs to another operator."
+                )
+            if now > intent.expires_at:
+                raise AuthorizationError("ObservationIntent has expired and cannot be revived.")
+            if intent.completed:
+                raise AuthorizationError("ObservationIntent has already been completed.")
+
+            intent.cancelled = True
+            self._clear_indicator_locked()
+            return intent
+
+    def complete_intent(self, intent_id: str) -> None:
+        """Mark an in-flight ObservationIntent as completed so it can no longer be cancelled."""
+        with self._lock:
+            intent = self._intents.get(intent_id)
+            if intent is not None:
+                intent.completed = True
+
+    def is_cancelled(self, intent_id: str) -> bool:
+        """Check whether a given ObservationIntent has been cancelled."""
+        with self._lock:
+            intent = self._intents.get(intent_id)
+            return bool(intent and intent.cancelled)
