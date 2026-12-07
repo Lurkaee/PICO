@@ -1,5 +1,10 @@
 # PICO — Local STT (whisper.cpp) Hardware Qualification Report (Stage 2 Prototype)
 
+> [!IMPORTANT]
+> **Latest Stage 2 Qualification Execution (2026-12-07)**: See [Section 7](#7-stage-2-hardware-qualification-execution-2026-12-07) below for the December 7, 2026 benchmark execution on commit `6fc1342f976d187ab316d7a8c3d879dfe389ef32`. **Overall Stage 2 Verdict: BLOCKED / INCOMPLETE — DO NOT PROMOTE TO STAGE 3.** `GATE-VOICE-01` (PASS, RTF `0.2147`) and `GATE-VOICE-09` (PASS prototype) passed, `GATE-VOICE-08` interim footprint (`80.92 MiB` / `84.85 MB`) is within budget, while `GATE-VOICE-02` (`NOT RUN`, `PENDING_RECORDINGS`), `GATE-VOICE-04` (`NOT RUN`, Ollama `qwen3.5:2b` not resident), `GATE-VOICE-05` (`FAIL` — November 18 concurrent-load failure at `863.1 MB <= 1536 MiB` preserved), and `GATE-VOICE-06`/`07` (`NOT RUN`, elevated ETW unavailable) block Stage 3 promotion. `LocalWhisperSpeechToTextAdapter.is_available()` remains `False`.
+
+## Historical Execution 1 — 2026-11-18 Stage 2 Prototype Run
+
 - **Date**: 2026-11-18T10:39:20.039817+00:00
 - **Commit**: `39700780f3c1d978a64f46ec14baa763b2d5c445`
 - **Milestone**: P11.3.2 Stage 2 Native Whisper Qualification Prototype
@@ -156,3 +161,101 @@ On 2026-11-20, the project owner approved [Proposal 0006](../decisions/0006-prop
   - `GATE-VOICE-05` (RAM Ceiling): Available system RAM dipped to 863.1 MB ($\le 1536\text{ MiB}$) during historical physical benchmark load testing, failing the memory headroom ceiling.
   - `GATE-VOICE-06` & `GATE-VOICE-07` (Privacy): Elevated Windows kernel ETW DNS-client and filesystem minifilter trace audits were unavailable.
   - Step B Hardware Pre-Qualification: Must be physically satisfied and accepted before Step C development begins.
+
+---
+
+## 7. Stage 2 Hardware Qualification Execution (2026-12-07)
+
+- **Report Timestamp (UTC)**: `2026-12-07T11:14:54.998568+00:00` (Option B gate evaluation: `2026-12-07T11:17:00.244221+00:00`)
+- **Benchmarked Git Commit**: `6fc1342f976d187ab316d7a8c3d879dfe389ef32` (`feature/p11-3-option-b-benchmark`, merged into `main` via PR #106; working tree clean)
+- **Origin `main` HEAD at Evaluation**: `e3f9626`
+- **Production STT Adapter State**: `LocalWhisperSpeechToTextAdapter.is_available() == False` (`pico/perception/audio/adapter.py`) — fails closed
+- **Overall Stage 2 Qualification Verdict**: **BLOCKED / INCOMPLETE — DO NOT PROMOTE TO STAGE 3**
+
+### 7.1 Machine & Runtime Summary
+
+| Component | Measured Value |
+|---|---|
+| **OS** | `Windows-11-10.0.26300-SP0` |
+| **Processor** | `Intel64 Family 6 Model 186 Stepping 2, GenuineIntel` |
+| **CPU Topology** | `Intel Core i5-13420H (8 physical cores: 4P + 4E, 12 logical processors)` |
+| **Execution Target** | CPU-only (`4` worker threads, `AVX2 = 1`, `F16C = 1`, `FMA = 1`, `OPENMP = 1`, `VITISAI = 0`, `COREML = 0`, `OPENVINO = 0`) |
+| **Total System RAM** | `16,013.19 MiB` (`16,397,508 KB` visible; reported as `total_system_ram_mb` in raw telemetry) |
+| **GPU** | `NVIDIA GeForce RTX 3050 A Laptop GPU` (`4094 MiB` total VRAM; `0 MiB` used / `3892 MiB` free at preflight) |
+| **Python Runtime** | `3.14.7` |
+| **Native STT Runtime** | `whisper.cpp` `1.9.5-dev` (`%LOCALAPPDATA%\pico\runtime\bin`) |
+| **Cold-Start Init Time** | `0.5788s` (`PicoWhisperEngine.__init__()`) |
+
+### 7.2 Model & Artifact Digests
+
+| Artifact | Identifier | Size (Bytes) | SHA-256 Digest |
+|---|---|---|---|
+| **STT Model** | `ggml-base.en-q8_0.bin` (`is_canonical: true`) | `81,781,811` (`77.99 MiB`) | `a4d4a0768075e13cfd7e19df3ae2dbc4a68d37d36a7dad45e8410c9a34f8c87e` |
+| **Corpus Manifest** | `docs/evaluation/voice_corpus_manifest.json` | — | `247fa3dac8d8c58f8e39e4fd0339f672ab020e16f735a3b28cd3b3f9df2e1608` |
+| **Runtime Binaries** | `whisper.dll`, `ggml-cpu.dll`, `ggml-base.dll`, `ggml.dll`, `pico_whisper_shim.dll` | `3,063,808` (`2.92 MiB`) | — |
+| **Total Interim STT Footprint** | Binaries + `ggml-base.en-q8_0.bin` | `84,845,619` (`80.92 MiB` / `84.85 MB` decimal) | — |
+
+### 7.3 Corpus Provenance & Missing Option B Evidence
+
+- **Formal Option B Human Accuracy Corpus (`GATE-VOICE-02`)**: **`NOT RUN`** (`manifest_status: PENDING_RECORDINGS`, `clips: []`, canonical denominator `49` reference words across 4 commands: `2 + 8 + 13 + 26`).
+  - No genuine, naturally spoken human recordings exist; all 4 canonical recordings (16 kHz, 16-bit signed PCM, mono, RIFF/WAVE) from one consistent consenting speaker using a physical microphone and all 12 provenance fields per clip are required.
+- **Supplementary & Smoke Test Datasets (Non-Qualifying for `GATE-VOICE-02`)**:
+  - `synthetic_smoke` (4 Windows SAPI TTS clips): used for `GATE-VOICE-01` latency and CI smoke regression only.
+  - `real_speech` (5 JFK 1961 speech slices + `vosk_digits.wav`, `75` total reference words): informational telemetry only.
+
+### 7.4 Benchmark Results (2026-12-07 Run, 10 Warm Iterations per Sample, `n_threads = 4`)
+
+| Sample | Type | Duration | E2E P50 | Native P50 | E2E P90/P95/Max | E2E RTF | Native RTF | WER | CER |
+|---|---|---|---|---|---|---|---|---|---|
+| `audio_cmd_dictation_10s.wav` | `synthetic_smoke` | `11.025s` | `1.3789s` | `1.3340s` | `1.6702s` | `0.1251` | `0.1210` | `0.0%` | `0.0%` |
+| `audio_cmd_query_3s.wav` | `synthetic_smoke` | `3.405s` | `1.0137s` | `1.0043s` | `1.0497s` | `0.2977` | `0.2950` | `0.0%` | `0.0%` |
+| `audio_cmd_short_1s.wav` | `synthetic_smoke` | `1.775s` | `0.9776s` | `0.9727s` | `1.0362s` | `0.5508` | `0.5480` | `0.0%` | `0.0%` |
+| `audio_cmd_workflow_5s.wav` | `synthetic_smoke` | `4.92s` | `1.0564s` | `1.0413s` | `1.1042s` | **`0.2147`** | `0.2117` | `0.0%` | `0.0%` |
+| `jfk.wav` | `real_speech` | `11.0s` | `1.1184s` | `1.0825s` | `1.1795s` | `0.1017` | `0.0984` | `0.0%` | `0.0%` |
+| `jfk_dictation_10s.wav` | `real_speech` | `10.0s` | `1.1267s` | `1.0886s` | `1.2637s` | `0.1127` | `0.1089` | `0.0%` | `0.0%` |
+| `jfk_query_3s.wav` | `real_speech` | `3.2s` | `1.0208s` | `1.0120s` | `1.0558s` | `0.3190` | `0.3162` | `0.0%` | `0.0%` |
+| `jfk_short_1s.wav` | `real_speech` | `1.5s` | `0.9682s` | `0.9639s` | `0.9984s` | `0.6455` | `0.6426` | `50.0%` | `38.5%` |
+| `jfk_workflow_5s.wav` | `real_speech` | `5.1s` | `1.0204s` | `1.0040s` | `1.0510s` | `0.2001` | `0.1969` | `0.0%` | `0.0%` |
+| `vosk_digits.wav` | `real_speech` | `8.308s` | `1.0302s` | `1.0064s` | `1.0887s` | `0.1240` | `0.1211` | `0.0%` | `0.0%` |
+
+- **Average E2E RTF (all 10 clips)**: `0.2691`
+- **Formal Option B Aggregate WER (`GATE-VOICE-02`)**: `NOT RUN` (denominator `49` words; `0` human recordings supplied)
+- **Informational Historical Mixed Real-Speech WER**: `2.67%` (`2` edits / `75` words across 5 JFK slices + `vosk_digits.wav`; Macro WER `8.33%`, Macro CER `6.41%`)
+- **Informational Synthetic SAPI Smoke WER**: `0.0%`
+
+### 7.5 Resource Telemetry & Concurrent-Load Preservation
+
+- **Isolated Run (`2026-12-07`, Ollama `qwen3.5:2b` NOT Resident)**:
+  - **Initial Available System RAM**: `1,940.71 MiB` (reported with `_mb` key suffix in raw telemetry)
+  - **Minimum Available System RAM**: `1,647.20 MiB` across `967` continuous samples (`continuous_ram_telemetry_valid: true`; gate summary string reports `1647.21 MB`)
+  - **Final Available System RAM**: `2,006.29 MiB`
+  - **Peak Working Set**: `334.76 MiB` (`< 450 MiB`)
+  - **Final Working Set / Private Usage**: `328.47 MiB` / `811.17 MiB`
+  - **GPU VRAM**: Initial `0 MiB`, Peak `0 MiB`, Final `0 MiB`, Delta `0 MiB` (`1,069` observations)
+  - **Ollama Residency Checkpoints**: All 14 checkpoints (`pre_init`, `pre_init_stability_check`, `post_init`, 10 sample checkpoints, `post_final`) reported `NOT_RESIDENT` (`"No models currently resident in Ollama memory"`, digest `null`).
+- **Historical Concurrent-Load Failure Preserved (`2026-11-18`)**:
+  - Because `qwen3.5:2b` was not resident during the `2026-12-07` run (no-forced-warmup constraint), the isolated RAM measurement (`1,647.20 MiB`) **does not** supersede or clear the `2026-11-18` concurrent-load `GATE-VOICE-05` failure (`863.1 MB <= 1536 MiB` when `qwen3.5:2b` was resident in GPU VRAM).
+
+### 7.6 Stage 2 Qualification Gate Summary (2026-12-07)
+
+| Gate ID | Requirement | Status | Measured Evidence & Rationale |
+|---|---|---|---|
+| `GATE-VOICE-01` | STT RTF <= `0.30` | **PASS** | `audio_cmd_workflow_5s.wav` (`4.92s`): E2E P50 = `1.0564s` (**RTF = `0.2147`**), Native P50 = `1.0413s` (RTF = `0.2117`). |
+| `GATE-VOICE-02` | Option B Aggregate WER <= `12.0%` (`49` words) | **NOT RUN** | Missing all 4 natural human recordings (`status: PENDING_RECORDINGS`, `clips: []`). |
+| `GATE-VOICE-03` | TTS Latency (`TTFAC < 500ms`; `RTF_synth <= 0.15`) | **NOT RUN** | Deferred to Milestone P11.3.4 (Piper/sherpa-onnx qualification). |
+| `GATE-VOICE-04` | `0 MiB` VRAM delta + Ollama `qwen3.5:2b` digest continuity | **NOT RUN** | CPU isolation showed `0 MiB` VRAM delta (`1,069` polls), but `qwen3.5:2b` was not resident in Ollama (`/api/ps` empty; no forced warmup permitted). |
+| `GATE-VOICE-05` | Peak WS < `450 MiB` & Available RAM > `1536 MiB` under concurrent load | **FAIL (Historical Preserved)** | `2026-12-07` isolated run: Peak WS `334.76 MiB`, Min Avail RAM `1,647.20 MiB` (Ollama not resident). Preserved `2026-11-18` concurrent-load run failed at **`863.1 MB <= 1536 MiB`**. |
+| `GATE-VOICE-06` | `0` raw-audio disk persistence | **NOT RUN** | User-mode check found `0` temp audio files; kernel ETW minifilter audit requires administrative elevation. |
+| `GATE-VOICE-07` | `0` outbound sockets & DNS queries | **NOT RUN** | User-mode check found `0` active sockets; kernel ETW DNS audit requires administrative elevation. |
+| `GATE-VOICE-08` | Interim STT packaging budget (< `350 MB` combined voice budget) | **NOT RUN (Interim Compliant)** | Interim STT prototype footprint = `80.92 MiB` / `84.85 MB` decimal (`84,845,619` bytes); full combined STT+TTS gate deferred to Stage 4. |
+| `GATE-VOICE-09` | Missing/corrupted artifacts fail closed | **PASS (Prototype)** | All 5 isolated fail-closed probes passed (`missing_model`, `truncated_model_header`, `digest_mismatch`, `corrupted_model`, `missing_runtime`); integrated production adapter checks require Step D. |
+| `GATE-VOICE-10` | Permissive licensing (voice subsystem full qualification) | **NOT RUN** | STT components pass MIT review (`whisper.cpp` MIT, OpenAI Whisper weights MIT); overall gate pending Stage 4 TTS licensing review. |
+
+### 7.7 Stage 3 Promotion Decision (2026-12-07)
+
+**RECOMMENDATION: DO NOT PROMOTE TO STAGE 3 (BLOCKED).**
+
+`LocalWhisperSpeechToTextAdapter.is_available()` remains `False` (`pico/perception/audio/adapter.py`). Stage 3 development and activation remain blocked until the operator provides:
+1. **Option B Human Command Corpus (`GATE-VOICE-02`)**: All 4 canonical commands recorded by one consistent consenting human speaker on a physical microphone (16 kHz, 16-bit mono PCM WAV) with all 12 provenance fields, evaluated via `voice_bench.py` to verify aggregate WER <= `12.0%`.
+2. **Concurrent Resident-LLM Verification (`GATE-VOICE-04` & `GATE-VOICE-05`)**: Re-run the qualification benchmark with `qwen3.5:2b` resident in Ollama VRAM (`/api/ps`) to verify `0 MiB` VRAM delta, digest continuity, Peak Working Set `< 450 MiB`, and Available System RAM `> 1536 MiB` under true simultaneous load.
+3. **Optional Elevated Privacy Audits (`GATE-VOICE-06` & `GATE-VOICE-07`)**: Elevated kernel ETW minifilter and DNS-client tracing during benchmark execution, if required by owner sign-off.
