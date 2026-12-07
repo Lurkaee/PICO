@@ -79,7 +79,8 @@ class NormalizedPerceptionEvent(BaseModel):
     event_type: str
     source_device_id: str
     data_classification: str = "INTERNAL"
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    confidence: float | None = Field(default=1.0, ge=0.0, le=1.0)
+    confidence_available: bool = True
     raw_payload_scrubbed: bool = True
     structured_data: dict[str, Any] = Field(default_factory=dict)
     provenance: str
@@ -248,7 +249,8 @@ class PerceptionEventResponse(BaseModel):
     event_type: str
     source_device_id: str
     data_classification: str
-    confidence: float
+    confidence: float | None = None
+    confidence_available: bool = True
     structured_data: dict[str, Any]
     provenance: str
     retention_policy: RetentionPolicy

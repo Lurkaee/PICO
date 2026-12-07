@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -25,8 +25,11 @@ from pico.perception.contracts import (
     VisionCaptureRequest,
     VisionCaptureResponse,
 )
+from pico.perception.desktop.capture import CaptureConcurrencyError
+from pico.perception.desktop.intent import CaptureMode
 from pico.perception.pipeline import PerceptionPipeline
 from pico.repositories.perception_event_repo import PerceptionEventRepository
+from pico.services.desktop_perception_service import DesktopPerceptionService
 
 
 class AudioDeliverRequest(BaseModel):
@@ -315,7 +318,16 @@ def list_perception_events(
             event_type=item.event_type,
             source_device_id=item.source_device_id,
             data_classification=item.data_classification,
-            confidence=item.confidence,
+            confidence=(
+                None
+                if (item.confidence is None or item.confidence < 0.0 or (item.structured_data or {}).get("confidence_available") is False)
+                else item.confidence
+            ),
+            confidence_available=(
+                False
+                if (item.confidence is None or item.confidence < 0.0 or (item.structured_data or {}).get("confidence_available") is False)
+                else True
+            ),
             structured_data=item.structured_data,
             provenance=item.provenance,
             retention_policy=item.retention_policy,
@@ -340,4 +352,283 @@ def correlate_events(
     return pipeline.correlate_event(
         target_event_id=payload.target_event_id,
         time_window_seconds=payload.time_window_seconds,
+    )
+
+
+# --- P11.5 Contextual Desktop Perception Endpoints ---
+
+
+class DesktopIndicatorAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
+    ttl_seconds: int = Field(default=10, ge=1, le=15)
+
+
+class DesktopIntentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
+    ttl_seconds: int = Field(default=5, ge=1, le=5)
+
+
+class DesktopIntentResponse(BaseModel):
+    intent_id: str
+    capture_mode: str
+    indicator_acknowledged: bool
+    expires_at: str
+
+
+class DesktopObserveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observation_intent_id: str = Field(min_length=4, max_length=64)
+    capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
+    max_ocr_chars: int = Field(default=4096, ge=128, le=8192)
+    requested_classification: str | None = Field(default=None)
+
+
+class DesktopObserveResponse(BaseModel):
+    event_id: str
+    capture_mode: str
+    width: int
+    height: int
+    ocr_engine: str
+    ocr_available: bool
+    ocr_confidence: float | None = None
+    ocr_confidence_available: bool = False
+    character_count: int
+    truncated: bool
+    extracted_text: str
+    data_classification: str
+    source_provenance: str
+    raw_buffer_scrubbed: bool
+
+
+class DesktopExplainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observation_intent_id: str = Field(min_length=4, max_length=64)
+    question: str = Field(min_length=1, max_length=1024)
+    capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
+    max_ocr_chars: int = Field(default=4096, ge=128, le=8192)
+    requested_classification: str | None = Field(default=None)
+
+
+class DesktopExplainResponse(BaseModel):
+    event_id: str
+    question: str
+    observation_summary: str
+    explanation: str
+    uncertainty_note: str
+    data_classification: str
+    provider_used: str
+    model_used: str
+    local_only: bool
+    raw_buffer_scrubbed: bool
+    tools_dispatched: bool
+    ocr_available: bool
+
+
+def _require_desktop_operator(request: Request, auth_ctx: AuthorizationContext) -> str:
+    """Strictly restrict desktop perception to verified loopback bridge proof or paired local operator session.
+
+    Approval-token-only callers, unauthenticated callers, and non-loopback callers fail closed.
+    """
+    if not is_loopback_client(request) or not auth_ctx.is_loopback:
+        raise AuthorizationError("Desktop perception is strictly restricted to local loopback connections.")
+    if not auth_ctx.is_authorized:
+        raise AuthorizationError(
+            "Desktop perception requires an authenticated native bridge proof or paired local operator session."
+        )
+    if auth_ctx.method == "bridge_proof":
+        if not bool(getattr(request.state, "bridge_verified", False)) or auth_ctx.principal != "desktop_bridge":
+            raise AuthorizationError("Invalid native desktop bridge proof.")
+        return "desktop_bridge"
+    if auth_ctx.method == "operator_session":
+        if auth_ctx.session is None or auth_ctx.principal != "local_operator":
+            raise AuthorizationError("Invalid local operator session.")
+        return f"local_operator:{auth_ctx.session.session_id}"
+    raise AuthorizationError(
+        f"Authentication method '{auth_ctx.method}' is not permitted for desktop perception."
+    )
+
+
+def _require_native_bridge_only(request: Request, auth_ctx: AuthorizationContext) -> str:
+    """Strictly require verified native desktop companion bridge proof."""
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    if auth_ctx.method != "bridge_proof" or operator_id != "desktop_bridge":
+        raise AuthorizationError(
+            "Native capture indicator acknowledgment requires verified X-Pico-Bridge-Proof: v2 from the desktop companion."
+        )
+    return operator_id
+
+
+@router.get(
+    "/desktop/status",
+    summary="Get P11.5 desktop perception readiness, capture modes, and OCR availability",
+)
+def get_desktop_perception_status(db: Session = Depends(get_db)) -> dict:
+    service = DesktopPerceptionService(db=db)
+    return service.get_status()
+
+
+@router.post(
+    "/desktop/indicator/acknowledge",
+    summary="Acknowledge native desktop companion ObservingDesktop indicator transition (bridge proof only)",
+)
+def acknowledge_desktop_indicator(
+    payload: DesktopIndicatorAckRequest,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    bridge_principal = _require_native_bridge_only(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    state = service.intent_manager.acknowledge_native_indicator(
+        bridge_principal=bridge_principal,
+        capture_mode=payload.capture_mode,
+        ttl_seconds=payload.ttl_seconds,
+    )
+    return {
+        "active": state.active,
+        "capture_mode": state.capture_mode.value,
+        "expires_at": state.expires_at.isoformat() if state.expires_at else None,
+    }
+
+
+@router.post(
+    "/desktop/indicator/clear",
+    summary="Clear active native desktop companion capture indicator",
+)
+def clear_desktop_indicator(
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    service.intent_manager.clear_native_indicator()
+    return {"active": False}
+
+
+@router.post(
+    "/desktop/intent",
+    response_model=DesktopIntentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Issue single-use ObservationIntent after verified native indicator acknowledgment",
+)
+def issue_desktop_observation_intent(
+    payload: DesktopIntentRequest,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> DesktopIntentResponse:
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    intent = service.intent_manager.issue_intent(
+        operator_id=operator_id,
+        capture_mode=payload.capture_mode,
+        ttl_seconds=payload.ttl_seconds,
+    )
+    return DesktopIntentResponse(
+        intent_id=intent.intent_id,
+        capture_mode=intent.capture_mode.value,
+        indicator_acknowledged=intent.indicator_acknowledged,
+        expires_at=intent.expires_at.isoformat(),
+    )
+
+
+@router.post(
+    "/desktop/intent/{intent_id}/cancel",
+    summary="Cancel an active or pending ObservationIntent owned by the authenticated operator",
+)
+def cancel_desktop_observation_intent(
+    intent_id: str,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    service.intent_manager.cancel_intent(intent_id, operator_id=operator_id)
+    return {"intent_id": intent_id, "cancelled": True}
+
+
+@router.post(
+    "/desktop/observe",
+    response_model=DesktopObserveResponse,
+    summary="Execute explicit-consent active-window capture and local OCR extraction",
+)
+def observe_desktop_window(
+    payload: DesktopObserveRequest,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> DesktopObserveResponse:
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    try:
+        obs = service.observe_active_desktop(
+            intent_id=payload.observation_intent_id,
+            operator_id=operator_id,
+            capture_mode=payload.capture_mode,
+            max_ocr_chars=payload.max_ocr_chars,
+            requested_classification=payload.requested_classification,
+        )
+    except CaptureConcurrencyError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+
+    return DesktopObserveResponse(
+        event_id=obs.event_id,
+        capture_mode=obs.capture_mode,
+        width=obs.width,
+        height=obs.height,
+        ocr_engine=obs.ocr_engine,
+        ocr_available=obs.ocr_available,
+        ocr_confidence=obs.ocr_confidence,
+        ocr_confidence_available=obs.ocr_confidence_available,
+        character_count=obs.character_count,
+        truncated=obs.truncated,
+        extracted_text=obs.extracted_text,
+        data_classification=obs.data_classification,
+        source_provenance=obs.source_provenance,
+        raw_buffer_scrubbed=obs.raw_buffer_scrubbed,
+    )
+
+
+@router.post(
+    "/desktop/explain",
+    response_model=DesktopExplainResponse,
+    summary="Capture, extract OCR, compile quarantined context, and explain locally",
+)
+async def explain_desktop_window(
+    payload: DesktopExplainRequest,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> DesktopExplainResponse:
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    try:
+        res = await service.explain_desktop_observation(
+            intent_id=payload.observation_intent_id,
+            operator_id=operator_id,
+            question=payload.question,
+            capture_mode=payload.capture_mode,
+            max_ocr_chars=payload.max_ocr_chars,
+            requested_classification=payload.requested_classification,
+        )
+    except CaptureConcurrencyError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+
+    return DesktopExplainResponse(
+        event_id=res.event_id,
+        question=res.question,
+        observation_summary=res.observation_summary,
+        explanation=res.explanation,
+        uncertainty_note=res.uncertainty_note,
+        data_classification=res.data_classification,
+        provider_used=res.provider_used,
+        model_used=res.model_used,
+        local_only=res.local_only,
+        raw_buffer_scrubbed=res.raw_buffer_scrubbed,
+        tools_dispatched=res.tools_dispatched,
+        ocr_available=res.ocr_available,
     )

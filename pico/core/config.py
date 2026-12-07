@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     ENVIRONMENTAL_COOLDOWN_SECONDS: float = 5.0
     PERCEPTION_EVENT_RETENTION_HOURS: int = 24
 
+    # P11.5 Desktop Perception Settings (Strictly disabled by default)
+    DESKTOP_CAPTURE_ENABLED: bool = False
+    DESKTOP_FULL_SCREEN_CAPTURE_ENABLED: bool = False
+    DESKTOP_OBSERVATION_INTENT_TTL_SECONDS: int = 5
+    DESKTOP_MAX_OCR_CHARS: int = 4096
+
     # Home Assistant Integration Settings (Disabled by default)
     HOME_ASSISTANT_ENABLED: bool = False
     HOME_ASSISTANT_BASE_URL: str = "http://127.0.0.1:8123"
