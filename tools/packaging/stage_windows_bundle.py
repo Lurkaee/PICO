@@ -70,7 +70,7 @@ CORE_FORBIDDEN_DIR_NAMES = frozenset(
         "bench_reports",
     }
 )
-PYTHON_FORBIDDEN_DIR_NAMES = CORE_FORBIDDEN_DIR_NAMES - frozenset({"tests"})
+PYTHON_FORBIDDEN_DIR_NAMES = CORE_FORBIDDEN_DIR_NAMES - frozenset({"tests", "logs"})
 
 
 def sha256_file(path: Path) -> str:
@@ -308,7 +308,10 @@ def verify_payload_hygiene(core_dir: Path, python_dir: Path) -> tuple[int, int, 
                 else:
                     python_files += 1
 
-    # Explicitly confirm pytest / standalone tests package was not installed into site-packages
+    # Explicitly confirm pytest / standalone tests package was not installed into site-packages,
+    # and reject any top-level runtime logs/ directory under python/
+    if (python_dir / "logs").exists():
+        violations.append("python/logs (forbidden directory)")
     site_packages = python_dir / "Lib" / "site-packages"
     for forbidden_pkg in ("pytest", "tests"):
         if (site_packages / forbidden_pkg).exists():
