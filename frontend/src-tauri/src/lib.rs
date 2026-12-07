@@ -33,6 +33,7 @@ pub struct SupervisorState {
     pub watcher_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub session_store: supervisor::OperatorSessionStore,
     pub bind_port: Mutex<u16>,
+    pub active_observation_intent_id: Mutex<Option<String>>,
 }
 
 impl SupervisorState {
@@ -45,6 +46,7 @@ impl SupervisorState {
             watcher_handle: Mutex::new(None),
             session_store: supervisor::OperatorSessionStore::new(),
             bind_port: Mutex::new(8000),
+            active_observation_intent_id: Mutex::new(None),
         }
     }
 
@@ -439,6 +441,7 @@ pub fn resolve_backend_launch_config() -> Result<supervisor::LaunchConfig, Strin
 pub enum TrayAction {
     Status,
     OpenUi,
+    ExplainActiveWindow,
     PausePerception,
     Settings,
     Quit,
@@ -450,6 +453,7 @@ impl TrayAction {
         match id {
             "status" => Some(Self::Status),
             "open_ui" => Some(Self::OpenUi),
+            "explain_active_window" => Some(Self::ExplainActiveWindow),
             "pause_perception" => Some(Self::PausePerception),
             "settings" => Some(Self::Settings),
             "quit" => Some(Self::Quit),
@@ -462,15 +466,16 @@ impl TrayAction {
         match self {
             Self::Status => "status",
             Self::OpenUi => "open_ui",
+            Self::ExplainActiveWindow => "explain_active_window",
             Self::PausePerception => "pause_perception",
             Self::Settings => "settings",
             Self::Quit => "quit",
         }
     }
 
-    /// Returns whether the menu item is enabled in the current P11.2.1 milestone.
+    /// Returns whether the menu item is enabled.
     pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::OpenUi | Self::Quit)
+        matches!(self, Self::OpenUi | Self::ExplainActiveWindow | Self::Quit)
     }
 }
 
@@ -525,6 +530,8 @@ pub enum MenuDispatchEffect {
     NoAction,
     /// Restore, unminimize, and focus the primary companion window.
     OpenWindow,
+    /// Trigger P11.5 explicit active-window observation and explanation.
+    ExplainActiveWindow,
     /// Terminate the companion process with the specified exit code.
     Exit(i32),
 }
@@ -534,6 +541,7 @@ pub fn decide_menu_dispatch_effect(action: TrayAction) -> MenuDispatchEffect {
     match action {
         TrayAction::Status => MenuDispatchEffect::NoAction,
         TrayAction::OpenUi => MenuDispatchEffect::OpenWindow,
+        TrayAction::ExplainActiveWindow => MenuDispatchEffect::ExplainActiveWindow,
         TrayAction::PausePerception => MenuDispatchEffect::NoAction,
         TrayAction::Settings => MenuDispatchEffect::NoAction,
         TrayAction::Quit => MenuDispatchEffect::Exit(0),
@@ -640,6 +648,111 @@ async fn pico_set_autostart(enabled: bool) -> Result<autostart::AutoStartStatus,
     }
 }
 
+#[tauri::command]
+async fn pico_explain_active_window(
+    question: Option<String>,
+    state: tauri::State<'_, SupervisorState>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let (port, job_object, launch_secret, expected_pid) = {
+        let port = *state
+            .bind_port
+            .lock()
+            .map_err(|_| "Port lock poisoned".to_string())?;
+        let child_guard = state
+            .child
+            .lock()
+            .map_err(|_| "Child lock poisoned".to_string())?;
+        let child = child_guard
+            .as_ref()
+            .ok_or_else(|| "Supervised backend is not running".to_string())?;
+        (
+            port,
+            Arc::clone(&child.job_object),
+            child.launch_secret.clone(),
+            Some(child.pid),
+        )
+    };
+
+    let q = question.unwrap_or_else(|| {
+        "Explain what is visible in the active window, including any errors.".to_string()
+    });
+
+    let app_on = app.clone();
+    let app_off = app.clone();
+    supervisor::execute_native_explain_active_window(
+        port,
+        &job_object,
+        &launch_secret,
+        expected_pid,
+        &q,
+        &state.active_observation_intent_id,
+        move || {
+            let coord = app_on
+                .try_state::<companion_render::CompanionRenderCoordinator>()
+                .ok_or_else(|| "CompanionRenderCoordinator unavailable".to_string())?;
+            coord.set_observing_desktop(true)
+        },
+        move || {
+            if let Some(coord) = app_off.try_state::<companion_render::CompanionRenderCoordinator>()
+            {
+                let _ = coord.set_observing_desktop(false);
+            }
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pico_cancel_desktop_observation(
+    state: tauri::State<'_, SupervisorState>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let intent_id = {
+        let guard = state
+            .active_observation_intent_id
+            .lock()
+            .map_err(|_| "Observation intent lock poisoned".to_string())?;
+        guard
+            .clone()
+            .ok_or_else(|| "No active desktop observation to cancel".to_string())?
+    };
+
+    let (port, job_object, launch_secret, expected_pid) = {
+        let port = *state
+            .bind_port
+            .lock()
+            .map_err(|_| "Port lock poisoned".to_string())?;
+        let child_guard = state
+            .child
+            .lock()
+            .map_err(|_| "Child lock poisoned".to_string())?;
+        let child = child_guard
+            .as_ref()
+            .ok_or_else(|| "Supervised backend is not running".to_string())?;
+        (
+            port,
+            Arc::clone(&child.job_object),
+            child.launch_secret.clone(),
+            Some(child.pid),
+        )
+    };
+
+    let res = supervisor::execute_native_cancel_desktop_observation(
+        port,
+        &job_object,
+        &launch_secret,
+        expected_pid,
+        &intent_id,
+    )
+    .await;
+
+    if let Some(coord) = app.try_state::<companion_render::CompanionRenderCoordinator>() {
+        let _ = coord.set_observing_desktop(false);
+    }
+    res
+}
+
 fn open_or_focus_command_center(app: &tauri::AppHandle) {
     if let Some(lc) = app.try_state::<window_lifecycle::CommandCenterLifecycle>() {
         lc.request_open(app);
@@ -698,7 +811,9 @@ pub fn run() {
             pico_get_system_status,
             pico_pair_operator,
             pico_get_autostart_status,
-            pico_set_autostart
+            pico_set_autostart,
+            pico_explain_active_window,
+            pico_cancel_desktop_observation
         ])
         .setup(|app| {
             // 1. Initial state transition: Unmanaged -> Starting
@@ -742,6 +857,13 @@ pub fn run() {
                 .enabled(TrayAction::OpenUi.is_enabled())
                 .build(app)?;
 
+            let explain_item = MenuItemBuilder::with_id(
+                TrayAction::ExplainActiveWindow.id(),
+                "Explain Active Window",
+            )
+            .enabled(TrayAction::ExplainActiveWindow.is_enabled())
+            .build(app)?;
+
             let pause_item = MenuItemBuilder::with_id(
                 TrayAction::PausePerception.id(),
                 "Pause Perception (Disabled)",
@@ -762,6 +884,7 @@ pub fn run() {
                 .item(&status_item)
                 .separator()
                 .item(&open_item)
+                .item(&explain_item)
                 .item(&pause_item)
                 .item(&settings_item)
                 .separator()
@@ -874,6 +997,43 @@ pub fn run() {
                         match decide_menu_dispatch_effect(action) {
                             MenuDispatchEffect::OpenWindow => {
                                 open_or_focus_command_center(app);
+                            }
+                            MenuDispatchEffect::ExplainActiveWindow => {
+                                let app_handle = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Some(state) = app_handle.try_state::<SupervisorState>() {
+                                        if let Ok((port, job_object, launch_secret, expected_pid)) = (|| -> Result<_, String> {
+                                            let port = *state.bind_port.lock().map_err(|_| "Port lock poisoned".to_string())?;
+                                            let child_guard = state.child.lock().map_err(|_| "Child lock poisoned".to_string())?;
+                                            let child = child_guard.as_ref().ok_or_else(|| "Supervised backend is not running".to_string())?;
+                                            Ok((port, Arc::clone(&child.job_object), child.launch_secret.clone(), Some(child.pid)))
+                                        })() {
+                                            let app_on = app_handle.clone();
+                                            let app_off = app_handle.clone();
+                                            let res = supervisor::execute_native_explain_active_window(
+                                                port,
+                                                &job_object,
+                                                &launch_secret,
+                                                expected_pid,
+                                                "Explain what is visible in the active window, including any errors.",
+                                                &state.active_observation_intent_id,
+                                                move || {
+                                                    let coord = app_on
+                                                        .try_state::<companion_render::CompanionRenderCoordinator>()
+                                                        .ok_or_else(|| "CompanionRenderCoordinator unavailable".to_string())?;
+                                                    coord.set_observing_desktop(true)
+                                                },
+                                                move || {
+                                                    if let Some(coord) = app_off.try_state::<companion_render::CompanionRenderCoordinator>() {
+                                                        let _ = coord.set_observing_desktop(false);
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                            let _ = tauri::Emitter::emit(&app_handle, "pico://desktop-explanation", res);
+                                        }
+                                    }
+                                });
                             }
                             MenuDispatchEffect::Exit(code) => {
                                 if let Some(lc) =
@@ -1001,6 +1161,7 @@ mod tests {
         let all_actions = [
             TrayAction::Status,
             TrayAction::OpenUi,
+            TrayAction::ExplainActiveWindow,
             TrayAction::PausePerception,
             TrayAction::Settings,
             TrayAction::Quit,
@@ -1014,6 +1175,7 @@ mod tests {
     fn test_tray_action_enabled_state() {
         // Only interactive actions are enabled in P11.2.1
         assert!(TrayAction::OpenUi.is_enabled());
+        assert!(TrayAction::ExplainActiveWindow.is_enabled());
         assert!(TrayAction::Quit.is_enabled());
 
         // Deferred capabilities remain disabled

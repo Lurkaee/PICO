@@ -366,12 +366,14 @@ class DesktopIndicatorAckRequest(BaseModel):
 
 class DesktopIntentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    acknowledgment_id: str = Field(min_length=4, max_length=64)
     capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
     ttl_seconds: int = Field(default=5, ge=1, le=5)
 
 
 class DesktopIntentResponse(BaseModel):
     intent_id: str
+    acknowledgment_id: str
     capture_mode: str
     indicator_acknowledged: bool
     expires_at: str
@@ -487,6 +489,7 @@ def acknowledge_desktop_indicator(
         ttl_seconds=payload.ttl_seconds,
     )
     return {
+        "acknowledgment_id": state.ack_id,
         "active": state.active,
         "capture_mode": state.capture_mode.value,
         "expires_at": state.expires_at.isoformat() if state.expires_at else None,
@@ -524,11 +527,13 @@ def issue_desktop_observation_intent(
     service = DesktopPerceptionService(db=db)
     intent = service.intent_manager.issue_intent(
         operator_id=operator_id,
+        acknowledgment_id=payload.acknowledgment_id,
         capture_mode=payload.capture_mode,
         ttl_seconds=payload.ttl_seconds,
     )
     return DesktopIntentResponse(
         intent_id=intent.intent_id,
+        acknowledgment_id=intent.acknowledgment_id,
         capture_mode=intent.capture_mode.value,
         indicator_acknowledged=intent.indicator_acknowledged,
         expires_at=intent.expires_at.isoformat(),

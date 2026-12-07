@@ -176,7 +176,11 @@ class DesktopPerceptionService:
                 frame.image_bytes,
                 image_format=frame.image_format,
                 max_chars=char_limit,
+                is_cancelled=lambda: self.intent_manager.is_cancelled(intent_id),
             )
+
+            if self.intent_manager.is_cancelled(intent_id):
+                raise CaptureCancelledError("Desktop capture was cancelled immediately after OCR.")
 
             # Resolve classification BEFORE ContextItem admission; window_title stays strictly in-memory
             effective_class = resolve_desktop_observation_classification(
@@ -186,11 +190,17 @@ class DesktopPerceptionService:
             )
             width, height = frame.width, frame.height
         finally:
-            if frame is not None:
-                zeroized = frame.dispose()
-            self.intent_manager.complete_intent(intent_id)
-            self.intent_manager.clear_native_indicator()
-            self._capture_lease_lock.release()
+            try:
+                if frame is not None:
+                    zeroized = frame.dispose()
+            finally:
+                try:
+                    self.intent_manager.complete_intent(intent_id)
+                finally:
+                    try:
+                        self.intent_manager.clear_native_indicator()
+                    finally:
+                        self._capture_lease_lock.release()
 
         # Persist ONLY strictly minimized metadata (never raw pixels, OCR text, window titles, PIDs, or HWNDs)
         verification_status = "buffer_zeroized_and_freed" if zeroized else "release_error"
@@ -372,6 +382,9 @@ class DesktopPerceptionService:
             override_instance=self._provider_override,
         )
 
+        if self.intent_manager.is_cancelled(intent_id):
+            raise CaptureCancelledError("Desktop observation cancelled before explanation.")
+
         try:
             healthy = await provider.check_health()
             if not healthy:
@@ -379,6 +392,8 @@ class DesktopPerceptionService:
                     f"Local reasoning runtime '{route.provider}' ({route.model_name}) is unavailable. "
                     "Screen context remains local and will not be forwarded to cloud providers."
                 )
+            if self.intent_manager.is_cancelled(intent_id):
+                raise CaptureCancelledError("Desktop observation cancelled before model inference.")
             explanation_text, _ = await provider.complete_chat(
                 compiled.messages,
                 options=GenerationOptions(temperature=0.2, max_tokens=384, think=False),

@@ -1,4 +1,4 @@
-"""Single-use, short-lived ObservationIntent and native indicator management for P11.5 Desktop Perception."""
+"""Single-use, short-lived ObservationIntent and one-time native indicator management for P11.5."""
 
 from __future__ import annotations
 
@@ -25,24 +25,27 @@ class CaptureMode(str, Enum):
 
 @dataclass
 class NativeIndicatorState:
-    """Server-side record of a verified native desktop companion ObservingDesktop indicator."""
+    """Server-side record of a verified one-time native companion ObservingDesktop indicator."""
 
+    ack_id: str | None = None
     active: bool = False
     capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW
     acknowledged_at: datetime | None = None
     expires_at: datetime | None = None
     acknowledged_by: str | None = None
+    consumed_for_intent: bool = False
 
 
 @dataclass
 class ObservationIntent:
     """Ephemeral, single-use record of explicit human capture intent.
 
-    Not a bearer permission token: bound to one authenticated operator, one capture
-    mode, verified native companion UI indicator acknowledgment, and a short TTL (<= 5s).
+    Bound to one authenticated operator, one capture mode, one unique native
+    bridge acknowledgment ID, and a short TTL (<= 5s).
     """
 
     intent_id: str
+    acknowledgment_id: str
     operator_id: str
     capture_mode: CaptureMode
     indicator_acknowledged: bool
@@ -54,11 +57,12 @@ class ObservationIntent:
 
 
 class ObservationIntentManager:
-    """Thread-safe, replay-protected manager for ObservationIntent and native indicator state."""
+    """Thread-safe, replay-protected manager for one-time acknowledgments and ObservationIntents."""
 
     def __init__(self, max_ttl_seconds: int | None = None) -> None:
         self._lock = threading.Lock()
         self._intents: dict[str, ObservationIntent] = {}
+        self._used_ack_ids: set[str] = set()
         self._max_ttl = max_ttl_seconds or settings.DESKTOP_OBSERVATION_INTENT_TTL_SECONDS
         self._indicator = NativeIndicatorState()
 
@@ -66,6 +70,8 @@ class ObservationIntentManager:
         expired = [k for k, v in self._intents.items() if now > v.expires_at + timedelta(seconds=60)]
         for k in expired:
             del self._intents[k]
+        if len(self._used_ack_ids) > 1024:
+            self._used_ack_ids.clear()
 
     def _clear_indicator_locked(self) -> None:
         self._indicator = NativeIndicatorState()
@@ -77,10 +83,10 @@ class ObservationIntentManager:
         capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW,
         ttl_seconds: int = 10,
     ) -> NativeIndicatorState:
-        """Record native companion UI ObservingDesktop indicator acknowledgment.
+        """Record a fresh one-time native companion ObservingDesktop indicator acknowledgment.
 
         Must ONLY be called by a verified native bridge caller (`desktop_bridge` via
-        `X-Pico-Bridge-Proof: v2`), never by an unverified or token-only HTTP caller.
+        `X-Pico-Bridge-Proof: v2`). Generates a unique `ack_id` usable for at most one intent.
         """
         if bridge_principal != "desktop_bridge":
             raise AuthorizationError("Only verified native desktop bridge may acknowledge capture indicator.")
@@ -89,13 +95,16 @@ class ObservationIntentManager:
 
         now = utc_now()
         bounded_ttl = min(max(1, ttl_seconds), 15)
+        ack_id = f"ack_{uuid.uuid4().hex[:16]}"
         with self._lock:
             self._indicator = NativeIndicatorState(
+                ack_id=ack_id,
                 active=True,
                 capture_mode=capture_mode,
                 acknowledged_at=now,
                 expires_at=now + timedelta(seconds=bounded_ttl),
                 acknowledged_by=bridge_principal,
+                consumed_for_intent=False,
             )
             return self._indicator
 
@@ -122,10 +131,11 @@ class ObservationIntentManager:
         self,
         *,
         operator_id: str,
+        acknowledgment_id: str,
         capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW,
         ttl_seconds: int | None = None,
     ) -> ObservationIntent:
-        """Issue a single-use ObservationIntent iff capture is enabled and native indicator is active."""
+        """Issue exactly one ObservationIntent by atomically consuming a unique native acknowledgment."""
         if not settings.PERCEPTION_ENABLED or not settings.DESKTOP_CAPTURE_ENABLED:
             raise AuthorizationError("Desktop screen capture is disabled by default.")
 
@@ -137,8 +147,17 @@ class ObservationIntentManager:
         if not operator_id or not operator_id.strip():
             raise AuthorizationError("Authenticated operator identity is required for ObservationIntent.")
 
+        clean_ack = (acknowledgment_id or "").strip()
+        if not clean_ack:
+            raise AuthorizationError("Native indicator acknowledgment_id is required.")
+
         now = utc_now()
         with self._lock:
+            if clean_ack in self._used_ack_ids:
+                raise AuthorizationError(
+                    "Native indicator acknowledgment replay rejected: already consumed."
+                )
+
             if (
                 not self._indicator.active
                 or self._indicator.expires_at is None
@@ -151,9 +170,22 @@ class ObservationIntentManager:
                     "Verified native desktop companion ObservingDesktop indicator is not active."
                 )
 
+            if self._indicator.ack_id != clean_ack:
+                raise AuthorizationError("Acknowledgment ID does not match active native capture indicator.")
+
+            if self._indicator.consumed_for_intent:
+                raise AuthorizationError(
+                    "Native indicator acknowledgment already issued an ObservationIntent."
+                )
+
+            # Atomically consume acknowledgment for intent issuance while keeping indicator visible during capture
+            self._indicator.consumed_for_intent = True
+            self._used_ack_ids.add(clean_ack)
+
             effective_ttl = min(max(1, ttl_seconds or self._max_ttl), self._max_ttl)
             intent = ObservationIntent(
                 intent_id=f"obs_{uuid.uuid4().hex[:16]}",
+                acknowledgment_id=clean_ack,
                 operator_id=operator_id.strip(),
                 capture_mode=capture_mode,
                 indicator_acknowledged=True,
@@ -203,6 +235,7 @@ class ObservationIntentManager:
                 or self._indicator.expires_at is None
                 or now > self._indicator.expires_at
                 or self._indicator.acknowledged_by != "desktop_bridge"
+                or self._indicator.ack_id != intent.acknowledgment_id
             ):
                 self._clear_indicator_locked()
                 raise AuthorizationError(
