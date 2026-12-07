@@ -2203,7 +2203,8 @@ pub async fn dispatch_verified_bridge_post(
 /// 2. Acknowledge indicator via `/api/perception/desktop/indicator/acknowledge` (one-time ack_id).
 /// 3. Request single-use ObservationIntent via `/api/perception/desktop/intent`.
 /// 4. Invoke `/api/perception/desktop/explain` (active-window capture + WinRT OCR + local explanation).
-/// 5. Always clear native indicator and active intent ID on success, error, or cancellation.
+/// 5. Always clear native indicator and active intent ID on success, error, or cancellation,
+///    propagating any cleanup failure without silently masking the primary result.
 pub async fn execute_native_explain_active_window<FOn, FOff>(
     port: u16,
     job_object: &Arc<JobObject>,
@@ -2216,10 +2217,20 @@ pub async fn execute_native_explain_active_window<FOn, FOff>(
 ) -> Result<String, String>
 where
     FOn: FnOnce() -> Result<(), String>,
-    FOff: FnOnce(),
+    FOff: FnOnce() -> Result<(), String>,
 {
     // 1. Transition native companion HWND into ObservingDesktop before bridge acknowledgment
-    on_indicator_on()?;
+    if let Err(on_err) = on_indicator_on() {
+        let mut guard = active_intent_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        drop(guard);
+        if let Err(off_err) = on_indicator_off() {
+            return Err(format!("{} (cleanup also failed: {})", on_err, off_err));
+        }
+        return Err(on_err);
+    }
 
     let result: Result<String, String> = async {
         // 2. Acknowledge native indicator and obtain one-time acknowledgment_id
@@ -2309,10 +2320,15 @@ where
     .await;
 
     // 5. Deterministic cleanup on every exit path (success, error, cancellation)
-    if let Ok(mut guard) = active_intent_id.lock() {
+    {
+        let mut guard = active_intent_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
     }
-    let _ = dispatch_verified_bridge_post(
+
+    let mut cleanup_errors: Vec<String> = Vec::new();
+    match dispatch_verified_bridge_post(
         port,
         job_object,
         launch_secret,
@@ -2320,8 +2336,34 @@ where
         "/api/perception/desktop/indicator/clear",
         b"",
     )
-    .await;
-    on_indicator_off();
+    .await
+    {
+        Ok((status_code, body)) if status_code != hyper::StatusCode::OK => {
+            cleanup_errors.push(format!(
+                "Bridge indicator clear rejected ({}): {}",
+                status_code, body
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            cleanup_errors.push(format!("Bridge indicator clear failed: {}", err));
+        }
+    }
+
+    if let Err(off_err) = on_indicator_off() {
+        cleanup_errors.push(format!("Native indicator reset failed: {}", off_err));
+    }
+
+    if !cleanup_errors.is_empty() {
+        let combined = cleanup_errors.join("; ");
+        return match result {
+            Ok(_) => Err(format!(
+                "Desktop observation completed, but cleanup failed: {}",
+                combined
+            )),
+            Err(op_err) => Err(format!("{} (cleanup also failed: {})", op_err, combined)),
+        };
+    }
 
     result
 }
@@ -2718,5 +2760,67 @@ mod tests {
         let len = buffer.0.len();
         drop(buffer);
         assert!(len > 0);
+    }
+
+    #[test]
+    fn test_execute_native_explain_on_indicator_failure_runs_cleanup_and_combines_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let job_object = Arc::new(JobObject::new().unwrap());
+        let active_intent = std::sync::Mutex::new(Some("stale_intent".to_string()));
+        let off_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let off_called_clone = Arc::clone(&off_called);
+
+        let res = rt.block_on(execute_native_explain_active_window(
+            0,
+            &job_object,
+            "secret",
+            None,
+            "What is on screen?",
+            &active_intent,
+            || Err("indicator transition failed".to_string()),
+            move || {
+                off_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("indicator reset failed".to_string())
+            },
+        ));
+
+        assert!(off_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(active_intent.lock().unwrap().is_none());
+        let err = res.unwrap_err();
+        assert!(err.contains("indicator transition failed"));
+        assert!(err.contains("cleanup also failed: indicator reset failed"));
+    }
+
+    #[test]
+    fn test_execute_native_explain_surfaces_cleanup_failure_without_masking_primary_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let job_object = Arc::new(JobObject::new().unwrap());
+        let active_intent = std::sync::Mutex::new(None);
+        let off_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let off_called_clone = Arc::clone(&off_called);
+
+        // Bind a closed/non-listening port so ack fails, while on_indicator_off also fails.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let res = rt.block_on(execute_native_explain_active_window(
+            unused_port,
+            &job_object,
+            "secret",
+            None,
+            "What is on screen?",
+            &active_intent,
+            || Ok(()),
+            move || {
+                off_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("HWND reset failed".to_string())
+            },
+        ));
+
+        assert!(off_called.load(std::sync::atomic::Ordering::SeqCst));
+        let err = res.unwrap_err();
+        assert!(err.contains("cleanup also failed"));
+        assert!(err.contains("HWND reset failed"));
     }
 }

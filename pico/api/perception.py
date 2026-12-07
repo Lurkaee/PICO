@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -561,7 +563,7 @@ def cancel_desktop_observation_intent(
     response_model=DesktopObserveResponse,
     summary="Execute explicit-consent active-window capture and local OCR extraction",
 )
-def observe_desktop_window(
+async def observe_desktop_window(
     payload: DesktopObserveRequest,
     request: Request,
     auth_ctx: AuthorizationContext = Depends(get_authorization_context),
@@ -570,7 +572,8 @@ def observe_desktop_window(
     operator_id = _require_desktop_operator(request, auth_ctx)
     service = DesktopPerceptionService(db=db)
     try:
-        obs = service.observe_active_desktop(
+        obs = await asyncio.to_thread(
+            service.observe_active_desktop,
             intent_id=payload.observation_intent_id,
             operator_id=operator_id,
             capture_mode=payload.capture_mode,

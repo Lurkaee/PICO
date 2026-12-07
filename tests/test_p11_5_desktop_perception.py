@@ -959,3 +959,223 @@ def test_one_time_acknowledgment_uniqueness_and_replay_rejection(monkeypatch):
     # Reusing ack2 for a second intent fails closed
     with pytest.raises(AuthorizationError, match="replay rejected"):
         mgr.issue_intent(operator_id="op_1", acknowledgment_id=ack2.ack_id)
+
+
+def test_http_explain_concurrent_cancel_does_not_block_event_loop(monkeypatch, tmp_path):
+    """Real HTTP concurrency test: POST /desktop/intent/{id}/cancel must cancel an in-flight POST /desktop/explain."""
+    import json
+    import subprocess
+    import httpx
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from pico.db.base import Base
+    from pico.db.session import get_db
+    import pico.services.desktop_perception_service as dps_mod
+
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    secret = "test-bridge-secret-p11-5-concurrent-cancel"
+    set_bridge_secret(secret)
+
+    engine_db = create_engine(f"sqlite:///{tmp_path / 'http_cancel.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine_db)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine_db)
+
+    def _override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+
+    fresh_mgr = ObservationIntentManager()
+    monkeypatch.setattr(dps_mod, "_shared_intent_manager", fresh_mgr)
+
+    buf = _make_synthetic_bmp()
+    frame = CapturedFrame(image_bytes=buf, width=64, height=32, window_title="Terminal")
+    ocr_started = asyncio.Event()
+    spawned_procs: list[subprocess.Popen] = []
+
+    class _BlockedSubprocessOcr(WindowsWinRtOcrEngine):
+        def is_available(self) -> bool:
+            return True
+
+        def _spawn_ocr_process(self):
+            p = subprocess.Popen(
+                [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(10)"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            spawned_procs.append(p)
+            return p
+
+    blocking_ocr = _BlockedSubprocessOcr(timeout_seconds=10.0, poll_interval_seconds=0.02)
+    orig_extract = blocking_ocr.extract_text
+
+    def _signaling_extract(*args, **kwargs):
+        # Signal from worker thread when OCR starts; asyncio loop stays free to serve /cancel
+        loop.call_soon_threadsafe(ocr_started.set)
+        return orig_extract(*args, **kwargs)
+
+    monkeypatch.setattr(blocking_ocr, "extract_text", _signaling_extract)
+
+    provider = _RecordingLocalProvider(healthy=True)
+
+    class _PatchedDesktopPerceptionService(DesktopPerceptionService):
+        def __init__(self, db=None, **kwargs):
+            super().__init__(
+                db=db,
+                intent_manager=fresh_mgr,
+                capturer=_StubCapturer(frame=frame),
+                ocr_engine=blocking_ocr,
+                provider=provider,
+            )
+
+    monkeypatch.setattr("pico.api.perception.DesktopPerceptionService", _PatchedDesktopPerceptionService)
+
+    async def _run_concurrent_http():
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            ack_body = b'{"capture_mode":"active_window","ttl_seconds":10}'
+            resp_ack = await client.post(
+                "/api/perception/desktop/indicator/acknowledge",
+                content=ack_body,
+                headers=_bridge_headers(secret, "POST", "/api/perception/desktop/indicator/acknowledge", ack_body),
+            )
+            assert resp_ack.status_code == 200
+            ack_id = resp_ack.json()["acknowledgment_id"]
+
+            intent_body = json.dumps({"acknowledgment_id": ack_id, "capture_mode": "active_window", "ttl_seconds": 5}).encode()
+            resp_intent = await client.post(
+                "/api/perception/desktop/intent",
+                content=intent_body,
+                headers=_bridge_headers(secret, "POST", "/api/perception/desktop/intent", intent_body),
+            )
+            assert resp_intent.status_code == 201
+            intent_id = resp_intent.json()["intent_id"]
+
+            explain_body = json.dumps({
+                "observation_intent_id": intent_id,
+                "question": "Explain active window",
+                "capture_mode": "active_window",
+            }).encode()
+            explain_task = asyncio.create_task(
+                client.post(
+                    "/api/perception/desktop/explain",
+                    content=explain_body,
+                    headers=_bridge_headers(secret, "POST", "/api/perception/desktop/explain", explain_body),
+                )
+            )
+
+            await asyncio.wait_for(ocr_started.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+
+            cancel_target = f"/api/perception/desktop/intent/{intent_id}/cancel"
+            resp_cancel = await client.post(
+                cancel_target,
+                content=b"",
+                headers=_bridge_headers(secret, "POST", cancel_target, b""),
+            )
+            assert resp_cancel.status_code == 200
+            assert resp_cancel.json()["cancelled"] is True
+
+            resp_explain = await asyncio.wait_for(explain_task, timeout=3.0)
+            assert resp_explain.status_code >= 400
+            assert "cancelled" in resp_explain.text.lower()
+
+    loop: asyncio.AbstractEventLoop
+    try:
+        asyncio.run(_run_concurrent_http())
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        set_bridge_secret(None)
+
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].poll() is not None
+    assert frame.zeroized is True
+    assert len(buf) == 0
+    assert fresh_mgr.is_native_indicator_active() is False
+    assert provider.recorded_messages == []
+    assert DesktopPerceptionService._capture_lease_lock.acquire(blocking=False)
+    DesktopPerceptionService._capture_lease_lock.release()
+
+
+def test_cancellation_during_streaming_inference_after_ocr_completes(monkeypatch, tmp_path):
+    """Cancel during post-OCR local LLM inference: indicator released early, intent cancellable until inference finishes."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from pico.db.base import Base
+
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    engine_db = create_engine(f"sqlite:///{tmp_path / 'cancel_stream.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine_db)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine_db)()
+
+    mgr = ObservationIntentManager()
+    intent = _issue_verified_intent(mgr, operator_id="op_1")
+    buf = _make_synthetic_bmp()
+    frame = CapturedFrame(image_bytes=buf, width=64, height=32, window_title="Editor")
+
+    indicator_active_during_inference: list[bool] = []
+    lease_free_during_inference: list[bool] = []
+
+    class _StreamingCancellingProvider(ModelProvider):
+        @property
+        def metadata(self) -> ProviderMetadata:
+            return ProviderMetadata(name="ollama", model_name="qwen3.5:2b", supports_streaming=True, is_local=True)
+
+        async def check_health(self) -> bool:
+            return True
+
+        async def stream_chat(self, messages: list[ChatMessage], options: GenerationOptions | None = None):
+            # Verify capture indicator and lease were ALREADY released when capture+OCR ended
+            indicator_active_during_inference.append(mgr.is_native_indicator_active())
+            free = DesktopPerceptionService._capture_lease_lock.acquire(blocking=False)
+            lease_free_during_inference.append(free)
+            if free:
+                DesktopPerceptionService._capture_lease_lock.release()
+
+            yield TokenEvent(delta="partial ")
+            # User cancels mid-stream before second token
+            mgr.cancel_intent(intent.intent_id, operator_id="op_1")
+            yield TokenEvent(delta="ignored")
+            yield DoneEvent(finish_reason="stop")
+
+    svc = DesktopPerceptionService(
+        db=db,
+        intent_manager=mgr,
+        capturer=_StubCapturer(frame=frame),
+        ocr_engine=_StubOcrEngine(text="Build failed with exit code 1"),
+        provider=_StreamingCancellingProvider(),
+    )
+
+    try:
+        with pytest.raises(CaptureCancelledError, match="cancelled during model inference"):
+            asyncio.run(
+                svc.explain_desktop_observation(
+                    intent_id=intent.intent_id,
+                    operator_id="op_1",
+                    question="Why did it fail?",
+                )
+            )
+
+        assert indicator_active_during_inference == [False]
+        assert lease_free_during_inference == [True]
+        assert frame.zeroized is True
+        assert len(buf) == 0
+
+        # Intent is finalized on exit, so post-completion cancel is rejected
+        with pytest.raises(AuthorizationError, match="already been completed"):
+            mgr.cancel_intent(intent.intent_id, operator_id="op_1")
+
+        # Transient minimized PerceptionEvent from OCR phase remains scrubbed & transient-only
+        rows = db.query(PerceptionEvent).all()
+        assert len(rows) == 1
+        assert rows[0].raw_payload_scrubbed is True
+        assert rows[0].retention_policy == "transient_only"
+    finally:
+        db.close()

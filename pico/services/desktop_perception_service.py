@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -26,7 +27,7 @@ from pico.perception.desktop.ocr import BaseDesktopOcrEngine, OcrResult, Windows
 from pico.providers.base import ModelProvider
 from pico.providers.errors import ProviderError
 from pico.providers.factory import ProviderFactory
-from pico.providers.types import GenerationOptions
+from pico.providers.types import DoneEvent, GenerationOptions, TokenEvent
 from pico.repositories.perception_event_repo import PerceptionEventRepository
 from pico.schemas.context import ContextItem
 from pico.services.context_compiler import ContextCompiler
@@ -141,8 +142,15 @@ class DesktopPerceptionService:
         capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW,
         max_ocr_chars: int | None = None,
         requested_classification: str | None = None,
+        finalize_operation: bool = True,
     ) -> DesktopObservationResult:
-        """Execute single-lease, explicit-consent desktop capture and local OCR with immediate zeroization."""
+        """Execute single-lease, explicit-consent desktop capture and local OCR with immediate zeroization.
+
+        When ``finalize_operation`` is ``False`` (used by ``explain_desktop_observation``), the
+        ephemeral capture buffer, native indicator, and capture lease are still released immediately
+        once capture+OCR completes, while ``complete_intent(intent_id)`` is deferred until the
+        subsequent explanation phase finishes (unless capture/OCR fails or is cancelled).
+        """
         if not settings.PERCEPTION_ENABLED or not settings.DESKTOP_CAPTURE_ENABLED:
             raise AuthorizationError("Desktop screen capture is disabled by default.")
 
@@ -153,6 +161,7 @@ class DesktopPerceptionService:
 
         frame: CapturedFrame | None = None
         zeroized = False
+        capture_phase_ok = False
         try:
             self.intent_manager.consume_intent(
                 intent_id=intent_id,
@@ -189,13 +198,15 @@ class DesktopPerceptionService:
                 requested_classification=requested_classification,
             )
             width, height = frame.width, frame.height
+            capture_phase_ok = True
         finally:
             try:
                 if frame is not None:
                     zeroized = frame.dispose()
             finally:
                 try:
-                    self.intent_manager.complete_intent(intent_id)
+                    if finalize_operation or not capture_phase_ok:
+                        self.intent_manager.complete_intent(intent_id)
                 finally:
                     try:
                         self.intent_manager.clear_native_indicator()
@@ -282,144 +293,174 @@ class DesktopPerceptionService:
         max_ocr_chars: int | None = None,
         requested_classification: str | None = None,
     ) -> DesktopExplanationResult:
-        """Capture, extract OCR, compile quarantined context, route locally, and explain."""
+        """Capture, extract OCR, compile quarantined context, route locally, and explain.
+
+        Runs synchronous capture/OCR in a worker thread via ``asyncio.to_thread`` so the FastAPI
+        event loop remains responsive to concurrent ``/desktop/intent/{intent_id}/cancel`` calls.
+
+        If cancelled after OCR completes (during context compilation or local model inference),
+        ``observe_active_desktop`` has already recorded the strictly minimized ``TRANSIENT_ONLY``
+        ``PerceptionEvent`` (with ``raw_payload_scrubbed=True``, zero pixels/OCR/title stored),
+        while explanation generation aborts with ``CaptureCancelledError`` and no explanation
+        output is returned or persisted.
+        """
         if not question or not question.strip():
             raise ValidationError("A user question is required to explain desktop context.")
 
-        obs = self.observe_active_desktop(
-            intent_id=intent_id,
-            operator_id=operator_id,
-            capture_mode=capture_mode,
-            max_ocr_chars=max_ocr_chars,
-            requested_classification=requested_classification,
-        )
-
-        if not obs.ocr_available:
-            return DesktopExplanationResult(
-                event_id=obs.event_id,
-                question=question.strip(),
-                observation_summary=(
-                    f"Captured {obs.capture_mode} ({obs.width}x{obs.height}), "
-                    f"but local OCR runtime ({obs.ocr_engine}) is unavailable."
-                ),
-                explanation=(
-                    "Local OCR extraction is unavailable on this host, so screen text could not be read. "
-                    "No image was uploaded to any cloud service."
-                ),
-                uncertainty_note="OCR extraction unavailable; no visual or textual interpretation performed.",
-                data_classification=obs.data_classification,
-                provider_used="none",
-                model_used="none",
-                local_only=True,
-                raw_buffer_scrubbed=obs.raw_buffer_scrubbed,
-                tools_dispatched=False,
-                ocr_available=False,
+        try:
+            obs = await asyncio.to_thread(
+                self.observe_active_desktop,
+                intent_id=intent_id,
+                operator_id=operator_id,
+                capture_mode=capture_mode,
+                max_ocr_chars=max_ocr_chars,
+                requested_classification=requested_classification,
+                finalize_operation=False,
             )
 
-        if not obs.extracted_text.strip():
+            if self.intent_manager.is_cancelled(intent_id):
+                raise CaptureCancelledError("Desktop observation cancelled before explanation.")
+
+            if not obs.ocr_available:
+                return DesktopExplanationResult(
+                    event_id=obs.event_id,
+                    question=question.strip(),
+                    observation_summary=(
+                        f"Captured {obs.capture_mode} ({obs.width}x{obs.height}), "
+                        f"but local OCR runtime ({obs.ocr_engine}) is unavailable."
+                    ),
+                    explanation=(
+                        "Local OCR extraction is unavailable on this host, so screen text could not be read. "
+                        "No image was uploaded to any cloud service."
+                    ),
+                    uncertainty_note="OCR extraction unavailable; no visual or textual interpretation performed.",
+                    data_classification=obs.data_classification,
+                    provider_used="none",
+                    model_used="none",
+                    local_only=True,
+                    raw_buffer_scrubbed=obs.raw_buffer_scrubbed,
+                    tools_dispatched=False,
+                    ocr_available=False,
+                )
+
+            if not obs.extracted_text.strip():
+                return DesktopExplanationResult(
+                    event_id=obs.event_id,
+                    question=question.strip(),
+                    observation_summary=(
+                        f"Captured {obs.capture_mode} ({obs.width}x{obs.height}) via {obs.ocr_engine}; "
+                        "no readable text was detected."
+                    ),
+                    explanation=(
+                        "Local OCR found no readable text in the captured window. "
+                        "Graphical icons or non-text UI elements cannot be interpreted without a local VLM."
+                    ),
+                    uncertainty_note="CPU OCR extracts readable text only and does not interpret icons or layout.",
+                    data_classification=obs.data_classification,
+                    provider_used="none",
+                    model_used="none",
+                    local_only=True,
+                    raw_buffer_scrubbed=obs.raw_buffer_scrubbed,
+                    tools_dispatched=False,
+                    ocr_available=True,
+                )
+
+            # Compile strictly budgeted context via existing ContextCompiler
+            items = [
+                ContextItem(
+                    id="ctx_sys_desktop_explain",
+                    item_type="system_prompt",
+                    role="system",
+                    content=_SYSTEM_EXPLAIN_PROMPT,
+                    source_provenance="system:p11_5_desktop_explain",
+                    data_classification="INTERNAL",
+                    priority=100,
+                    is_mandatory=True,
+                ),
+                self.build_quarantined_context_item(obs),
+                ContextItem(
+                    id=f"ctx_usr_{uuid.uuid4().hex[:8]}",
+                    item_type="conversation_message",
+                    role="user",
+                    content=question.strip(),
+                    source_provenance="user:explicit_request",
+                    data_classification="INTERNAL",
+                    priority=90,
+                    is_mandatory=False,
+                ),
+            ]
+            compiled = self.context_compiler.compile(items)
+
+            # Enforce local-only privacy routing (NEVER cloud)
+            route = self.routing_service.resolve_route(
+                task_category="general_chat",
+                data_classification=compiled.effective_classification,
+                context_classifications=[it.data_classification for it in compiled.items],
+                cloud_approved=False,
+            )
+            if route.provider == "cloud" or route.cloud_approved:
+                raise AuthorizationError(
+                    "Privacy boundary violation: screen-derived context must remain strictly local."
+                )
+
+            provider = ProviderFactory.get_provider(
+                provider_name=route.provider,
+                model_name=route.model_name,
+                override_instance=self._provider_override,
+            )
+
+            if self.intent_manager.is_cancelled(intent_id):
+                raise CaptureCancelledError("Desktop observation cancelled before explanation.")
+
+            try:
+                healthy = await provider.check_health()
+                if not healthy:
+                    raise ExecutionError(
+                        f"Local reasoning runtime '{route.provider}' ({route.model_name}) is unavailable. "
+                        "Screen context remains local and will not be forwarded to cloud providers."
+                    )
+                if self.intent_manager.is_cancelled(intent_id):
+                    raise CaptureCancelledError("Desktop observation cancelled before model inference.")
+
+                collected: list[str] = []
+                async for stream_event in provider.stream_chat(
+                    compiled.messages,
+                    options=GenerationOptions(temperature=0.2, max_tokens=384, think=False),
+                ):
+                    if self.intent_manager.is_cancelled(intent_id):
+                        raise CaptureCancelledError("Desktop observation cancelled during model inference.")
+                    if isinstance(stream_event, TokenEvent):
+                        collected.append(stream_event.delta)
+                    elif isinstance(stream_event, DoneEvent):
+                        break
+
+                if self.intent_manager.is_cancelled(intent_id):
+                    raise CaptureCancelledError("Desktop observation cancelled after model inference.")
+                explanation_text = "".join(collected)
+            except ProviderError as exc:
+                raise ExecutionError(
+                    f"Local reasoning runtime unavailable ({exc}). "
+                    "Screen context remains local and was not sent to cloud providers."
+                ) from exc
+
             return DesktopExplanationResult(
                 event_id=obs.event_id,
                 question=question.strip(),
                 observation_summary=(
-                    f"Captured {obs.capture_mode} ({obs.width}x{obs.height}) via {obs.ocr_engine}; "
-                    "no readable text was detected."
+                    f"Observed {obs.character_count} characters via {obs.ocr_engine} "
+                    f"from {obs.capture_mode} ({obs.width}x{obs.height})."
                 ),
-                explanation=(
-                    "Local OCR found no readable text in the captured window. "
-                    "Graphical icons or non-text UI elements cannot be interpreted without a local VLM."
+                explanation=explanation_text.strip(),
+                uncertainty_note=(
+                    "Grounded in local CPU OCR text only; non-text graphics/icons are not inspected."
                 ),
-                uncertainty_note="CPU OCR extracts readable text only and does not interpret icons or layout.",
-                data_classification=obs.data_classification,
-                provider_used="none",
-                model_used="none",
+                data_classification=compiled.effective_classification,
+                provider_used=route.provider,
+                model_used=route.model_name,
                 local_only=True,
                 raw_buffer_scrubbed=obs.raw_buffer_scrubbed,
                 tools_dispatched=False,
                 ocr_available=True,
             )
-
-        # Compile strictly budgeted context via existing ContextCompiler
-        items = [
-            ContextItem(
-                id="ctx_sys_desktop_explain",
-                item_type="system_prompt",
-                role="system",
-                content=_SYSTEM_EXPLAIN_PROMPT,
-                source_provenance="system:p11_5_desktop_explain",
-                data_classification="INTERNAL",
-                priority=100,
-                is_mandatory=True,
-            ),
-            self.build_quarantined_context_item(obs),
-            ContextItem(
-                id=f"ctx_usr_{uuid.uuid4().hex[:8]}",
-                item_type="conversation_message",
-                role="user",
-                content=question.strip(),
-                source_provenance="user:explicit_request",
-                data_classification="INTERNAL",
-                priority=90,
-                is_mandatory=False,
-            ),
-        ]
-        compiled = self.context_compiler.compile(items)
-
-        # Enforce local-only privacy routing (NEVER cloud)
-        route = self.routing_service.resolve_route(
-            task_category="general_chat",
-            data_classification=compiled.effective_classification,
-            context_classifications=[it.data_classification for it in compiled.items],
-            cloud_approved=False,
-        )
-        if route.provider == "cloud" or route.cloud_approved:
-            raise AuthorizationError(
-                "Privacy boundary violation: screen-derived context must remain strictly local."
-            )
-
-        provider = ProviderFactory.get_provider(
-            provider_name=route.provider,
-            model_name=route.model_name,
-            override_instance=self._provider_override,
-        )
-
-        if self.intent_manager.is_cancelled(intent_id):
-            raise CaptureCancelledError("Desktop observation cancelled before explanation.")
-
-        try:
-            healthy = await provider.check_health()
-            if not healthy:
-                raise ExecutionError(
-                    f"Local reasoning runtime '{route.provider}' ({route.model_name}) is unavailable. "
-                    "Screen context remains local and will not be forwarded to cloud providers."
-                )
-            if self.intent_manager.is_cancelled(intent_id):
-                raise CaptureCancelledError("Desktop observation cancelled before model inference.")
-            explanation_text, _ = await provider.complete_chat(
-                compiled.messages,
-                options=GenerationOptions(temperature=0.2, max_tokens=384, think=False),
-            )
-        except ProviderError as exc:
-            raise ExecutionError(
-                f"Local reasoning runtime unavailable ({exc}). "
-                "Screen context remains local and was not sent to cloud providers."
-            ) from exc
-
-        return DesktopExplanationResult(
-            event_id=obs.event_id,
-            question=question.strip(),
-            observation_summary=(
-                f"Observed {obs.character_count} characters via {obs.ocr_engine} "
-                f"from {obs.capture_mode} ({obs.width}x{obs.height})."
-            ),
-            explanation=explanation_text.strip(),
-            uncertainty_note=(
-                "Grounded in local CPU OCR text only; non-text graphics/icons are not inspected."
-            ),
-            data_classification=compiled.effective_classification,
-            provider_used=route.provider,
-            model_used=route.model_name,
-            local_only=True,
-            raw_buffer_scrubbed=obs.raw_buffer_scrubbed,
-            tools_dispatched=False,
-            ocr_available=True,
-        )
+        finally:
+            self.intent_manager.complete_intent(intent_id)
