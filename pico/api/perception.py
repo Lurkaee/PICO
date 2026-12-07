@@ -318,7 +318,16 @@ def list_perception_events(
             event_type=item.event_type,
             source_device_id=item.source_device_id,
             data_classification=item.data_classification,
-            confidence=item.confidence,
+            confidence=(
+                None
+                if (item.confidence is None or item.confidence < 0.0 or (item.structured_data or {}).get("confidence_available") is False)
+                else item.confidence
+            ),
+            confidence_available=(
+                False
+                if (item.confidence is None or item.confidence < 0.0 or (item.structured_data or {}).get("confidence_available") is False)
+                else True
+            ),
             structured_data=item.structured_data,
             provenance=item.provenance,
             retention_policy=item.retention_policy,
@@ -349,13 +358,15 @@ def correlate_events(
 # --- P11.5 Contextual Desktop Perception Endpoints ---
 
 
+class DesktopIndicatorAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
+    ttl_seconds: int = Field(default=10, ge=1, le=15)
+
+
 class DesktopIntentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
-    indicator_acknowledged: bool = Field(
-        default=False,
-        description="Must be True to confirm companion UI capture indicator transition was acknowledged.",
-    )
     ttl_seconds: int = Field(default=5, ge=1, le=5)
 
 
@@ -381,6 +392,8 @@ class DesktopObserveResponse(BaseModel):
     height: int
     ocr_engine: str
     ocr_available: bool
+    ocr_confidence: float | None = None
+    ocr_confidence_available: bool = False
     character_count: int
     truncated: bool
     extracted_text: str
@@ -414,19 +427,37 @@ class DesktopExplainResponse(BaseModel):
 
 
 def _require_desktop_operator(request: Request, auth_ctx: AuthorizationContext) -> str:
-    """Enforce loopback + authenticated bridge proof or paired operator session."""
-    if not is_loopback_client(request):
+    """Strictly restrict desktop perception to verified loopback bridge proof or paired local operator session.
+
+    Approval-token-only callers, unauthenticated callers, and non-loopback callers fail closed.
+    """
+    if not is_loopback_client(request) or not auth_ctx.is_loopback:
         raise AuthorizationError("Desktop perception is strictly restricted to local loopback connections.")
-    bridge_verified = bool(getattr(request.state, "bridge_verified", False))
-    if not bridge_verified and not auth_ctx.is_authorized:
+    if not auth_ctx.is_authorized:
         raise AuthorizationError(
-            "Desktop perception requires an authenticated native bridge proof or paired operator session."
+            "Desktop perception requires an authenticated native bridge proof or paired local operator session."
         )
-    if auth_ctx.session and auth_ctx.session.approver:
-        return auth_ctx.session.approver
-    if auth_ctx.principal and auth_ctx.principal != "anonymous":
-        return auth_ctx.principal
-    return "desktop_bridge_operator"
+    if auth_ctx.method == "bridge_proof":
+        if not bool(getattr(request.state, "bridge_verified", False)) or auth_ctx.principal != "desktop_bridge":
+            raise AuthorizationError("Invalid native desktop bridge proof.")
+        return "desktop_bridge"
+    if auth_ctx.method == "operator_session":
+        if auth_ctx.session is None or auth_ctx.principal != "local_operator":
+            raise AuthorizationError("Invalid local operator session.")
+        return f"local_operator:{auth_ctx.session.session_id}"
+    raise AuthorizationError(
+        f"Authentication method '{auth_ctx.method}' is not permitted for desktop perception."
+    )
+
+
+def _require_native_bridge_only(request: Request, auth_ctx: AuthorizationContext) -> str:
+    """Strictly require verified native desktop companion bridge proof."""
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    if auth_ctx.method != "bridge_proof" or operator_id != "desktop_bridge":
+        raise AuthorizationError(
+            "Native capture indicator acknowledgment requires verified X-Pico-Bridge-Proof: v2 from the desktop companion."
+        )
+    return operator_id
 
 
 @router.get(
@@ -439,10 +470,49 @@ def get_desktop_perception_status(db: Session = Depends(get_db)) -> dict:
 
 
 @router.post(
+    "/desktop/indicator/acknowledge",
+    summary="Acknowledge native desktop companion ObservingDesktop indicator transition (bridge proof only)",
+)
+def acknowledge_desktop_indicator(
+    payload: DesktopIndicatorAckRequest,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    bridge_principal = _require_native_bridge_only(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    state = service.intent_manager.acknowledge_native_indicator(
+        bridge_principal=bridge_principal,
+        capture_mode=payload.capture_mode,
+        ttl_seconds=payload.ttl_seconds,
+    )
+    return {
+        "active": state.active,
+        "capture_mode": state.capture_mode.value,
+        "expires_at": state.expires_at.isoformat() if state.expires_at else None,
+    }
+
+
+@router.post(
+    "/desktop/indicator/clear",
+    summary="Clear active native desktop companion capture indicator",
+)
+def clear_desktop_indicator(
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    service.intent_manager.clear_native_indicator()
+    return {"active": False}
+
+
+@router.post(
     "/desktop/intent",
     response_model=DesktopIntentResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Issue single-use ObservationIntent after UI capture indicator acknowledgment",
+    summary="Issue single-use ObservationIntent after verified native indicator acknowledgment",
 )
 def issue_desktop_observation_intent(
     payload: DesktopIntentRequest,
@@ -455,7 +525,6 @@ def issue_desktop_observation_intent(
     intent = service.intent_manager.issue_intent(
         operator_id=operator_id,
         capture_mode=payload.capture_mode,
-        indicator_acknowledged=payload.indicator_acknowledged,
         ttl_seconds=payload.ttl_seconds,
     )
     return DesktopIntentResponse(
@@ -468,7 +537,7 @@ def issue_desktop_observation_intent(
 
 @router.post(
     "/desktop/intent/{intent_id}/cancel",
-    summary="Cancel an active or pending ObservationIntent",
+    summary="Cancel an active or pending ObservationIntent owned by the authenticated operator",
 )
 def cancel_desktop_observation_intent(
     intent_id: str,
@@ -476,10 +545,10 @@ def cancel_desktop_observation_intent(
     auth_ctx: AuthorizationContext = Depends(get_authorization_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    _require_desktop_operator(request, auth_ctx)
+    operator_id = _require_desktop_operator(request, auth_ctx)
     service = DesktopPerceptionService(db=db)
-    cancelled = service.intent_manager.cancel_intent(intent_id)
-    return {"intent_id": intent_id, "cancelled": cancelled}
+    service.intent_manager.cancel_intent(intent_id, operator_id=operator_id)
+    return {"intent_id": intent_id, "cancelled": True}
 
 
 @router.post(
@@ -513,6 +582,8 @@ def observe_desktop_window(
         height=obs.height,
         ocr_engine=obs.ocr_engine,
         ocr_available=obs.ocr_available,
+        ocr_confidence=obs.ocr_confidence,
+        ocr_confidence_available=obs.ocr_confidence_available,
         character_count=obs.character_count,
         truncated=obs.truncated,
         extracted_text=obs.extracted_text,

@@ -3164,18 +3164,17 @@ mod tests {
     fn observing_desktop_indicator_state_and_palette() {
         let mut anim = AnimationState::new(CompanionExpression::Online);
         assert!(anim.set_expression(CompanionExpression::ObservingDesktop));
-        assert_eq!(anim.effective_expression(), CompanionExpression::ObservingDesktop);
+        assert_eq!(
+            anim.effective_expression(),
+            CompanionExpression::ObservingDesktop
+        );
         assert!(anim.eye_openness() > 1.0);
 
         let palette = palette_for_expression(CompanionExpression::ObservingDesktop, false);
         assert_eq!(palette.rim_argb, 0xF0FB7185);
 
-        let contour = contour_params_for_expression(
-            CompanionExpression::ObservingDesktop,
-            1.04,
-            0,
-            false,
-        );
+        let contour =
+            contour_params_for_expression(CompanionExpression::ObservingDesktop, 1.04, 0, false);
         assert_eq!(contour.width_scale, 1.04);
     }
 }

@@ -14,7 +14,12 @@ from pico.perception.desktop.capture import (
     zeroize_bytearray,
 )
 from pico.perception.desktop.classification import resolve_desktop_observation_classification
-from pico.perception.desktop.intent import CaptureMode, ObservationIntent, ObservationIntentManager
+from pico.perception.desktop.intent import (
+    CaptureMode,
+    NativeIndicatorState,
+    ObservationIntent,
+    ObservationIntentManager,
+)
 from pico.perception.desktop.ocr import (
     BaseDesktopOcrEngine,
     OcrResult,

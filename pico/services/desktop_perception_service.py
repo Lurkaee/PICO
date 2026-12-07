@@ -66,6 +66,8 @@ class DesktopObservationResult:
     data_classification: str
     source_provenance: str
     raw_buffer_scrubbed: bool
+    ocr_confidence: float | None = None
+    ocr_confidence_available: bool = False
     timestamp: datetime = field(default_factory=utc_now)
 
 
@@ -118,12 +120,10 @@ class DesktopPerceptionService:
         return {
             "enabled": settings.PERCEPTION_ENABLED and settings.DESKTOP_CAPTURE_ENABLED,
             "desktop_capture_enabled": settings.DESKTOP_CAPTURE_ENABLED,
-            "full_screen_capture_enabled": settings.DESKTOP_FULL_SCREEN_CAPTURE_ENABLED,
-            "supported_capture_modes": (
-                ["active_window", "full_screen"]
-                if settings.DESKTOP_FULL_SCREEN_CAPTURE_ENABLED
-                else ["active_window"]
-            ),
+            "full_screen_capture_enabled": False,
+            "full_screen_capture_supported": False,
+            "supported_capture_modes": ["active_window"],
+            "native_indicator_active": self.intent_manager.is_native_indicator_active(),
             "ocr_available": self.ocr_engine.is_available(),
             "ocr_engine": self.ocr_engine.get_engine_name(),
             "vision_model_available": False,
@@ -188,6 +188,8 @@ class DesktopPerceptionService:
         finally:
             if frame is not None:
                 zeroized = frame.dispose()
+            self.intent_manager.complete_intent(intent_id)
+            self.intent_manager.clear_native_indicator()
             self._capture_lease_lock.release()
 
         # Persist ONLY strictly minimized metadata (never raw pixels, OCR text, window titles, PIDs, or HWNDs)
@@ -198,6 +200,7 @@ class DesktopPerceptionService:
             source_device_id=f"screen:{capture_mode.value}",
             data_classification=effective_class,
             confidence=ocr_res.confidence,
+            confidence_available=ocr_res.confidence_available,
             raw_payload_scrubbed=zeroized,
             structured_data={
                 "capability_id": "desktop.observe_active_window",
@@ -207,6 +210,7 @@ class DesktopPerceptionService:
                 "height": height,
                 "character_count": len(ocr_res.text),
                 "ocr_engine": ocr_res.engine_name,
+                "confidence_available": ocr_res.confidence_available,
                 "verification_result": verification_status,
             },
             provenance=f"untrusted_desktop:{capture_mode.value}",
@@ -228,6 +232,8 @@ class DesktopPerceptionService:
             data_classification=effective_class,
             source_provenance=event.provenance,
             raw_buffer_scrubbed=zeroized,
+            ocr_confidence=ocr_res.confidence,
+            ocr_confidence_available=ocr_res.confidence_available,
             timestamp=event.timestamp,
         )
 

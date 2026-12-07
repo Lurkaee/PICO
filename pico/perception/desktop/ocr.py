@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import base64
 import json
-import os
 import shutil
 import struct
 import subprocess
@@ -17,52 +15,73 @@ from pico.core.errors import ValidationError
 
 _WINRT_OCR_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-$b64 = [Console]::In.ReadToEnd().Trim()
-if ([string]::IsNullOrEmpty($b64)) {
-    throw 'Empty image payload'
-}
-$bytes = [Convert]::FromBase64String($b64)
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
-[Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
-[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+$bytes = $null
+$msIn = $null
+$ras = $null
+$writer = $null
+$decoder = $null
+$sbmp = $null
+try {
+    $inStream = [Console]::OpenStandardInput()
+    $msIn = New-Object System.IO.MemoryStream
+    $inStream.CopyTo($msIn)
+    $bytes = $msIn.ToArray()
+    if ($null -eq $bytes -or $bytes.Length -eq 0) {
+        throw 'Empty image payload'
+    }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
 
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-function Await-WinRt($WinRtTask, $ResultType) {
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    $netTask.Result
-}
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    function Await-WinRt($WinRtTask, $ResultType) {
+        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        $netTask.Result
+    }
 
-$ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-$writer = New-Object Windows.Storage.Streams.DataWriter($ras)
-$writer.WriteBytes($bytes)
-Await-WinRt ($writer.StoreAsync()) ([uint32]) | Out-Null
-$ras.Seek(0)
-$decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$sbmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $ocr) {
-    throw 'Windows.Media.Ocr.OcrEngine unavailable for current user profile languages'
+    $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    $writer = New-Object Windows.Storage.Streams.DataWriter($ras)
+    $writer.WriteBytes($bytes)
+    Await-WinRt ($writer.StoreAsync()) ([uint32]) | Out-Null
+    $ras.Seek(0)
+    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $sbmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if ($null -eq $ocr) {
+        throw 'Windows.Media.Ocr.OcrEngine unavailable for current user profile languages'
+    }
+    $res = Await-WinRt ($ocr.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
+    $out = @{ text = $res.Text; lang = $ocr.RecognizerLanguage.LanguageTag }
+    $out | ConvertTo-Json -Compress
+} finally {
+    if ($null -ne $bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
+    if ($null -ne $sbmp) { $sbmp.Dispose() }
+    if ($null -ne $writer) { $writer.Dispose() }
+    if ($null -ne $ras) { $ras.Dispose() }
+    if ($null -ne $msIn) { $msIn.Dispose() }
 }
-$res = Await-WinRt ($ocr.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
-[Array]::Clear($bytes, 0, $bytes.Length)
-$out = @{ text = $res.Text; lang = $ocr.RecognizerLanguage.LanguageTag }
-$out | ConvertTo-Json -Compress
 """
 
 
 @dataclass
 class OcrResult:
-    """Structured result from local OCR extraction."""
+    """Structured result from local OCR extraction.
+
+    confidence is None and confidence_available is False whenever the underlying
+    OCR runtime (such as Windows.Media.Ocr.OcrResult) does not emit a calibrated
+    confidence score. Unknown confidence is never fabricated as 0.0 or a constant.
+    """
 
     text: str
-    confidence: float
     engine_name: str
     available: bool
+    confidence: float | None = None
+    confidence_available: bool = False
     truncated: bool = False
     error: str | None = None
 
@@ -155,9 +174,10 @@ class BaseDesktopOcrEngine(ABC):
 
 
 class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
-    """Local CPU OCR using Windows 11 built-in Windows.Media.Ocr.OcrEngine via stdin MemoryStream.
+    """Local CPU OCR using Windows 11 built-in Windows.Media.Ocr.OcrEngine via binary stdin pipe.
 
-    Zero disk writes, zero external wheels, zero model downloads, zero VRAM.
+    Transports raw image bytes over binary stdin without Python Base64 string copies,
+    zero disk writes, zero external wheels, zero model downloads, and zero GPU VRAM.
     """
 
     def __init__(self, timeout_seconds: float = 10.0) -> None:
@@ -180,58 +200,65 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
         if not self.is_available():
             return OcrResult(
                 text="",
-                confidence=0.0,
                 engine_name=self.get_engine_name(),
                 available=False,
+                confidence=None,
+                confidence_available=False,
                 error="Windows WinRT OCR runtime is unavailable on this host.",
             )
 
-        b64_payload = base64.b64encode(image_bytes).decode("ascii")
+        proc = subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _WINRT_OCR_SCRIPT,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
-            proc = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    _WINRT_OCR_SCRIPT,
-                ],
-                input=b64_payload,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-                check=False,
-            )
+            assert proc.stdin is not None
+            proc.stdin.write(memoryview(image_bytes))
+            proc.stdin.close()
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
             return OcrResult(
                 text="",
-                confidence=0.0,
                 engine_name=self.get_engine_name(),
                 available=False,
+                confidence=None,
+                confidence_available=False,
                 error="Local WinRT OCR timed out.",
             )
-        finally:
-            b64_payload = ""
 
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "WinRT OCR invocation failed").strip()
+            err = (stderr_bytes or stdout_bytes or b"WinRT OCR invocation failed").decode(
+                "utf-8", errors="replace"
+            ).strip()
             return OcrResult(
                 text="",
-                confidence=0.0,
                 engine_name=self.get_engine_name(),
                 available=False,
+                confidence=None,
+                confidence_available=False,
                 error=err[:300],
             )
 
         try:
-            parsed = json.loads((proc.stdout or "{}").strip())
+            parsed = json.loads(stdout_bytes.decode("utf-8", errors="replace").strip() or "{}")
             raw_text = str(parsed.get("text") or "").strip()
         except Exception as exc:
             return OcrResult(
                 text="",
-                confidence=0.0,
                 engine_name=self.get_engine_name(),
                 available=False,
+                confidence=None,
+                confidence_available=False,
                 error=f"Malformed OCR output: {exc}",
             )
 
@@ -239,8 +266,9 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
         bounded_text = raw_text[:max_chars] if truncated else raw_text
         return OcrResult(
             text=bounded_text,
-            confidence=0.85 if bounded_text else 0.0,
             engine_name=self.get_engine_name(),
             available=True,
+            confidence=None,  # Windows.Media.Ocr.OcrResult does not provide a calibrated confidence score
+            confidence_available=False,
             truncated=truncated,
         )
