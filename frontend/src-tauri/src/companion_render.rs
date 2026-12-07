@@ -825,6 +825,7 @@ pub struct CompanionRenderCoordinator {
     hwnd: Mutex<Option<isize>>,
     status: Arc<Mutex<BackendSupervisionStatus>>,
     status_label: Arc<Mutex<String>>,
+    observing_desktop: Arc<Mutex<bool>>,
 }
 
 impl CompanionRenderCoordinator {
@@ -833,7 +834,43 @@ impl CompanionRenderCoordinator {
             hwnd: Mutex::new(None),
             status: Arc::new(Mutex::new(initial_status)),
             status_label: Arc::new(Mutex::new(initial_label)),
+            observing_desktop: Arc::new(Mutex::new(false)),
         }
+    }
+
+    /// Transitions the native companion HWND into or out of `ObservingDesktop`.
+    /// Fails closed if `active == true` and no companion HWND is attached.
+    pub fn set_observing_desktop(&self, active: bool) -> Result<(), String> {
+        if active {
+            let hwnd_guard = self
+                .hwnd
+                .lock()
+                .map_err(|_| "Companion HWND lock poisoned".to_string())?;
+            if hwnd_guard.is_none() {
+                return Err(
+                    "Native companion window is not attached; cannot display capture indicator."
+                        .to_string(),
+                );
+            }
+        }
+        {
+            let mut obs_guard = self
+                .observing_desktop
+                .lock()
+                .map_err(|_| "Observing state lock poisoned".to_string())?;
+            *obs_guard = active;
+        }
+        #[cfg(windows)]
+        if let Ok(guard) = self.hwnd.lock() {
+            if let Some(raw_hwnd) = *guard {
+                win32::post_status_update(raw_hwnd);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_observing_desktop(&self) -> bool {
+        self.observing_desktop.lock().map(|g| *g).unwrap_or(false)
     }
 
     pub fn update_status(&self, status: &BackendSupervisionStatus, label: String) {
@@ -878,6 +915,7 @@ pub fn attach_companion_renderer(
         app_handle,
         Arc::clone(&coordinator.status),
         Arc::clone(&coordinator.status_label),
+        Arc::clone(&coordinator.observing_desktop),
     ) {
         coordinator.clear_hwnd();
         return Err(err);
@@ -1389,6 +1427,7 @@ mod win32 {
         app_handle: tauri::AppHandle,
         status_snapshot: Arc<Mutex<BackendSupervisionStatus>>,
         status_label: Arc<Mutex<String>>,
+        observing_desktop: Arc<Mutex<bool>>,
         animation: AnimationState,
         timers: ActiveTimers,
         backbuffer: Option<OffscreenSurface>,
@@ -1400,7 +1439,10 @@ mod win32 {
 
     impl CompanionWindowContext {
         fn sync_status(&mut self) -> bool {
-            let expr = if let Ok(guard) = self.status_snapshot.lock() {
+            let is_observing = self.observing_desktop.lock().map(|g| *g).unwrap_or(false);
+            let expr = if is_observing {
+                CompanionExpression::ObservingDesktop
+            } else if let Ok(guard) = self.status_snapshot.lock() {
                 expression_from_status(&guard)
             } else {
                 CompanionExpression::Error
@@ -1486,6 +1528,7 @@ mod win32 {
         app_handle: tauri::AppHandle,
         status_snapshot: Arc<Mutex<BackendSupervisionStatus>>,
         status_label: Arc<Mutex<String>>,
+        observing_desktop: Arc<Mutex<bool>>,
     ) -> Result<(), String> {
         if raw_hwnd == 0 {
             return Err("Invalid null HWND for native companion".to_string());
@@ -1522,6 +1565,7 @@ mod win32 {
             app_handle,
             status_snapshot,
             status_label,
+            observing_desktop,
             animation,
             timers: ActiveTimers::default(),
             backbuffer: None,

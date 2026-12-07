@@ -7,11 +7,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Callable
 
 from pico.core.config import settings
 from pico.core.errors import ValidationError
+from pico.perception.desktop.capture import CaptureCancelledError
 
 _WINRT_OCR_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
@@ -169,6 +172,7 @@ class BaseDesktopOcrEngine(ABC):
         image_bytes: bytes | bytearray,
         image_format: str = "bmp",
         max_chars: int = 4096,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> OcrResult:
         """Extract visible text from an in-memory image buffer."""
 
@@ -177,11 +181,12 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
     """Local CPU OCR using Windows 11 built-in Windows.Media.Ocr.OcrEngine via binary stdin pipe.
 
     Transports raw image bytes over binary stdin without Python Base64 string copies,
-    zero disk writes, zero external wheels, zero model downloads, and zero GPU VRAM.
+    monitors cancellation while the subprocess is running, zero disk writes, zero VRAM.
     """
 
-    def __init__(self, timeout_seconds: float = 10.0) -> None:
+    def __init__(self, timeout_seconds: float = 10.0, poll_interval_seconds: float = 0.05) -> None:
         self.timeout_seconds = timeout_seconds
+        self.poll_interval_seconds = poll_interval_seconds
 
     def is_available(self) -> bool:
         return sys.platform == "win32" and shutil.which("powershell") is not None
@@ -189,25 +194,8 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
     def get_engine_name(self) -> str:
         return "windows_winrt_ocr"
 
-    def extract_text(
-        self,
-        image_bytes: bytes | bytearray,
-        image_format: str = "bmp",
-        max_chars: int = 4096,
-    ) -> OcrResult:
-        validate_image_payload_bytes(image_bytes, image_format=image_format)
-
-        if not self.is_available():
-            return OcrResult(
-                text="",
-                engine_name=self.get_engine_name(),
-                available=False,
-                confidence=None,
-                confidence_available=False,
-                error="Windows WinRT OCR runtime is unavailable on this host.",
-            )
-
-        proc = subprocess.Popen(
+    def _spawn_ocr_process(self) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
             [
                 "powershell",
                 "-NoProfile",
@@ -219,22 +207,81 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        try:
-            assert proc.stdin is not None
-            proc.stdin.write(memoryview(image_bytes))
-            proc.stdin.close()
-            stdout_bytes, stderr_bytes = proc.communicate(timeout=self.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+
+    def extract_text(
+        self,
+        image_bytes: bytes | bytearray,
+        image_format: str = "bmp",
+        max_chars: int = 4096,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> OcrResult:
+        validate_image_payload_bytes(image_bytes, image_format=image_format)
+
+        if is_cancelled and is_cancelled():
+            raise CaptureCancelledError("Desktop perception cancelled before OCR execution.")
+
+        if not self.is_available():
             return OcrResult(
                 text="",
                 engine_name=self.get_engine_name(),
                 available=False,
                 confidence=None,
                 confidence_available=False,
-                error="Local WinRT OCR timed out.",
+                error="Windows WinRT OCR runtime is unavailable on this host.",
             )
+
+        proc = self._spawn_ocr_process()
+        stdout_bytes = b""
+        stderr_bytes = b""
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(memoryview(image_bytes))
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+
+            deadline = time.monotonic() + self.timeout_seconds
+            while proc.poll() is None:
+                if is_cancelled and is_cancelled():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    raise CaptureCancelledError("Desktop perception cancelled during OCR execution.")
+                if time.monotonic() >= deadline:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    return OcrResult(
+                        text="",
+                        engine_name=self.get_engine_name(),
+                        available=False,
+                        confidence=None,
+                        confidence_available=False,
+                        error="Local WinRT OCR timed out.",
+                    )
+                time.sleep(self.poll_interval_seconds)
+
+            if is_cancelled and is_cancelled():
+                raise CaptureCancelledError("Desktop perception cancelled immediately after OCR.")
+
+            if proc.stdout is not None:
+                stdout_bytes = proc.stdout.read()
+            if proc.stderr is not None:
+                stderr_bytes = proc.stderr.read()
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
         if proc.returncode != 0:
             err = (stderr_bytes or stdout_bytes or b"WinRT OCR invocation failed").decode(

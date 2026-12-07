@@ -2162,6 +2162,191 @@ pub fn simple_sha256(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Dispatches an authenticated POST request over VerifiedConnection with X-Pico-Bridge-Proof: v2.
+pub async fn dispatch_verified_bridge_post(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    uri: &str,
+    body_bytes: &[u8],
+) -> Result<(hyper::StatusCode, String), String> {
+    let mut conn =
+        VerifiedConnection::connect(port, job_object, launch_secret, expected_pid).await?;
+    let proof_header = build_v2_bridge_proof_header(launch_secret, "POST", uri, body_bytes)?;
+    let host_header = format!("127.0.0.1:{}", port);
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Host", host_header)
+        .header("Content-Type", "application/json")
+        .header("X-Pico-Bridge-Proof", proof_header)
+        .body(Full::new(Bytes::from(body_bytes.to_vec())))
+        .map_err(|e| format!("Failed to build bridge POST request: {}", e))?;
+
+    let resp = conn.send_request(req).await?;
+    let status_code = resp.status();
+    let resp_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("Failed to read bridge response body: {}", e))?
+        .to_bytes();
+    Ok((
+        status_code,
+        String::from_utf8_lossy(&resp_bytes).to_string(),
+    ))
+}
+
+/// Orchestrates the P11.5 native desktop perception flow over the verified loopback bridge:
+/// 1. Transition native companion HWND into ObservingDesktop (`on_indicator_on`).
+/// 2. Acknowledge indicator via `/api/perception/desktop/indicator/acknowledge` (one-time ack_id).
+/// 3. Request single-use ObservationIntent via `/api/perception/desktop/intent`.
+/// 4. Invoke `/api/perception/desktop/explain` (active-window capture + WinRT OCR + local explanation).
+/// 5. Always clear native indicator and active intent ID on success, error, or cancellation.
+pub async fn execute_native_explain_active_window<FOn, FOff>(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    question: &str,
+    active_intent_id: &std::sync::Mutex<Option<String>>,
+    on_indicator_on: FOn,
+    on_indicator_off: FOff,
+) -> Result<String, String>
+where
+    FOn: FnOnce() -> Result<(), String>,
+    FOff: FnOnce(),
+{
+    // 1. Transition native companion HWND into ObservingDesktop before bridge acknowledgment
+    on_indicator_on()?;
+
+    let result: Result<String, String> = async {
+        // 2. Acknowledge native indicator and obtain one-time acknowledgment_id
+        let ack_body = br#"{"capture_mode":"active_window","ttl_seconds":10}"#;
+        let (ack_status, ack_resp) = dispatch_verified_bridge_post(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/indicator/acknowledge",
+            ack_body,
+        )
+        .await?;
+        if ack_status != hyper::StatusCode::OK {
+            return Err(format!(
+                "Indicator acknowledgment rejected ({}): {}",
+                ack_status, ack_resp
+            ));
+        }
+        let ack_json: serde_json::Value = serde_json::from_str(&ack_resp)
+            .map_err(|e| format!("Malformed indicator ack response: {}", e))?;
+        let ack_id = ack_json
+            .get("acknowledgment_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing acknowledgment_id in bridge response".to_string())?;
+
+        // 3. Issue single-use ObservationIntent bound to that acknowledgment_id
+        let intent_payload = serde_json::json!({
+            "acknowledgment_id": ack_id,
+            "capture_mode": "active_window",
+            "ttl_seconds": 5
+        });
+        let intent_bytes = serde_json::to_vec(&intent_payload)
+            .map_err(|e| format!("Failed to serialize intent request: {}", e))?;
+        let (intent_status, intent_resp) = dispatch_verified_bridge_post(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/intent",
+            &intent_bytes,
+        )
+        .await?;
+        if intent_status != hyper::StatusCode::CREATED {
+            return Err(format!(
+                "ObservationIntent rejected ({}): {}",
+                intent_status, intent_resp
+            ));
+        }
+        let intent_json: serde_json::Value = serde_json::from_str(&intent_resp)
+            .map_err(|e| format!("Malformed intent response: {}", e))?;
+        let intent_id = intent_json
+            .get("intent_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing intent_id in bridge response".to_string())?
+            .to_string();
+
+        if let Ok(mut guard) = active_intent_id.lock() {
+            *guard = Some(intent_id.clone());
+        }
+
+        // 4. Invoke explain endpoint
+        let explain_payload = serde_json::json!({
+            "observation_intent_id": intent_id,
+            "question": question,
+            "capture_mode": "active_window"
+        });
+        let explain_bytes = serde_json::to_vec(&explain_payload)
+            .map_err(|e| format!("Failed to serialize explain request: {}", e))?;
+        let (exp_status, exp_resp) = dispatch_verified_bridge_post(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/explain",
+            &explain_bytes,
+        )
+        .await?;
+        if exp_status != hyper::StatusCode::OK {
+            return Err(format!(
+                "Desktop explanation failed ({}): {}",
+                exp_status, exp_resp
+            ));
+        }
+        Ok(exp_resp)
+    }
+    .await;
+
+    // 5. Deterministic cleanup on every exit path (success, error, cancellation)
+    if let Ok(mut guard) = active_intent_id.lock() {
+        *guard = None;
+    }
+    let _ = dispatch_verified_bridge_post(
+        port,
+        job_object,
+        launch_secret,
+        expected_pid,
+        "/api/perception/desktop/indicator/clear",
+        b"",
+    )
+    .await;
+    on_indicator_off();
+
+    result
+}
+
+/// Cancels an active ObservationIntent over the verified native bridge.
+pub async fn execute_native_cancel_desktop_observation(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    intent_id: &str,
+) -> Result<String, String> {
+    let uri = format!("/api/perception/desktop/intent/{}/cancel", intent_id);
+    let (status_code, body) =
+        dispatch_verified_bridge_post(port, job_object, launch_secret, expected_pid, &uri, b"")
+            .await?;
+    if status_code != hyper::StatusCode::OK {
+        return Err(format!(
+            "Desktop observation cancellation failed ({}): {}",
+            status_code, body
+        ));
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
