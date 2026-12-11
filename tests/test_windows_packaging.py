@@ -114,3 +114,21 @@ def test_verify_payload_hygiene_rejects_secrets_and_dbs(tmp_path: Path) -> None:
     (core_dir / "tests" / "test_x.py").write_text("pass\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match=r"tests"):
         stage_mod.verify_payload_hygiene(core_dir, python_dir)
+    stage_mod.shutil.rmtree(core_dir / "tests")
+
+    # opentelemetry/logs module inside site-packages must be allowed, while other logs dirs fail closed
+    otel_logs = python_dir / "Lib" / "site-packages" / "opentelemetry" / "logs"
+    otel_logs.mkdir(parents=True)
+    (otel_logs / "__init__.py").write_text("# otel logs\n", encoding="utf-8")
+    stage_mod.verify_payload_hygiene(core_dir, python_dir)
+
+    for forbidden_logs in (
+        python_dir / "logs",
+        python_dir / "Lib" / "logs",
+        python_dir / "Lib" / "site-packages" / "other_package" / "logs",
+        python_dir / "Lib" / "site-packages" / "opentelemetry" / "other" / "logs",
+    ):
+        forbidden_logs.mkdir(parents=True)
+        with pytest.raises(RuntimeError, match=r"forbidden directory"):
+            stage_mod.verify_payload_hygiene(core_dir, python_dir)
+        stage_mod.shutil.rmtree(forbidden_logs)
