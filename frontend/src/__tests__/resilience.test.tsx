@@ -1,14 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { ConnectivityProvider } from '../context/ConnectivityContext';
+import { ConnectivityManager } from '../api/connectivity';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { ApprovalInbox } from '../components/approvals/ApprovalInbox';
 import { WorkflowTimeline } from '../components/workflows/WorkflowTimeline';
 import { VoiceControl } from '../components/voice/VoiceControl';
-import { ConnectivityProvider } from '../context/ConnectivityContext';
-import { ConnectivityManager } from '../api/connectivity';
+import { MemoryInspector } from '../components/memory/MemoryInspector';
 import { api } from '../api/client';
 import { NetworkError } from '../api/errors';
-import { MemoryInspector } from '../components/memory/MemoryInspector';
 import { ToolExecution, WorkflowRun, SemanticFact } from '../types';
 
 vi.mock('../api/client', () => ({
@@ -48,6 +49,7 @@ describe('UI Resilience & Safe Degradation', () => {
 
   describe('Chat Resilience', () => {
     it('saves user message to in-memory drafts when backend is offline and does not submit', async () => {
+      const user = userEvent.setup();
       vi.mocked(api.getHealth).mockRejectedValue(new NetworkError('Connection refused'));
 
       const manager = new ConnectivityManager({ baseIntervalMs: 60000 });
@@ -64,24 +66,76 @@ describe('UI Resilience & Safe Degradation', () => {
         </ConnectivityProvider>
       );
 
-      const textarea = screen.getByLabelText(/message input/i);
-      fireEvent.change(textarea, { target: { value: 'Offline note to remember' } });
+      const textarea = screen.getByRole('textbox', { name: /message input/i });
+      const save = screen.getByRole('button', { name: /save as draft/i });
+      await user.type(textarea, 'Keep this instruction');
+      await user.click(save);
 
-      const saveBtn = screen.getByLabelText(/save as draft/i);
-      fireEvent.click(saveBtn);
+      expect(screen.getByText(/preserved as an unsent in-memory draft/i)).toBeInTheDocument();
+      const outbox = within(screen.getByRole('region', { name: /in-memory draft outbox/i }));
+      expect(outbox.getByText('Keep this instruction')).toBeInTheDocument();
+      expect(outbox.getByRole('button', { name: /offline — cannot send/i })).toBeDisabled();
 
-      // Verify createConversation or network request was NOT initiated
+      await user.click(outbox.getByRole('button', { name: /load draft into editor/i }));
+      expect(textarea).toHaveValue('Keep this instruction');
+      await user.click(save);
+      await user.click(screen.getByRole('button', { name: /discard draft/i }));
+      expect(screen.queryByRole('region', { name: /in-memory draft outbox/i })).not.toBeInTheDocument();
       expect(api.createConversation).not.toHaveBeenCalled();
 
-      // Verify draft banner appears
-      expect(await screen.findByText(/In-Memory Drafts/i)).toBeInTheDocument();
-      expect(screen.getByText('Offline note to remember')).toBeInTheDocument();
+      manager.dispose();
+    });
+
+    it('keeps an active voice session through connectivity changes in an empty chat', async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.getHealth).mockResolvedValue({
+        status: 'ok', environment: 'dev', version: '0.1.0', timestamp: new Date().toISOString(),
+      });
+      vi.mocked(api.getPerceptionStatus).mockResolvedValue({
+        enabled: true,
+        audio_capture_enabled: true,
+        vision_enabled: false,
+        motion_enabled: false,
+        environmental_enabled: false,
+        adapter_mode: 'local',
+        active_audio_sessions: 0,
+      });
+      vi.mocked(api.startAudioSession).mockResolvedValue({
+        session_id: 'audio_sess_chat',
+        status: 'recording',
+      });
+
+      const manager = new ConnectivityManager({ baseIntervalMs: 60000 });
+      manager.simulateStatus('online');
+      render(
+        <ConnectivityProvider manager={manager}>
+          <ChatPanel
+            activeConversation={null}
+            onConversationCreated={vi.fn()}
+            classification="INTERNAL"
+            onClassificationChange={vi.fn()}
+          />
+        </ConnectivityProvider>
+      );
+
+      const start = screen.getByRole('button', { name: /start voice capture session/i });
+      await waitFor(() => expect(start).toBeEnabled());
+      await user.click(start);
+      const stop = await screen.findByRole('button', { name: /stop recording and transcribe/i });
+
+      act(() => manager.simulateStatus('offline'));
+      expect(screen.getByRole('button', { name: /stop recording and transcribe/i })).toBe(stop);
+      act(() => manager.simulateStatus('online'));
+      expect(screen.getByRole('button', { name: /stop recording and transcribe/i })).toBe(stop);
+      expect(api.cancelAudioSession).not.toHaveBeenCalled();
 
       manager.dispose();
     });
 
     it('preserves user input in textarea when conversation creation fails', async () => {
       vi.mocked(api.createConversation).mockRejectedValueOnce(new Error('Internal Server Error 500'));
+
+      const user = userEvent.setup();
 
       render(
         <ChatPanel
@@ -93,10 +147,10 @@ describe('UI Resilience & Safe Degradation', () => {
       );
 
       const textarea = screen.getByLabelText(/message input/i) as HTMLTextAreaElement;
-      fireEvent.change(textarea, { target: { value: 'Critical instructions' } });
+      await user.type(textarea, 'Critical instructions');
 
       const sendBtn = screen.getByLabelText(/send message/i);
-      fireEvent.click(sendBtn);
+      await user.click(sendBtn);
 
       await waitFor(() => {
         expect(screen.getByRole('alert')).toHaveTextContent(/Failed to initialize session/i);
@@ -109,6 +163,7 @@ describe('UI Resilience & Safe Degradation', () => {
 
   describe('Approval Inbox Safe Locking', () => {
     it('retains in-memory executions on fetch error and shows stale badge', async () => {
+      const user = userEvent.setup();
       const mockItems: ToolExecution[] = [
         {
           id: 'exec_abc',
@@ -133,7 +188,7 @@ describe('UI Resilience & Safe Degradation', () => {
 
       // Trigger second fetch that fails
       const refreshBtn = screen.getByText('Refresh');
-      fireEvent.click(refreshBtn);
+      await user.click(refreshBtn);
 
       // Items are STILL displayed (not wiped to empty), and stale indicator is visible
       await waitFor(() => {
@@ -178,6 +233,7 @@ describe('UI Resilience & Safe Degradation', () => {
     });
 
     it('locks execution card when approval network fails and allows reconciliation', async () => {
+      const user = userEvent.setup();
       const mockItems: ToolExecution[] = [
         {
           id: 'exec_ambig_1',
@@ -204,11 +260,11 @@ describe('UI Resilience & Safe Degradation', () => {
 
       // Click Review & Approve
       const reviewBtn = screen.getByRole('button', { name: /review & approve/i });
-      fireEvent.click(reviewBtn);
+      await user.click(reviewBtn);
 
       // Confirm approval
       const confirmBtn = screen.getByRole('button', { name: /confirm approval/i });
-      fireEvent.click(confirmBtn);
+      await user.click(confirmBtn);
 
       // After network failure, ambiguous outcome banner MUST appear
       await waitFor(() => {
@@ -226,7 +282,7 @@ describe('UI Resilience & Safe Degradation', () => {
       });
 
       const reconcileBtn = screen.getByRole('button', { name: /reconcile/i });
-      fireEvent.click(reconcileBtn);
+      await user.click(reconcileBtn);
 
       // After reconciliation, execution is removed from awaiting approval inbox
       await waitFor(() => {
@@ -276,6 +332,7 @@ describe('UI Resilience & Safe Degradation', () => {
     });
 
     it('locks workflow controls on advance network failure and unlocks upon reconciliation', async () => {
+      const user = userEvent.setup();
       const mockRuns: WorkflowRun[] = [
         {
           id: 'wf_run_ambig',
@@ -303,7 +360,7 @@ describe('UI Resilience & Safe Degradation', () => {
       expect(items.length).toBeGreaterThan(0);
 
       const advanceBtn = screen.getByRole('button', { name: /advance step/i });
-      fireEvent.click(advanceBtn);
+      await user.click(advanceBtn);
 
       // Outcome unknown banner appears and controls lock
       await waitFor(() => {
@@ -320,7 +377,7 @@ describe('UI Resilience & Safe Degradation', () => {
       });
 
       const reconcileBtn = screen.getByRole('button', { name: /reconcile/i });
-      fireEvent.click(reconcileBtn);
+      await user.click(reconcileBtn);
 
       await waitFor(() => {
         expect(screen.queryByRole('button', { name: /reconcile/i })).not.toBeInTheDocument();
@@ -330,6 +387,7 @@ describe('UI Resilience & Safe Degradation', () => {
     });
 
     it('preserves last-known verification records as stale on fetch error', async () => {
+      const user = userEvent.setup();
       const mockRuns: WorkflowRun[] = [
         {
           id: 'wf_run_verif',
@@ -370,7 +428,7 @@ describe('UI Resilience & Safe Degradation', () => {
 
       // Trigger second verification fetch via refresh
       const refreshBtn = screen.getByRole('button', { name: /refresh/i });
-      fireEvent.click(refreshBtn);
+      await user.click(refreshBtn);
 
       // Verifications are NOT wiped, and stale badge appears
       await waitFor(() => {
@@ -408,6 +466,7 @@ describe('UI Resilience & Safe Degradation', () => {
     });
 
     it('does not falsely claim cancellation success when cancel audio session fails', async () => {
+      const user = userEvent.setup();
       vi.mocked(api.getPerceptionStatus).mockResolvedValue({
         enabled: true,
         audio_capture_enabled: true,
@@ -434,11 +493,11 @@ describe('UI Resilience & Safe Degradation', () => {
 
       // Start session
       const startBtn = await screen.findByRole('button', { name: /start voice capture session/i });
-      fireEvent.click(startBtn);
+      await user.click(startBtn);
 
       // Cancel session
       const cancelBtn = await screen.findByRole('button', { name: /cancel recording/i });
-      fireEvent.click(cancelBtn);
+      await user.click(cancelBtn);
 
       // It must NOT report "Audio capture session cancelled."!
       await waitFor(() => {
@@ -452,6 +511,7 @@ describe('UI Resilience & Safe Degradation', () => {
 
   describe('Memory Subsystem Safe Locking', () => {
     it('locks memory fact on deletion failure and enables reconciliation', async () => {
+      const user = userEvent.setup();
       const mockFacts: SemanticFact[] = [
         {
           id: 'fact_99',
@@ -461,8 +521,8 @@ describe('UI Resilience & Safe Degradation', () => {
           confidence: 0.95,
           source_provenance: 'direct_observation',
           data_classification: 'INTERNAL',
-          verified: true,
-          is_inferred: false,
+          is_verified: true,
+          conflict_status: 'confirmed',
           created_at: new Date().toISOString(),
         },
       ];
@@ -482,11 +542,11 @@ describe('UI Resilience & Safe Degradation', () => {
 
       // Click forget icon
       const trashBtn = screen.getByRole('button', { name: /forget fact/i });
-      fireEvent.click(trashBtn);
+      await user.click(trashBtn);
 
       // Confirm forget
       const confirmForgetBtn = screen.getByRole('button', { name: /^forget$/i });
-      fireEvent.click(confirmForgetBtn);
+      await user.click(confirmForgetBtn);
 
       // After network failure, outcome unknown appears and action is locked
       await waitFor(() => {
@@ -497,7 +557,7 @@ describe('UI Resilience & Safe Degradation', () => {
       vi.mocked(api.getSemanticFacts).mockResolvedValueOnce([]);
 
       const reconcileBtn = screen.getByRole('button', { name: /reconcile/i });
-      fireEvent.click(reconcileBtn);
+      await user.click(reconcileBtn);
 
       await waitFor(() => {
         expect(screen.queryByText('PICO Core')).not.toBeInTheDocument();
@@ -506,4 +566,5 @@ describe('UI Resilience & Safe Degradation', () => {
       manager.dispose();
     });
   });
+
 });

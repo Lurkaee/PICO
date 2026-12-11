@@ -1,4 +1,9 @@
-/*/* PICO Command Center Design System */
+/* PICO Design System — Main Entry Point */
+/* Import order matters: tokens first, then components, then utilities */
+
+@import './design-tokens.css';
+@import './motion-primitives.css';
+@import './components.css';
 @import './operational-workspaces.css';
 
 :root {

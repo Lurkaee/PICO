@@ -1,0 +1,217 @@
+/* ==========================================================================
+   PICO Motion Primitives — Minimal reusable motion components
+   Built on design tokens, minimal abstraction, zero dependencies
+   ========================================================================== */
+
+/* ==========================================================================
+   Entrance/Exit Animations — CSS Keyframes
+   ========================================================================== */
+
+@keyframes pio-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pio-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes pio-slide-in-from-bottom {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pio-slide-in-from-top {
+  from { opacity: 0; transform: translateY(-16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pio-slide-in-from-left {
+  from { opacity: 0; transform: translateX(-16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes pio-slide-in-from-right {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes pio-scale-in {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes pio-scale-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.95); }
+}
+
+/* ==========================================================================
+   Utility Animation Classes — CSS-only, motion-safe
+   ========================================================================== */
+
+.pio-fade-in {
+  animation: pio-fade-in var(--motion-duration-enter) var(--motion-ease-enter) forwards;
+}
+
+.pio-fade-out {
+  animation: pio-fade-out var(--motion-duration-exit) var(--motion-ease-exit) forwards;
+}
+
+.pio-slide-in-from-bottom {
+  animation: pio-slide-in-from-bottom var(--motion-duration-enter) var(--motion-ease-enter) forwards;
+}
+
+.pio-slide-in-from-top {
+  animation: pio-slide-in-from-top var(--motion-duration-enter) var(--motion-ease-enter) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pio-fade-in,
+  .pio-fade-out,
+  .pio-slide-in-from-bottom,
+  .pio-slide-in-from-top {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* ==========================================================================
+   Staggered Entrance — CSS-only using animation-delay
+   ========================================================================== */
+
+.pio-stagger-1 { animation-delay: var(--delay-step-1); }
+.pio-stagger-2 { animation-delay: var(--delay-step-2); }
+.pio-stagger-3 { animation-delay: var(--delay-step-3); }
+.pio-stagger-4 { animation-delay: var(--delay-step-4); }
+.pio-stagger-5 { animation-delay: var(--delay-step-5); }
+.pio-stagger-6 { animation-delay: calc(var(--delay-step-5) + var(--delay-step-1)); }
+.pio-stagger-7 { animation-delay: calc(var(--delay-step-5) + var(--delay-step-2)); }
+.pio-stagger-8 { animation-delay: calc(var(--delay-step-5) + var(--delay-step-3)); }
+
+/* Stagger container - applies delay to children */
+.pio-stagger-children > * {
+  opacity: 0;
+  animation: pio-fade-in var(--motion-duration-enter) var(--motion-ease-enter) forwards;
+}
+
+.pio-stagger-children > *:nth-child(1) { animation-delay: var(--delay-step-1); }
+.pio-stagger-children > *:nth-child(2) { animation-delay: var(--delay-step-2); }
+.pio-stagger-children > *:nth-child(3) { animation-delay: var(--delay-step-3); }
+.pio-stagger-children > *:nth-child(4) { animation-delay: var(--delay-step-4); }
+.pio-stagger-children > *:nth-child(5) { animation-delay: var(--delay-step-5); }
+.pio-stagger-children > *:nth-child(6) { animation-delay: calc(var(--delay-step-5) + var(--delay-step-1)); }
+.pio-stagger-children > *:nth-child(7) { animation-delay: calc(var(--delay-step-5) + var(--delay-step-2)); }
+.pio-stagger-children > *:nth-child(8) { animation-delay: calc(var(--delay-step-5) + var(--delay-step-3)); }
+.pio-stagger-children > *:nth-child(9) { animation-delay: calc(var(--delay-step-5) + var(--delay-step-4)); }
+.pio-stagger-children > *:nth-child(10) { animation-delay: calc(var(--delay-step-5) + var(--delay-step-5)); }
+
+@media (prefers-reduced-motion: reduce) {
+  .pio-stagger-children > * {
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* ==========================================================================
+   Interactive Feedback — Tap, Hover, Focus
+   ========================================================================== */
+
+.pio-tap-feedback {
+  transition: transform var(--motion-duration-tap) var(--motion-ease-tap),
+              background-color var(--motion-duration-hover) var(--motion-ease-hover),
+              box-shadow var(--motion-duration-hover) var(--motion-ease-hover);
+}
+
+.pio-tap-feedback:active {
+  transform: scale(0.98);
+}
+
+.pio-hover-lift {
+  transition: transform var(--motion-duration-hover) var(--motion-ease-hover),
+              box-shadow var(--motion-duration-hover) var(--motion-ease-hover);
+}
+
+.pio-hover-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-lg);
+}
+
+/* ==========================================================================
+   Loading Spinner
+   ========================================================================== */
+
+@keyframes pio-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.pio-spinner {
+  display: inline-block;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 2px solid var(--border-subtle);
+  border-top-color: var(--primary);
+  border-radius: var(--radius-full);
+  animation: pio-spin var(--motion-duration-spin) var(--motion-ease-spin) infinite;
+}
+
+.pio-spinner-sm {
+  width: 1rem;
+  height: 1rem;
+  border-width: 1.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pio-spinner {
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* ==========================================================================
+   Pulse Animation
+   ========================================================================== */
+
+@keyframes pio-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+.pio-pulse {
+  animation: pio-pulse var(--motion-duration-pulse) var(--motion-ease-pulse) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pio-pulse {
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* ==========================================================================
+   Reduced Motion — Global
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* Disable transform animations on tap/hover */
+  *:active,
+  *:hover {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Motion-safe utility - only animate when user hasn't reduced motion */
+@media (prefers-reduced-motion: no-preference) {
+  .motion-safe {
+    animation-duration: var(--motion-duration-enter);
+    transition-duration: var(--motion-duration-enter);
+  }
+}

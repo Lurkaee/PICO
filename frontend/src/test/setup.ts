@@ -10,3 +10,23 @@ declare module 'vitest' {
 }
 
 window.HTMLElement.prototype.scrollIntoView = vi.fn();
+
+// Mock IntersectionObserver for jsdom
+class MockIntersectionObserver implements IntersectionObserver {
+  root: Element | null = null;
+  rootMargin: string = '';
+  scrollMargin: string = '';
+  thresholds: ReadonlyArray<number> = [];
+  callback: IntersectionObserverCallback;
+
+  constructor(callback: IntersectionObserverCallback) {
+    this.callback = callback;
+  }
+
+  observe = vi.fn();
+  unobserve = vi.fn();
+  disconnect = vi.fn();
+  takeRecords = vi.fn();
+}
+
+window.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;

@@ -6,7 +6,7 @@
  * operator session revalidation on reconnection.
  */
 
-import React, { createContext, useContext, useEffect, useState, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useState, useMemo, useRef, useCallback } from 'react';
 import {
   ConnectivityManager,
   ConnectivityState,
@@ -135,7 +135,7 @@ export const ConnectivityProvider: React.FC<ConnectivityProviderProps> = ({
   }, [customManager]);
 
   // Draft operations (Strictly in-memory!)
-  const saveDraft = (
+  const saveDraft = useCallback((
     text: string,
     conversationId: string | null,
     classification: DataClassification
@@ -157,29 +157,29 @@ export const ConnectivityProvider: React.FC<ConnectivityProviderProps> = ({
     });
 
     return newDraft;
-  };
+  }, []);
 
-  const updateDraft = (id: string, text: string) => {
+  const updateDraft = useCallback((id: string, text: string) => {
     setDrafts((prev) =>
       prev.map((d) => (d.id === id ? { ...d, text: text.trim() } : d))
     );
-  };
+  }, []);
 
-  const removeDraft = (id: string) => {
+  const removeDraft = useCallback((id: string) => {
     setDrafts((prev) => prev.filter((d) => d.id !== id));
-  };
+  }, []);
 
-  const clearDrafts = () => {
+  const clearDrafts = useCallback(() => {
     setDrafts([]);
-  };
+  }, []);
 
-  const addDraft = (
+  const addDraft = useCallback((
     text: string,
     conversationId: string | null = null,
     classification: DataClassification = 'INTERNAL'
   ): DraftMessage => {
     return saveDraft(text, conversationId, classification);
-  };
+  }, [saveDraft]);
 
   const isBackendReachable = state.isOnline || state.isDegraded;
 
@@ -198,7 +198,7 @@ export const ConnectivityProvider: React.FC<ConnectivityProviderProps> = ({
       removeDraft,
       clearDrafts,
     }),
-    [state, isBackendReachable, drafts]
+    [state, isBackendReachable, drafts, saveDraft, addDraft, updateDraft, removeDraft, clearDrafts]
   );
 
   return (

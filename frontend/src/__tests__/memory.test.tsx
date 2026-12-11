@@ -41,7 +41,7 @@ describe('MemoryInspector Component', () => {
     expect(input).toHaveValue('');
   });
 
-  it('renders semantic facts and distinguishes observed truth from inferred hypotheses', async () => {
+  it('renders semantic facts and distinguishes verified facts from conflicted facts', async () => {
     vi.mocked(api.getSemanticFacts).mockResolvedValueOnce([
       {
         id: 'fact_1',
@@ -51,8 +51,8 @@ describe('MemoryInspector Component', () => {
         confidence: 1.0,
         source_provenance: 'explicit_user_statement',
         data_classification: 'INTERNAL',
-        verified: true,
-        is_inferred: false,
+        is_verified: true,
+        conflict_status: 'confirmed',
         created_at: '2026-10-22T08:00:00Z',
       },
       {
@@ -63,8 +63,8 @@ describe('MemoryInspector Component', () => {
         confidence: 0.72,
         source_provenance: 'file_edit_inference',
         data_classification: 'INTERNAL',
-        verified: false,
-        is_inferred: true,
+        is_verified: false,
+        conflict_status: 'conflicted',
         created_at: '2026-10-22T08:05:00Z',
       },
     ]);
@@ -76,8 +76,8 @@ describe('MemoryInspector Component', () => {
       expect(screen.getByText('FastAPI Backend')).toBeInTheDocument();
     });
 
-    expect(screen.getByText('Observed Ground Truth')).toBeInTheDocument();
-    expect(screen.getByText('Inferred Hypothesis')).toBeInTheDocument();
+    expect(screen.getByText('Verified')).toBeInTheDocument();
+    expect(screen.getByText('Conflicted')).toBeInTheDocument();
   });
 
   it('requires confirmation before forgetting a semantic fact and reflects deletion', async () => {
@@ -90,8 +90,8 @@ describe('MemoryInspector Component', () => {
         confidence: 0.9,
         source_provenance: 'note',
         data_classification: 'INTERNAL',
-        verified: true,
-        is_inferred: false,
+        is_verified: true,
+        conflict_status: 'confirmed',
         created_at: '2026-10-22T08:00:00Z',
       },
     ]);
@@ -134,8 +134,8 @@ it('ensures Clear is authoritative and earlier pending searches resolving after 
         confidence: 1.0,
         source_provenance: 'bootstrap',
         data_classification: 'INTERNAL',
-        verified: true,
-        is_inferred: false,
+        is_verified: true,
+        conflict_status: 'confirmed',
         created_at: '2026-10-22T08:00:00Z',
       },
     ]);
@@ -167,8 +167,8 @@ it('ensures Clear is authoritative and earlier pending searches resolving after 
         confidence: 1.0,
         source_provenance: 'clear_query',
         data_classification: 'INTERNAL',
-        verified: true,
-        is_inferred: false,
+        is_verified: true,
+        conflict_status: 'confirmed',
         created_at: '2026-10-22T08:10:00Z',
       },
     ]);
@@ -193,8 +193,8 @@ it('ensures Clear is authoritative and earlier pending searches resolving after 
           confidence: 0.5,
           source_provenance: 'stale_search',
           data_classification: 'INTERNAL',
-          verified: false,
-          is_inferred: true,
+          is_verified: false,
+          conflict_status: 'ambiguous',
           created_at: '2026-10-22T08:05:00Z',
         },
       ]);

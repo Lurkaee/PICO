@@ -25,6 +25,7 @@ import {
   WorkflowSynthesizeRequest,
   WorkflowSynthesizeResponse,
   WorkingMemoryItem,
+  MemoryStatusResponse,
 } from '../types';
 
 import {
@@ -305,8 +306,8 @@ export const api = {
   },
 
   // --- Memory Subsystem ---
-  async getMemoryStatus(): Promise<Record<string, unknown>> {
-    return request('/api/memory/status');
+  async getMemoryStatus(): Promise<MemoryStatusResponse> {
+    return request<MemoryStatusResponse>('/api/memory/status');
   },
 
   async getWorkingMemory(sessionId = 'default'): Promise<WorkingMemoryItem[]> {

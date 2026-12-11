@@ -7,12 +7,43 @@ import {
   CheckCircle,
   Info,
   Clock,
+  Database,
+  Cpu,
+  FileText,
 } from 'lucide-react';
 import { api } from '../../api/client';
-import { ProceduralMemoryItem, SemanticFact, WorkingMemoryItem } from '../../types';
+import { ProceduralMemoryItem, SemanticFact, WorkingMemoryItem, MemoryStatusResponse } from '../../types';
+import { useConnectivity } from '../../context/ConnectivityContext';
 
 type MemoryTab = 'semantic' | 'working' | 'procedural' | 'status';
-import { useConnectivity } from '../../context/ConnectivityContext';
+
+const TAB_CONFIG: Record<MemoryTab, { label: string; icon: React.ReactNode; description: string }> = {
+  semantic: {
+    label: 'Semantic Facts',
+    icon: <Database style={{ width: 18, height: 18 }} />,
+    description: 'Long-term declarative knowledge with provenance and confidence',
+  },
+  working: {
+    label: 'Working Memory',
+    icon: <Cpu style={{ width: 18, height: 18 }} />,
+    description: 'Active session-scoped key-value data for current context',
+  },
+  procedural: {
+    label: 'Procedural Skills',
+    icon: <FileText style={{ width: 18, height: 18 }} />,
+    description: 'Registered procedures and approved automation capabilities',
+  },
+  status: {
+    label: 'Subsystem Status',
+    icon: <Info style={{ width: 18, height: 18 }} />,
+    description: 'Memory subsystem telemetry and health metrics',
+  },
+};
+
+const tabs = Object.keys(TAB_CONFIG) as MemoryTab[];
+
+// Used in JSX for tab navigation (referenced in tabs.map())
+void tabs;
 
 export const MemoryInspector: React.FC = () => {
   const { isBackendReachable: _isBackendReachable } = useConnectivity();
@@ -20,7 +51,7 @@ export const MemoryInspector: React.FC = () => {
   const [semanticFacts, setSemanticFacts] = useState<SemanticFact[]>([]);
   const [workingItems, setWorkingItems] = useState<WorkingMemoryItem[]>([]);
   const [procedures, setProcedures] = useState<ProceduralMemoryItem[]>([]);
-  const [memoryStatus, setMemoryStatus] = useState<Record<string, unknown> | null>(null);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatusResponse | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(false);
@@ -278,7 +309,7 @@ export const MemoryInspector: React.FC = () => {
                         <span style={{ color: 'var(--primary)', fontStyle: 'italic', fontSize: '0.85rem' }}>
                           {fact.predicate}
                         </span>
-                        <span style={{ color: 'var(--text-primary)', fontSize: '0.95rem' }}>{fact.object}</span>
+                        <span style={{ color: 'var(--text-primary)', fontSize: '0.95rem' }}>{fact.object ?? ''}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                         <span className={`classification-badge ${fact.data_classification}`}>
@@ -289,13 +320,17 @@ export const MemoryInspector: React.FC = () => {
                         <span>•</span>
                         <span>Confidence: {(fact.confidence * 100).toFixed(0)}%</span>
                         <span>•</span>
-                        {fact.is_inferred ? (
+                        {fact.conflict_status === 'conflicted' ? (
                           <span style={{ color: 'var(--warning)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                            <Info style={{ width: 12, height: 12 }} /> Inferred Hypothesis
+                            <AlertCircle style={{ width: 12, height: 12 }} /> Conflicted
+                          </span>
+                        ) : fact.is_verified ? (
+                          <span style={{ color: 'var(--success)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                            <CheckCircle style={{ width: 12, height: 12 }} /> Verified
                           </span>
                         ) : (
-                          <span style={{ color: 'var(--success)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                            <CheckCircle style={{ width: 12, height: 12 }} /> Observed Ground Truth
+                          <span style={{ color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                            <Info style={{ width: 12, height: 12 }} /> Unverified
                           </span>
                         )}
                       </div>
@@ -401,7 +436,7 @@ export const MemoryInspector: React.FC = () => {
               <div key={p.id} className="card">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <span style={{ fontWeight: 600, fontSize: '0.95rem' }}>{p.name}</span>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Status: {p.status}</span>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Status: {p.lifecycle_status}</span>
                 </div>
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: 4 }}>
                   {p.description}

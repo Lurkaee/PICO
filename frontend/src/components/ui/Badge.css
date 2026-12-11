@@ -1,0 +1,121 @@
+/* ==========================================================================
+   Badge Component Styles
+   ========================================================================== */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-family: var(--font-family);
+  font-weight: var(--font-weight-semibold);
+  border-radius: var(--radius-full);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.badge-sm {
+  padding: 0.125rem 0.5rem;
+  font-size: var(--text-xs);
+  min-height: 20px;
+}
+
+.badge-md {
+  padding: 0.25rem 0.75rem;
+  font-size: var(--text-sm);
+  min-height: 24px;
+}
+
+.badge-dot {
+  padding-left: var(--space-2);
+}
+
+.badge-dot-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background-color: currentColor;
+  flex-shrink: 0;
+}
+
+/* Semantic variants */
+.badge-success {
+  background-color: var(--success-subtle);
+  color: var(--success);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.badge-warning {
+  background-color: var(--warning-subtle);
+  color: var(--warning);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.badge-danger {
+  background-color: var(--danger-subtle);
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.badge-info {
+  background-color: var(--info-subtle);
+  color: var(--info);
+  border-color: rgba(6, 182, 212, 0.3);
+}
+
+.badge-neutral {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+}
+
+/* Data classification variants - MUST preserve PICO meanings */
+.badge-public {
+  background-color: var(--class-public-subtle);
+  color: var(--class-public);
+  border-color: rgba(34, 211, 238, 0.3);
+}
+
+.badge-internal {
+  background-color: var(--class-internal-subtle);
+  color: var(--class-internal);
+  border-color: rgba(59, 130, 246, 0.3);
+}
+
+.badge-sensitive {
+  background-color: var(--class-sensitive-subtle);
+  color: var(--class-sensitive);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.badge-secret {
+  background-color: var(--class-secret-subtle);
+  color: var(--class-secret);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+/* System status variants */
+.badge-status-healthy {
+  background-color: var(--success-subtle);
+  color: var(--status-healthy);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.badge-status-degraded {
+  background-color: var(--warning-subtle);
+  color: var(--status-degraded);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.badge-status-failed {
+  background-color: var(--danger-subtle);
+  color: var(--status-failed);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.badge-status-unknown {
+  background-color: var(--bg-surface-hover);
+  color: var(--status-unknown);
+  border-color: var(--border-subtle);
+}
