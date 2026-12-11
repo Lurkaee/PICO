@@ -2162,6 +2162,360 @@ pub fn simple_sha256(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Dispatches an authenticated POST request over VerifiedConnection with X-Pico-Bridge-Proof: v2
+/// and an explicit bounded timeout covering connection, proof handshake, request, and body read.
+pub async fn dispatch_verified_bridge_post_with_timeout(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    uri: &str,
+    body_bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Result<(hyper::StatusCode, String), String> {
+    tokio::time::timeout(timeout, async {
+        let mut conn =
+            VerifiedConnection::connect(port, job_object, launch_secret, expected_pid).await?;
+        let proof_header = build_v2_bridge_proof_header(launch_secret, "POST", uri, body_bytes)?;
+        let host_header = format!("127.0.0.1:{}", port);
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("Host", host_header)
+            .header("Content-Type", "application/json")
+            .header("X-Pico-Bridge-Proof", proof_header)
+            .body(Full::new(Bytes::from(body_bytes.to_vec())))
+            .map_err(|e| format!("Failed to build bridge POST request: {}", e))?;
+
+        let resp = conn.send_request(req).await?;
+        let status_code = resp.status();
+        let resp_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("Failed to read bridge response body: {}", e))?
+            .to_bytes();
+        Ok((
+            status_code,
+            String::from_utf8_lossy(&resp_bytes).to_string(),
+        ))
+    })
+    .await
+    .map_err(|_| format!("Bridge POST {} timed out after {:?}", uri, timeout))?
+}
+
+/// Dispatches an authenticated POST request over VerifiedConnection with a 15-second default timeout.
+pub async fn dispatch_verified_bridge_post(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    uri: &str,
+    body_bytes: &[u8],
+) -> Result<(hyper::StatusCode, String), String> {
+    dispatch_verified_bridge_post_with_timeout(
+        port,
+        job_object,
+        launch_secret,
+        expected_pid,
+        uri,
+        body_bytes,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureStatusPollOutcome {
+    ClearAndStop,
+    Continue,
+    StopPolling,
+}
+
+fn evaluate_capture_status_poll(
+    result: Result<(hyper::StatusCode, String), String>,
+    consecutive_errors: &mut u8,
+) -> CaptureStatusPollOutcome {
+    match result {
+        Ok((st, body)) if st == hyper::StatusCode::OK => {
+            *consecutive_errors = 0;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                if val.get("capture_completed").and_then(|v| v.as_bool()) == Some(true) {
+                    return CaptureStatusPollOutcome::ClearAndStop;
+                }
+            }
+            CaptureStatusPollOutcome::Continue
+        }
+        Ok((st, _))
+            if st == hyper::StatusCode::UNAUTHORIZED
+                || st == hyper::StatusCode::FORBIDDEN
+                || st == hyper::StatusCode::NOT_FOUND =>
+        {
+            CaptureStatusPollOutcome::StopPolling
+        }
+        Ok(_) | Err(_) => {
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            if *consecutive_errors >= 3 {
+                CaptureStatusPollOutcome::StopPolling
+            } else {
+                CaptureStatusPollOutcome::Continue
+            }
+        }
+    }
+}
+
+/// Orchestrates the P11.5 native desktop perception flow over the verified loopback bridge:
+/// 1. Transition native companion HWND into ObservingDesktop (`on_indicator_on`).
+/// 2. Acknowledge indicator via `/api/perception/desktop/indicator/acknowledge` (one-time ack_id).
+/// 3. Request single-use ObservationIntent via `/api/perception/desktop/intent`.
+/// 4. Invoke `/api/perception/desktop/explain` (active-window capture + WinRT OCR + local explanation).
+/// 5. Always clear native indicator and active intent ID on success, error, or cancellation,
+///    propagating any cleanup failure without silently masking the primary result.
+pub async fn execute_native_explain_active_window<FOn, FReady, FOff>(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    question: &str,
+    active_intent_id: &std::sync::Mutex<Option<String>>,
+    on_indicator_on: FOn,
+    on_intent_ready: FReady,
+    on_indicator_off: FOff,
+) -> Result<String, String>
+where
+    FOn: FnOnce() -> Result<(), String>,
+    FReady: FnOnce(),
+    FOff: Fn() -> Result<(), String> + Send + Sync,
+{
+    // 1. Transition native companion HWND into ObservingDesktop before bridge acknowledgment
+    if let Err(on_err) = on_indicator_on() {
+        let mut guard = active_intent_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        drop(guard);
+        if let Err(off_err) = on_indicator_off() {
+            return Err(format!("{} (cleanup also failed: {})", on_err, off_err));
+        }
+        return Err(on_err);
+    }
+
+    let result: Result<String, String> = async {
+        // 2. Acknowledge native indicator and obtain one-time acknowledgment_id
+        let ack_body = br#"{"capture_mode":"active_window","ttl_seconds":10}"#;
+        let (ack_status, ack_resp) = dispatch_verified_bridge_post_with_timeout(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/indicator/acknowledge",
+            ack_body,
+            std::time::Duration::from_secs(5),
+        )
+        .await?;
+        if ack_status != hyper::StatusCode::OK {
+            return Err(format!(
+                "Indicator acknowledgment rejected ({}): {}",
+                ack_status, ack_resp
+            ));
+        }
+        let ack_json: serde_json::Value = serde_json::from_str(&ack_resp)
+            .map_err(|e| format!("Malformed indicator ack response: {}", e))?;
+        let ack_id = ack_json
+            .get("acknowledgment_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing acknowledgment_id in bridge response".to_string())?;
+
+        // 3. Issue single-use ObservationIntent bound to that acknowledgment_id
+        let intent_payload = serde_json::json!({
+            "acknowledgment_id": ack_id,
+            "capture_mode": "active_window",
+            "ttl_seconds": 5
+        });
+        let intent_bytes = serde_json::to_vec(&intent_payload)
+            .map_err(|e| format!("Failed to serialize intent request: {}", e))?;
+        let (intent_status, intent_resp) = dispatch_verified_bridge_post_with_timeout(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/intent",
+            &intent_bytes,
+            std::time::Duration::from_secs(5),
+        )
+        .await?;
+        if intent_status != hyper::StatusCode::CREATED {
+            return Err(format!(
+                "ObservationIntent rejected ({}): {}",
+                intent_status, intent_resp
+            ));
+        }
+        let intent_json: serde_json::Value = serde_json::from_str(&intent_resp)
+            .map_err(|e| format!("Malformed intent response: {}", e))?;
+        let intent_id = intent_json
+            .get("intent_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing intent_id in bridge response".to_string())?
+            .to_string();
+
+        {
+            let mut guard = active_intent_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(intent_id.clone());
+        }
+        on_intent_ready();
+
+        // 4. Invoke explain endpoint with bounded 60s budget, concurrently polling
+        // intent-scoped status so the native capture indicator clears as soon as capture+OCR ends
+        // while keeping cancellation active throughout local model inference.
+        let explain_payload = serde_json::json!({
+            "observation_intent_id": intent_id,
+            "question": question,
+            "capture_mode": "active_window"
+        });
+        let explain_bytes = serde_json::to_vec(&explain_payload)
+            .map_err(|e| format!("Failed to serialize explain request: {}", e))?;
+        let status_uri = format!("/api/perception/desktop/intent/{}/status", intent_id);
+        let explain_fut = dispatch_verified_bridge_post_with_timeout(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/explain",
+            &explain_bytes,
+            std::time::Duration::from_secs(60),
+        );
+        tokio::pin!(explain_fut);
+
+        let mut poll_interval = tokio::time::interval(std::time::Duration::from_millis(150));
+        poll_interval.tick().await;
+        let mut capture_indicator_cleared = false;
+        let mut polling_enabled = true;
+        let mut consecutive_poll_errors: u8 = 0;
+
+        let (exp_status, exp_resp) = loop {
+            tokio::select! {
+                res = &mut explain_fut => break res?,
+                _ = poll_interval.tick(), if polling_enabled && !capture_indicator_cleared => {
+                    let poll_res = dispatch_verified_bridge_post_with_timeout(
+                        port,
+                        job_object,
+                        launch_secret,
+                        expected_pid,
+                        &status_uri,
+                        b"",
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await;
+                    match evaluate_capture_status_poll(poll_res, &mut consecutive_poll_errors) {
+                        CaptureStatusPollOutcome::ClearAndStop => {
+                            let _ = on_indicator_off();
+                            capture_indicator_cleared = true;
+                        }
+                        CaptureStatusPollOutcome::Continue => {}
+                        CaptureStatusPollOutcome::StopPolling => {
+                            polling_enabled = false;
+                        }
+                    }
+                }
+            }
+        };
+        if exp_status != hyper::StatusCode::OK {
+            return Err(format!(
+                "Desktop explanation failed ({}): {}",
+                exp_status, exp_resp
+            ));
+        }
+        Ok(exp_resp)
+    }
+    .await;
+
+    // 5. Deterministic cleanup on every exit path (success, error, cancellation).
+    // Reset native companion indicator immediately before bounded bridge cleanup so a hung
+    // Core connection can never leave the native UI stuck in ObservingDesktop.
+    {
+        let mut guard = active_intent_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    let mut cleanup_errors: Vec<String> = Vec::new();
+    if let Err(off_err) = on_indicator_off() {
+        cleanup_errors.push(format!("Native indicator reset failed: {}", off_err));
+    }
+
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        dispatch_verified_bridge_post(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/indicator/clear",
+            b"",
+        ),
+    )
+    .await
+    {
+        Ok(Ok((status_code, body))) if status_code != hyper::StatusCode::OK => {
+            cleanup_errors.push(format!(
+                "Bridge indicator clear rejected ({}): {}",
+                status_code, body
+            ));
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            cleanup_errors.push(format!("Bridge indicator clear failed: {}", err));
+        }
+        Err(_) => {
+            cleanup_errors.push("Bridge indicator clear timed out after 2s".to_string());
+        }
+    }
+
+    if !cleanup_errors.is_empty() {
+        let combined = cleanup_errors.join("; ");
+        return match result {
+            Ok(_) => Err(format!(
+                "Desktop observation completed, but cleanup failed: {}",
+                combined
+            )),
+            Err(op_err) => Err(format!("{} (cleanup also failed: {})", op_err, combined)),
+        };
+    }
+
+    result
+}
+
+/// Cancels an active ObservationIntent over the verified native bridge.
+pub async fn execute_native_cancel_desktop_observation(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    intent_id: &str,
+) -> Result<String, String> {
+    let uri = format!("/api/perception/desktop/intent/{}/cancel", intent_id);
+    let (status_code, body) = dispatch_verified_bridge_post_with_timeout(
+        port,
+        job_object,
+        launch_secret,
+        expected_pid,
+        &uri,
+        b"",
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    if status_code != hyper::StatusCode::OK {
+        return Err(format!(
+            "Desktop observation cancellation failed ({}): {}",
+            status_code, body
+        ));
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2533,5 +2887,127 @@ mod tests {
         let len = buffer.0.len();
         drop(buffer);
         assert!(len > 0);
+    }
+
+    #[test]
+    fn test_execute_native_explain_on_indicator_failure_runs_cleanup_and_combines_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let job_object = Arc::new(JobObject::new().unwrap());
+        let active_intent = std::sync::Mutex::new(Some("stale_intent".to_string()));
+        let off_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let off_called_clone = Arc::clone(&off_called);
+
+        let res = rt.block_on(execute_native_explain_active_window(
+            0,
+            &job_object,
+            "secret",
+            None,
+            "What is on screen?",
+            &active_intent,
+            || Err("indicator transition failed".to_string()),
+            || {},
+            move || {
+                off_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("indicator reset failed".to_string())
+            },
+        ));
+
+        assert!(off_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(active_intent.lock().unwrap().is_none());
+        let err = res.unwrap_err();
+        assert!(err.contains("indicator transition failed"));
+        assert!(err.contains("cleanup also failed: indicator reset failed"));
+    }
+
+    #[test]
+    fn test_execute_native_explain_surfaces_cleanup_failure_without_masking_primary_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let job_object = Arc::new(JobObject::new().unwrap());
+        let active_intent = std::sync::Mutex::new(None);
+        let off_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let off_called_clone = Arc::clone(&off_called);
+
+        // Bind a closed/non-listening port so ack fails, while on_indicator_off also fails.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let res = rt.block_on(execute_native_explain_active_window(
+            unused_port,
+            &job_object,
+            "secret",
+            None,
+            "What is on screen?",
+            &active_intent,
+            || Ok(()),
+            || {},
+            move || {
+                off_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("HWND reset failed".to_string())
+            },
+        ));
+
+        assert!(off_called.load(std::sync::atomic::Ordering::SeqCst));
+        let err = res.unwrap_err();
+        assert!(err.contains("cleanup also failed"));
+        assert!(err.contains("HWND reset failed"));
+    }
+
+    #[test]
+    fn test_capture_status_poll_retries_transient_and_ignores_ttl_expiry_without_capture_completed()
+    {
+        let mut errs = 0u8;
+
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((hyper::StatusCode::SERVICE_UNAVAILABLE, "busy".to_string())),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::Continue
+        );
+        assert_eq!(errs, 1);
+
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((
+                    hyper::StatusCode::OK,
+                    r#"{"capture_completed":false,"capture_indicator_active":false}"#.to_string()
+                )),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::Continue
+        );
+        assert_eq!(errs, 0);
+
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((
+                    hyper::StatusCode::OK,
+                    r#"{"capture_completed":true,"capture_indicator_active":false}"#.to_string()
+                )),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::ClearAndStop
+        );
+
+        for _ in 0..2 {
+            assert_eq!(
+                evaluate_capture_status_poll(Err("timeout".to_string()), &mut errs),
+                CaptureStatusPollOutcome::Continue
+            );
+        }
+        assert_eq!(
+            evaluate_capture_status_poll(Err("timeout".to_string()), &mut errs),
+            CaptureStatusPollOutcome::StopPolling
+        );
+
+        errs = 0;
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((hyper::StatusCode::FORBIDDEN, "denied".to_string())),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::StopPolling
+        );
     }
 }
