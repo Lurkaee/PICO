@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -231,6 +232,22 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
             )
 
         proc = self._spawn_ocr_process()
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+
+        def _drain_stream(stream, target: list[bytes]) -> None:
+            if stream is None:
+                return
+            try:
+                target.append(stream.read())
+            except Exception:
+                pass
+
+        stdout_thread = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
+        stderr_thread = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+
         stdout_bytes = b""
         stderr_bytes = b""
         try:
@@ -271,10 +288,10 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
             if is_cancelled and is_cancelled():
                 raise CaptureCancelledError("Desktop perception cancelled immediately after OCR.")
 
-            if proc.stdout is not None:
-                stdout_bytes = proc.stdout.read()
-            if proc.stderr is not None:
-                stderr_bytes = proc.stderr.read()
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+            stdout_bytes = b"".join(stdout_chunks)
+            stderr_bytes = b"".join(stderr_chunks)
         finally:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None and not stream.closed:
@@ -282,6 +299,8 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
                         stream.close()
                     except Exception:
                         pass
+            stdout_thread.join(timeout=0.5)
+            stderr_thread.join(timeout=0.5)
 
         if proc.returncode != 0:
             err = (stderr_bytes or stdout_bytes or b"WinRT OCR invocation failed").decode(

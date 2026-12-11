@@ -162,12 +162,14 @@ class DesktopPerceptionService:
         frame: CapturedFrame | None = None
         zeroized = False
         capture_phase_ok = False
+        intent_consumed = False
         try:
             self.intent_manager.consume_intent(
                 intent_id=intent_id,
                 operator_id=operator_id,
                 capture_mode=capture_mode,
             )
+            intent_consumed = True
 
             frame = self.capturer.capture(
                 capture_mode=capture_mode,
@@ -205,11 +207,12 @@ class DesktopPerceptionService:
                     zeroized = frame.dispose()
             finally:
                 try:
-                    if finalize_operation or not capture_phase_ok:
+                    if intent_consumed and (finalize_operation or not capture_phase_ok):
                         self.intent_manager.complete_intent(intent_id)
                 finally:
                     try:
-                        self.intent_manager.clear_native_indicator()
+                        if intent_consumed:
+                            self.intent_manager.clear_native_indicator()
                     finally:
                         self._capture_lease_lock.release()
 
@@ -307,16 +310,17 @@ class DesktopPerceptionService:
         if not question or not question.strip():
             raise ValidationError("A user question is required to explain desktop context.")
 
+        obs = await asyncio.to_thread(
+            self.observe_active_desktop,
+            intent_id=intent_id,
+            operator_id=operator_id,
+            capture_mode=capture_mode,
+            max_ocr_chars=max_ocr_chars,
+            requested_classification=requested_classification,
+            finalize_operation=False,
+        )
+
         try:
-            obs = await asyncio.to_thread(
-                self.observe_active_desktop,
-                intent_id=intent_id,
-                operator_id=operator_id,
-                capture_mode=capture_mode,
-                max_ocr_chars=max_ocr_chars,
-                requested_classification=requested_classification,
-                finalize_operation=False,
-            )
 
             if self.intent_manager.is_cancelled(intent_id):
                 raise CaptureCancelledError("Desktop observation cancelled before explanation.")
@@ -423,16 +427,43 @@ class DesktopPerceptionService:
                     raise CaptureCancelledError("Desktop observation cancelled before model inference.")
 
                 collected: list[str] = []
-                async for stream_event in provider.stream_chat(
+                stream_iter = provider.stream_chat(
                     compiled.messages,
                     options=GenerationOptions(temperature=0.2, max_tokens=384, think=False),
-                ):
-                    if self.intent_manager.is_cancelled(intent_id):
-                        raise CaptureCancelledError("Desktop observation cancelled during model inference.")
-                    if isinstance(stream_event, TokenEvent):
-                        collected.append(stream_event.delta)
-                    elif isinstance(stream_event, DoneEvent):
-                        break
+                )
+                try:
+                    while True:
+                        next_task = asyncio.create_task(anext(stream_iter))
+                        while not next_task.done():
+                            await asyncio.wait({next_task}, timeout=0.05)
+                            if self.intent_manager.is_cancelled(intent_id):
+                                next_task.cancel()
+                                try:
+                                    await next_task
+                                except (asyncio.CancelledError, StopAsyncIteration):
+                                    pass
+                                raise CaptureCancelledError(
+                                    "Desktop observation cancelled during model inference."
+                                )
+                        try:
+                            stream_event = next_task.result()
+                        except StopAsyncIteration:
+                            break
+                        if self.intent_manager.is_cancelled(intent_id):
+                            raise CaptureCancelledError(
+                                "Desktop observation cancelled during model inference."
+                            )
+                        if isinstance(stream_event, TokenEvent):
+                            collected.append(stream_event.delta)
+                        elif isinstance(stream_event, DoneEvent):
+                            break
+                finally:
+                    aclose = getattr(stream_iter, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
 
                 if self.intent_manager.is_cancelled(intent_id):
                     raise CaptureCancelledError("Desktop observation cancelled after model inference.")

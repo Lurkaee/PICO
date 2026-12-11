@@ -1179,3 +1179,113 @@ def test_cancellation_during_streaming_inference_after_ocr_completes(monkeypatch
         assert rows[0].retention_policy == "transient_only"
     finally:
         db.close()
+
+
+def test_stalled_provider_stream_interrupted_promptly_by_cancel(monkeypatch, tmp_path):
+    """Cancellation must interrupt a pending provider stream_chat() read without waiting for the next token."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from pico.db.base import Base
+
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    engine_db = create_engine(f"sqlite:///{tmp_path / 'stalled_stream.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine_db)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine_db)()
+
+    mgr = ObservationIntentManager()
+    intent = _issue_verified_intent(mgr, operator_id="op_1")
+    frame = CapturedFrame(image_bytes=_make_synthetic_bmp(), width=64, height=32, window_title="Editor")
+
+    class _StalledStreamingProvider(ModelProvider):
+        @property
+        def metadata(self) -> ProviderMetadata:
+            return ProviderMetadata(name="ollama", model_name="qwen3.5:2b", supports_streaming=True, is_local=True)
+
+        async def check_health(self) -> bool:
+            return True
+
+        async def stream_chat(self, messages: list[ChatMessage], options: GenerationOptions | None = None):
+            yield TokenEvent(delta="first ")
+            await asyncio.sleep(10.0)  # Stalls indefinitely unless interrupted
+            yield DoneEvent(finish_reason="stop")
+
+    svc = DesktopPerceptionService(
+        db=db,
+        intent_manager=mgr,
+        capturer=_StubCapturer(frame=frame),
+        ocr_engine=_StubOcrEngine(text="Error 503"),
+        provider=_StalledStreamingProvider(),
+    )
+
+    async def _run():
+        task = asyncio.create_task(
+            svc.explain_desktop_observation(
+                intent_id=intent.intent_id,
+                operator_id="op_1",
+                question="Explain?",
+            )
+        )
+        await asyncio.sleep(0.08)
+        mgr.cancel_intent(intent.intent_id, operator_id="op_1")
+        with pytest.raises(CaptureCancelledError, match="cancelled during model inference"):
+            await asyncio.wait_for(task, timeout=1.0)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        db.close()
+
+
+def test_stale_intent_does_not_clear_newer_ack_and_busy_retry_does_not_finalize_inflight(monkeypatch):
+    """Stale intent rejection must preserve newer ack; busy retry must not finalize in-flight intent."""
+    import threading
+
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    mgr = ObservationIntentManager()
+
+    # 1. Stale intent A rejected without clearing newer ack B
+    ack_a = mgr.acknowledge_native_indicator(bridge_principal="desktop_bridge")
+    intent_a = mgr.issue_intent(operator_id="op_1", acknowledgment_id=ack_a.ack_id)
+    ack_b = mgr.acknowledge_native_indicator(bridge_principal="desktop_bridge")
+    with pytest.raises(AuthorizationError, match="newer acknowledgment"):
+        mgr.consume_intent(intent_id=intent_a.intent_id, operator_id="op_1", capture_mode=CaptureMode.ACTIVE_WINDOW)
+    assert mgr.is_native_indicator_active() is True
+    intent_b = mgr.issue_intent(operator_id="op_1", acknowledgment_id=ack_b.ack_id)
+    assert intent_b.acknowledgment_id == ack_b.ack_id
+
+    # 2. Busy retry rejected at lease lock cannot complete or clear the in-flight intent
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockingCapturer(BaseDesktopCapturer):
+        def capture(self, *, capture_mode: CaptureMode, is_cancelled=None) -> CapturedFrame:
+            entered.set()
+            release.wait(timeout=2.0)
+            return CapturedFrame(image_bytes=_make_synthetic_bmp(), width=64, height=32, window_title="Editor")
+
+    svc1 = DesktopPerceptionService(intent_manager=mgr, capturer=_BlockingCapturer(), ocr_engine=_StubOcrEngine())
+    svc2 = DesktopPerceptionService(intent_manager=mgr, capturer=_StubCapturer(frame=CapturedFrame(image_bytes=_make_synthetic_bmp(), width=64, height=32)), ocr_engine=_StubOcrEngine())
+
+    errors: list[Exception] = []
+
+    def _run1():
+        try:
+            svc1.observe_active_desktop(intent_id=intent_b.intent_id, operator_id="op_1")
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run1)
+    t1.start()
+    assert entered.wait(timeout=1.0)
+    try:
+        with pytest.raises(CaptureConcurrencyError):
+            svc2.observe_active_desktop(intent_id=intent_b.intent_id, operator_id="op_1")
+        # In-flight intent B MUST NOT be marked completed or have its indicator cleared by svc2's failure
+        assert intent_b.completed is False
+        assert mgr.is_native_indicator_active() is True
+    finally:
+        release.set()
+        t1.join(timeout=2.0)
+
+    assert errors == []
+    assert intent_b.completed is True

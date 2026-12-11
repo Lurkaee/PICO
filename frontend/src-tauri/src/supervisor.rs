@@ -2319,7 +2319,9 @@ where
     }
     .await;
 
-    // 5. Deterministic cleanup on every exit path (success, error, cancellation)
+    // 5. Deterministic cleanup on every exit path (success, error, cancellation).
+    // Reset native companion indicator immediately before bounded bridge cleanup so a hung
+    // Core connection can never leave the native UI stuck in ObservingDesktop.
     {
         let mut guard = active_intent_id
             .lock()
@@ -2328,30 +2330,36 @@ where
     }
 
     let mut cleanup_errors: Vec<String> = Vec::new();
-    match dispatch_verified_bridge_post(
-        port,
-        job_object,
-        launch_secret,
-        expected_pid,
-        "/api/perception/desktop/indicator/clear",
-        b"",
+    if let Err(off_err) = on_indicator_off() {
+        cleanup_errors.push(format!("Native indicator reset failed: {}", off_err));
+    }
+
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        dispatch_verified_bridge_post(
+            port,
+            job_object,
+            launch_secret,
+            expected_pid,
+            "/api/perception/desktop/indicator/clear",
+            b"",
+        ),
     )
     .await
     {
-        Ok((status_code, body)) if status_code != hyper::StatusCode::OK => {
+        Ok(Ok((status_code, body))) if status_code != hyper::StatusCode::OK => {
             cleanup_errors.push(format!(
                 "Bridge indicator clear rejected ({}): {}",
                 status_code, body
             ));
         }
-        Ok(_) => {}
-        Err(err) => {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
             cleanup_errors.push(format!("Bridge indicator clear failed: {}", err));
         }
-    }
-
-    if let Err(off_err) = on_indicator_off() {
-        cleanup_errors.push(format!("Native indicator reset failed: {}", off_err));
+        Err(_) => {
+            cleanup_errors.push("Bridge indicator clear timed out after 2s".to_string());
+        }
     }
 
     if !cleanup_errors.is_empty() {

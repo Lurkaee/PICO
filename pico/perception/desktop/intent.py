@@ -235,11 +235,14 @@ class ObservationIntentManager:
                 or self._indicator.expires_at is None
                 or now > self._indicator.expires_at
                 or self._indicator.acknowledged_by != "desktop_bridge"
-                or self._indicator.ack_id != intent.acknowledgment_id
             ):
                 self._clear_indicator_locked()
                 raise AuthorizationError(
                     "Verified native desktop companion ObservingDesktop indicator is no longer active."
+                )
+            if self._indicator.ack_id != intent.acknowledgment_id:
+                raise AuthorizationError(
+                    "Verified native desktop companion ObservingDesktop indicator belongs to a newer acknowledgment."
                 )
 
             intent.used = True

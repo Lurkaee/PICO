@@ -31,6 +31,7 @@ pub struct DesktopObservationTrayState {
     pub in_flight: bool,
     pub operation_seq: u64,
     pub cancel_in_flight: bool,
+    pub menu_generation: u64,
 }
 
 impl DesktopObservationTrayState {
@@ -41,6 +42,7 @@ impl DesktopObservationTrayState {
             return Err("Another desktop observation is already in progress.".to_string());
         }
         self.operation_seq = self.operation_seq.saturating_add(1);
+        self.menu_generation = self.menu_generation.saturating_add(1);
         self.in_flight = true;
         self.cancel_in_flight = false;
         Ok(self.operation_seq)
@@ -51,7 +53,13 @@ impl DesktopObservationTrayState {
         if self.operation_seq == seq {
             self.in_flight = false;
             self.cancel_in_flight = false;
+            self.menu_generation = self.menu_generation.saturating_add(1);
         }
+    }
+
+    /// Returns `(menu_generation, explain_enabled, cancel_enabled)` for the system tray menu.
+    pub fn tray_menu_snapshot(&self) -> (u64, bool, bool) {
+        (self.menu_generation, !self.in_flight, self.in_flight)
     }
 
     /// Returns `(explain_enabled, cancel_enabled)` for the system tray menu.
@@ -83,11 +91,14 @@ impl DesktopObservationTrayState {
         Ok((self.operation_seq, intent_id.to_string()))
     }
 
-    /// Marks the in-flight cancellation request finished for `seq`.
-    pub fn finish_cancel(&mut self, seq: u64) {
+    /// Marks the in-flight cancellation request finished for `seq`, returning `true` iff `seq`
+    /// still owns the active observation.
+    pub fn finish_cancel(&mut self, seq: u64) -> bool {
         if self.operation_seq == seq {
             self.cancel_in_flight = false;
+            return true;
         }
+        false
     }
 }
 
@@ -96,6 +107,7 @@ impl DesktopObservationTrayState {
 struct ObservationTrayHandles {
     explain_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
     cancel_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+    applied_generation: Mutex<u64>,
 }
 
 impl ObservationTrayHandles {
@@ -112,7 +124,15 @@ impl ObservationTrayHandles {
         }
     }
 
-    fn sync_enabled(&self, explain_enabled: bool, cancel_enabled: bool) {
+    fn sync_enabled(&self, generation: u64, explain_enabled: bool, cancel_enabled: bool) {
+        let mut gen_guard = self
+            .applied_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generation < *gen_guard {
+            return;
+        }
+        *gen_guard = generation;
         if let Ok(guard) = self.explain_item.lock() {
             if let Some(item) = guard.as_ref() {
                 let _ = item.set_enabled(explain_enabled);
@@ -136,6 +156,7 @@ pub struct SupervisorState {
     pub bind_port: Mutex<u16>,
     pub active_observation_intent_id: Mutex<Option<String>>,
     pub observation_tray_state: Mutex<DesktopObservationTrayState>,
+    pub last_desktop_explanation: Mutex<Option<Result<String, String>>>,
 }
 
 impl SupervisorState {
@@ -150,6 +171,7 @@ impl SupervisorState {
             bind_port: Mutex::new(8000),
             active_observation_intent_id: Mutex::new(None),
             observation_tray_state: Mutex::new(DesktopObservationTrayState::default()),
+            last_desktop_explanation: Mutex::new(None),
         }
     }
 
@@ -758,15 +780,15 @@ async fn pico_set_autostart(enabled: bool) -> Result<autostart::AutoStartStatus,
 }
 
 fn sync_observation_tray_ui(app: &tauri::AppHandle, state: &SupervisorState) {
-    let (explain_enabled, cancel_enabled) = {
+    let (generation, explain_enabled, cancel_enabled) = {
         let guard = state
             .observation_tray_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.tray_menu_enabled()
+        guard.tray_menu_snapshot()
     };
     if let Some(handles) = app.try_state::<ObservationTrayHandles>() {
-        handles.sync_enabled(explain_enabled, cancel_enabled);
+        handles.sync_enabled(generation, explain_enabled, cancel_enabled);
     }
 }
 
@@ -838,6 +860,9 @@ async fn explain_active_window_internal(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tray_guard.finish_observation(seq);
     }
+    if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
+        *last_guard = Some(res.clone());
+    }
     sync_observation_tray_ui(app, state);
     res
 }
@@ -847,15 +872,15 @@ async fn cancel_active_desktop_observation_internal(
     app: &tauri::AppHandle,
 ) -> Result<String, String> {
     let (seq, intent_id) = {
+        let mut tray_guard = state
+            .observation_tray_state
+            .lock()
+            .map_err(|_| "Observation tray state lock poisoned".to_string())?;
         let active_intent = state
             .active_observation_intent_id
             .lock()
             .map_err(|_| "Observation intent lock poisoned".to_string())?
             .clone();
-        let mut tray_guard = state
-            .observation_tray_state
-            .lock()
-            .map_err(|_| "Observation tray state lock poisoned".to_string())?;
         tray_guard.begin_cancel(active_intent.as_deref())?
     };
 
@@ -879,14 +904,24 @@ async fn cancel_active_desktop_observation_internal(
             .observation_tray_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tray_guard.finish_cancel(seq);
-    }
-    if res.is_ok() {
-        if let Some(coord) = app.try_state::<companion_render::CompanionRenderCoordinator>() {
-            let _ = coord.set_observing_desktop(false);
+        if tray_guard.finish_cancel(seq) && res.is_ok() {
+            if let Some(coord) = app.try_state::<companion_render::CompanionRenderCoordinator>() {
+                let _ = coord.set_observing_desktop(false);
+            }
         }
     }
     res
+}
+
+#[tauri::command]
+async fn pico_get_last_desktop_explanation(
+    state: tauri::State<'_, SupervisorState>,
+) -> Result<Option<Result<String, String>>, String> {
+    let guard = state
+        .last_desktop_explanation
+        .lock()
+        .map_err(|_| "Desktop explanation lock poisoned".to_string())?;
+    Ok(guard.clone())
 }
 
 #[tauri::command]
@@ -970,7 +1005,8 @@ pub fn run() {
             pico_get_autostart_status,
             pico_set_autostart,
             pico_explain_active_window,
-            pico_cancel_desktop_observation
+            pico_cancel_desktop_observation,
+            pico_get_last_desktop_explanation
         ])
         .setup(|app| {
             // 1. Initial state transition: Unmanaged -> Starting
@@ -1474,9 +1510,12 @@ mod tests {
         assert_eq!(tray.tray_menu_enabled(), (false, true));
 
         // Finish cancel leaves operation cleanup to finish_observation(seq1)
-        tray.finish_cancel(cancel_seq);
+        assert!(tray.finish_cancel(cancel_seq));
+        assert!(!tray.finish_cancel(cancel_seq + 99));
         assert_eq!(tray.tray_menu_enabled(), (false, true));
+        let gen_before_finish = tray.menu_generation;
         tray.finish_observation(seq1);
+        assert!(tray.menu_generation > gen_before_finish);
         assert_eq!(tray.tray_menu_enabled(), (true, false));
 
         // Subsequent observation starts clean with no inherited cancellation state

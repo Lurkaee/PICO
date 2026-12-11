@@ -863,7 +863,16 @@ impl CompanionRenderCoordinator {
         #[cfg(windows)]
         if let Ok(guard) = self.hwnd.lock() {
             if let Some(raw_hwnd) = *guard {
-                win32::post_status_update(raw_hwnd);
+                if active {
+                    if let Err(err) = win32::verify_visible_and_sync_status(raw_hwnd) {
+                        if let Ok(mut obs_guard) = self.observing_desktop.lock() {
+                            *obs_guard = false;
+                        }
+                        return Err(err);
+                    }
+                } else {
+                    win32::post_status_update(raw_hwnd);
+                }
             }
         }
         Ok(())
@@ -1521,6 +1530,27 @@ mod win32 {
                 let _ = PostMessageW(hwnd, WM_APP_PICO_STATUS, 0, 0);
             }
         }
+    }
+
+    pub fn verify_visible_and_sync_status(raw_hwnd: isize) -> Result<(), String> {
+        if raw_hwnd == 0 {
+            return Err("Invalid null HWND for native companion.".to_string());
+        }
+        let hwnd = raw_hwnd as HWND;
+        // SAFETY: `IsWindow`, `IsWindowVisible`, `IsIconic`, and `SendMessageW` validate the HWND.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return Err("Native companion HWND is no longer valid.".to_string());
+            }
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return Err(
+                    "Native companion window is hidden or minimized; capture indicator cannot be visibly displayed."
+                        .to_string(),
+                );
+            }
+            let _ = SendMessageW(hwnd, WM_APP_PICO_STATUS, 0, 0);
+        }
+        Ok(())
     }
 
     pub fn attach_hwnd(
