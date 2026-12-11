@@ -1549,6 +1549,7 @@ mod win32 {
                 );
             }
             let _ = SendMessageW(hwnd, WM_APP_PICO_STATUS, 0, 0);
+            let _ = UpdateWindow(hwnd);
         }
         Ok(())
     }

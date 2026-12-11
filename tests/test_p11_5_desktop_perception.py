@@ -1326,3 +1326,123 @@ def test_scoped_indicator_clear_whitespace_intent_and_ocr_stdout_error(monkeypat
     res = ocr_empty.extract_text(_make_synthetic_bmp(), image_format="bmp")
     assert res.available is False
     assert res.error is not None
+
+
+def test_intent_status_transition_and_capture_cancel_race(monkeypatch):
+    """Verify intent-scoped status endpoint and cancellation race during raster capture."""
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    mgr = ObservationIntentManager()
+
+    # 1. Intent status reflects capture indicator active -> cleared on completion, and enforces operator binding
+    intent = _issue_verified_intent(mgr, operator_id="op_1")
+    st_active = mgr.get_intent_status(intent.intent_id, operator_id="op_1")
+    assert st_active["capture_indicator_active"] is True
+    assert st_active["completed"] is False
+    assert st_active["cancelled"] is False
+
+    with pytest.raises(AuthorizationError, match="operator binding mismatch"):
+        mgr.get_intent_status(intent.intent_id, operator_id="op_2")
+
+    mgr.clear_native_indicator(expected_ack_id=intent.acknowledgment_id)
+    st_cleared = mgr.get_intent_status(intent.intent_id, operator_id="op_1")
+    assert st_cleared["capture_indicator_active"] is False
+
+    # 2. Race between window-hide/cancel and raster capture aborts before OCR and zeroizes buffer
+    intent_race = _issue_verified_intent(mgr, operator_id="op_1")
+    buf = _make_synthetic_bmp()
+    frame = CapturedFrame(image_bytes=buf, width=64, height=32, window_title="Editor")
+
+    class _RaceCancellingCapturer(BaseDesktopCapturer):
+        def capture(self, *, capture_mode: CaptureMode, is_cancelled=None) -> CapturedFrame:
+            # Simulate companion window hide/close triggering cancellation mid-capture
+            mgr.cancel_intent(intent_race.intent_id, operator_id="op_1")
+            if is_cancelled and is_cancelled():
+                frame.dispose()
+                raise CaptureCancelledError("Desktop capture cancelled during raster acquisition.")
+            return frame
+
+    provider = _RecordingLocalProvider(healthy=True)
+    svc = DesktopPerceptionService(
+        intent_manager=mgr,
+        capturer=_RaceCancellingCapturer(),
+        ocr_engine=_StubOcrEngine(text="Should not run"),
+        provider=provider,
+    )
+    with pytest.raises(CaptureCancelledError, match="cancelled during raster acquisition"):
+        svc.observe_active_desktop(intent_id=intent_race.intent_id, operator_id="op_1")
+    assert frame.zeroized is True
+    assert len(buf) == 0
+    assert mgr.is_native_indicator_active() is False
+    assert intent_race.completed is True
+    assert provider.recorded_messages == []
+
+
+def test_ocr_large_stdout_pipe_drain_and_blocked_stdin_cancellation(monkeypatch):
+    """Verify >100 KiB stdout never deadlocks pipe buffers and blocked stdin write cancels promptly."""
+    import json
+    import subprocess
+    import threading
+
+    # 1. Text-heavy >100 KiB stdout drains cleanly without pipe deadlock
+    ocr_large = WindowsWinRtOcrEngine(timeout_seconds=5.0, poll_interval_seconds=0.01)
+    large_script = (
+        "import json, sys; sys.stdin.read(); "
+        "sys.stdout.write(json.dumps({'text': 'A' * 120000}))"
+    )
+    monkeypatch.setattr(
+        ocr_large,
+        "_spawn_ocr_process",
+        lambda: subprocess.Popen(
+            [sys.executable, "-c", large_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ),
+    )
+    monkeypatch.setattr(ocr_large, "is_available", lambda: True)
+    res_large = ocr_large.extract_text(_make_synthetic_bmp(), image_format="bmp", max_chars=500)
+    assert res_large.available is True
+    assert res_large.truncated is True
+    assert len(res_large.text) == 500
+
+    # 2. Blocked stdin write (child sleeps without reading stdin) cancels promptly before buffer disposal
+    ocr_stdin = WindowsWinRtOcrEngine(timeout_seconds=10.0, poll_interval_seconds=0.02)
+    spawned: list[subprocess.Popen] = []
+    proc_started = threading.Event()
+
+    def _spawn_no_read():
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        spawned.append(p)
+        proc_started.set()
+        return p
+
+    monkeypatch.setattr(ocr_stdin, "_spawn_ocr_process", _spawn_no_read)
+    monkeypatch.setattr(ocr_stdin, "is_available", lambda: True)
+
+    cancelled = threading.Event()
+    big_payload = _make_synthetic_bmp(width=800, height=600)
+
+    def _trigger_cancel():
+        assert proc_started.wait(timeout=2.0)
+        cancelled.set()
+
+    t = threading.Thread(target=_trigger_cancel)
+    t.start()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(CaptureCancelledError, match="cancelled during OCR"):
+            ocr_stdin.extract_text(big_payload, image_format="bmp", is_cancelled=cancelled.is_set)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+    finally:
+        t.join(timeout=2.0)
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+    zeroize_bytearray(big_payload)
+    assert all(b == 0 for b in big_payload)

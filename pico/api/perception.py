@@ -559,6 +559,21 @@ def cancel_desktop_observation_intent(
 
 
 @router.post(
+    "/desktop/intent/{intent_id}/status",
+    summary="Query intent-scoped capture indicator and lifecycle state for the owning operator",
+)
+def get_desktop_observation_intent_status(
+    intent_id: str,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    return service.intent_manager.get_intent_status(intent_id, operator_id=operator_id)
+
+
+@router.post(
     "/desktop/observe",
     response_model=DesktopObserveResponse,
     summary="Execute explicit-consent active-window capture and local OCR extraction",

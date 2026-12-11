@@ -2246,7 +2246,7 @@ pub async fn execute_native_explain_active_window<FOn, FReady, FOff>(
 where
     FOn: FnOnce() -> Result<(), String>,
     FReady: FnOnce(),
-    FOff: FnOnce() -> Result<(), String>,
+    FOff: Fn() -> Result<(), String> + Send + Sync,
 {
     // 1. Transition native companion HWND into ObservingDesktop before bridge acknowledgment
     if let Err(on_err) = on_indicator_on() {
@@ -2327,7 +2327,9 @@ where
         }
         on_intent_ready();
 
-        // 4. Invoke explain endpoint with bounded 60s budget
+        // 4. Invoke explain endpoint with bounded 60s budget, concurrently polling
+        // intent-scoped status so the native capture indicator clears as soon as capture+OCR ends
+        // while keeping cancellation active throughout local model inference.
         let explain_payload = serde_json::json!({
             "observation_intent_id": intent_id,
             "question": question,
@@ -2335,7 +2337,8 @@ where
         });
         let explain_bytes = serde_json::to_vec(&explain_payload)
             .map_err(|e| format!("Failed to serialize explain request: {}", e))?;
-        let (exp_status, exp_resp) = dispatch_verified_bridge_post_with_timeout(
+        let status_uri = format!("/api/perception/desktop/intent/{}/status", intent_id);
+        let explain_fut = dispatch_verified_bridge_post_with_timeout(
             port,
             job_object,
             launch_secret,
@@ -2343,8 +2346,44 @@ where
             "/api/perception/desktop/explain",
             &explain_bytes,
             std::time::Duration::from_secs(60),
-        )
-        .await?;
+        );
+        tokio::pin!(explain_fut);
+
+        let mut poll_interval = tokio::time::interval(std::time::Duration::from_millis(150));
+        poll_interval.tick().await;
+        let mut capture_indicator_cleared = false;
+        let mut polling_enabled = true;
+
+        let (exp_status, exp_resp) = loop {
+            tokio::select! {
+                res = &mut explain_fut => break res?,
+                _ = poll_interval.tick(), if polling_enabled && !capture_indicator_cleared => {
+                    match dispatch_verified_bridge_post_with_timeout(
+                        port,
+                        job_object,
+                        launch_secret,
+                        expected_pid,
+                        &status_uri,
+                        b"",
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await
+                    {
+                        Ok((st, body)) if st == hyper::StatusCode::OK => {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                                if val.get("capture_indicator_active").and_then(|v| v.as_bool()) == Some(false) {
+                                    let _ = on_indicator_off();
+                                    capture_indicator_cleared = true;
+                                }
+                            }
+                        }
+                        Ok(_) | Err(_) => {
+                            polling_enabled = false;
+                        }
+                    }
+                }
+            }
+        };
         if exp_status != hyper::StatusCode::OK {
             return Err(format!(
                 "Desktop explanation failed ({}): {}",

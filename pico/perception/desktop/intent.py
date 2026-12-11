@@ -297,3 +297,33 @@ class ObservationIntentManager:
         with self._lock:
             intent = self._intents.get(normalized_id)
             return bool(intent and intent.cancelled)
+
+    def get_intent_status(self, intent_id: str, *, operator_id: str) -> dict[str, bool | str]:
+        """Return intent-scoped capture-indicator and lifecycle status for the owning operator."""
+        if not operator_id or not operator_id.strip():
+            raise AuthorizationError("Authenticated operator identity is required.")
+        normalized_id = (intent_id or "").strip()
+        if not normalized_id:
+            raise AuthorizationError("Unknown or expired ObservationIntent.")
+
+        now = utc_now()
+        with self._lock:
+            intent = self._intents.get(normalized_id)
+            if intent is None:
+                raise AuthorizationError("Unknown or expired ObservationIntent.")
+            if intent.operator_id != operator_id.strip():
+                raise AuthorizationError("ObservationIntent operator binding mismatch.")
+
+            indicator_active = (
+                self._indicator.active
+                and self._indicator.expires_at is not None
+                and now <= self._indicator.expires_at
+                and self._indicator.acknowledged_by == "desktop_bridge"
+                and self._indicator.ack_id == intent.acknowledgment_id
+            )
+            return {
+                "intent_id": intent.intent_id,
+                "capture_indicator_active": indicator_active,
+                "completed": intent.completed,
+                "cancelled": intent.cancelled,
+            }

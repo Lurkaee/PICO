@@ -973,6 +973,18 @@ async fn pico_get_last_desktop_explanation(
 }
 
 #[tauri::command]
+async fn pico_clear_last_desktop_explanation(
+    state: tauri::State<'_, SupervisorState>,
+) -> Result<(), String> {
+    let mut guard = state
+        .last_desktop_explanation
+        .lock()
+        .map_err(|_| "Desktop explanation lock poisoned".to_string())?;
+    *guard = None;
+    Ok(())
+}
+
+#[tauri::command]
 async fn pico_explain_active_window(
     question: Option<String>,
     state: tauri::State<'_, SupervisorState>,
@@ -996,6 +1008,49 @@ fn open_or_focus_command_center(app: &tauri::AppHandle) {
     if let Some(lc) = app.try_state::<window_lifecycle::CommandCenterLifecycle>() {
         lc.request_open(app);
     }
+}
+
+fn sanitize_native_dialog_error(err: &str) -> String {
+    let cleaned: String = err
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(240)
+        .collect();
+    format!("Unable to cancel desktop observation: {}", cleaned.trim())
+}
+
+fn show_native_cancel_error_dialog(err: &str) {
+    let msg = sanitize_native_dialog_error(err);
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut core::ffi::c_void,
+                lp_text: *const u16,
+                lp_caption: *const u16,
+                u_type: u32,
+            ) -> i32;
+        }
+        let text_w: Vec<u16> = OsStr::new(&msg).encode_wide().chain(Some(0)).collect();
+        let title_w: Vec<u16> = OsStr::new("PICO Desktop Observation")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // MB_OK (0x0) | MB_ICONWARNING (0x30) | MB_TOPMOST (0x40000) | MB_SETFOREGROUND (0x10000)
+        unsafe {
+            let _ = MessageBoxW(
+                core::ptr::null_mut(),
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                0x0005_0030,
+            );
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = msg;
 }
 
 fn sync_supervision_status_ui(
@@ -1054,7 +1109,8 @@ pub fn run() {
             pico_set_autostart,
             pico_explain_active_window,
             pico_cancel_desktop_observation,
-            pico_get_last_desktop_explanation
+            pico_get_last_desktop_explanation,
+            pico_clear_last_desktop_explanation
         ])
         .setup(|app| {
             // 1. Initial state transition: Unmanaged -> Starting
@@ -1262,6 +1318,7 @@ pub fn run() {
                                         )
                                         .await;
                                         let _ = tauri::Emitter::emit(&app_handle, "pico://desktop-explanation", res);
+                                        open_or_focus_command_center(&app_handle);
                                     }
                                 });
                             }
@@ -1274,6 +1331,9 @@ pub fn run() {
                                             &app_handle,
                                         )
                                         .await;
+                                        if let Err(ref err) = res {
+                                            show_native_cancel_error_dialog(err);
+                                        }
                                         let _ = tauri::Emitter::emit(
                                             &app_handle,
                                             "pico://desktop-observation-cancelled",
@@ -1353,35 +1413,35 @@ pub fn run() {
                         }
                     } else {
                         // Native companion window close hides or respects close policy.
-                        // If a desktop observation is in flight, cancel it so capture never continues
-                        // while the capture indicator window is hidden.
+                        // If a desktop observation is in flight, refuse hiding the indicator window
+                        // and immediately cancel the observation so capture never runs while hidden.
                         let policy = evaluate_close_request_policy();
                         if policy.prevent_close {
                             api.prevent_close();
                         }
-                        if policy.hide_window {
+                        let app_handle = window.app_handle().clone();
+                        let active = app_handle
+                            .try_state::<SupervisorState>()
+                            .map(|st| {
+                                st.observation_tray_state
+                                    .lock()
+                                    .map(|g| g.in_flight)
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if active {
+                            api.prevent_close();
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(st) = app_handle.try_state::<SupervisorState>() {
+                                    let _ = cancel_active_desktop_observation_internal(
+                                        &st,
+                                        &app_handle,
+                                    )
+                                    .await;
+                                }
+                            });
+                        } else if policy.hide_window {
                             let _ = window.hide();
-                            let app_handle = window.app_handle().clone();
-                            let active = app_handle
-                                .try_state::<SupervisorState>()
-                                .map(|st| {
-                                    st.observation_tray_state
-                                        .lock()
-                                        .map(|g| g.in_flight)
-                                        .unwrap_or(false)
-                                })
-                                .unwrap_or(false);
-                            if active {
-                                tauri::async_runtime::spawn(async move {
-                                    if let Some(st) = app_handle.try_state::<SupervisorState>() {
-                                        let _ = cancel_active_desktop_observation_internal(
-                                            &st,
-                                            &app_handle,
-                                        )
-                                        .await;
-                                    }
-                                });
-                            }
                         }
                     }
                 }
@@ -1608,8 +1668,12 @@ mod tests {
         let (cancel_seq2, intent_id2) = tray.begin_cancel(Some("dint_2")).unwrap();
         assert_eq!(cancel_seq2, seq2);
         assert_eq!(intent_id2, "dint_2");
-        tray.finish_observation(seq2);
+        assert!(tray.finish_observation(seq2));
         assert_eq!(tray.tray_menu_enabled(), (true, false));
+
+        let sanitized = sanitize_native_dialog_error("bridge\nerror\t503");
+        assert!(sanitized.starts_with("Unable to cancel desktop observation:"));
+        assert!(!sanitized.contains('\n'));
     }
 
     #[test]
