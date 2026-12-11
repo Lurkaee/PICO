@@ -4,7 +4,8 @@ import { listen } from '@tauri-apps/api/event';
 import { api } from './api/client';
 import { Conversation, DataClassification, OperatorSessionState } from './types';
 import { ConnectivityProvider } from './context/ConnectivityContext';
-import { AppLayout } from './components/layout/AppLayout';
+import { AppLayout, AppTab } from './components/layout/AppLayout';
+import { Overview } from './components/overview/Overview';
 import { ChatPanel } from './components/chat/ChatPanel';
 import { WorkflowTimeline } from './components/workflows/WorkflowTimeline';
 import { ApprovalInbox } from './components/approvals/ApprovalInbox';
@@ -14,7 +15,7 @@ import { PairingModal } from './components/operator/PairingModal';
 import { CompanionStateMachine, StateRecord } from './companion/stateMachine';
 
 export const App: React.FC = () => {
-  const [currentTab, setCurrentTab] = useState<'chat' | 'workflows' | 'approvals' | 'memory' | 'status'>('chat');
+  const [currentTab, setCurrentTab] = useState<AppTab>('chat');
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
   const [classification, setClassification] = useState<DataClassification>('INTERNAL');
@@ -256,6 +257,8 @@ export const App: React.FC = () => {
         onRefreshHealth={pollHealth}
         isRefreshingHealth={isRefreshingHealth}
       >
+        {currentTab === 'overview' && <Overview />}
+
         {currentTab === 'chat' && (
           <ChatPanel
             activeConversation={activeConversation}

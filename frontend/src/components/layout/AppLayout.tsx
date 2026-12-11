@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  LayoutDashboard,
   MessageSquare,
   GitBranch,
   ShieldAlert,
@@ -18,9 +19,11 @@ import { ConnectivityBanner } from './ConnectivityBanner';
 import { CompanionPresence } from '../companion/CompanionPresence';
 import { StateRecord } from '../../companion/stateMachine';
 
+export type AppTab = 'overview' | 'chat' | 'workflows' | 'approvals' | 'memory' | 'status';
+
 interface AppLayoutProps {
-  currentTab: 'chat' | 'workflows' | 'approvals' | 'memory' | 'status';
-  onTabChange: (tab: 'chat' | 'workflows' | 'approvals' | 'memory' | 'status') => void;
+  currentTab: AppTab;
+  onTabChange: (tab: AppTab) => void;
   conversations: Conversation[];
   activeConversation: Conversation | null;
   onSelectConversation: (c: Conversation) => void;
@@ -195,6 +198,17 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         <aside className="app-sidebar">
           {/* Navigation Tabs */}
           <nav className="nav-tabs" aria-label="Main Navigation">
+            <button
+              type="button"
+              className={`nav-tab-btn ${currentTab === 'overview' ? 'nav-tab-btn-active' : ''}`}
+              onClick={() => onTabChange('overview')}
+              aria-label="Overview"
+              aria-current={currentTab === 'overview' ? 'page' : undefined}
+            >
+              <LayoutDashboard className="nav-icon" />
+              <span>Overview</span>
+            </button>
+
             <button
               className={`nav-tab-btn ${currentTab === 'chat' ? 'nav-tab-btn-active' : ''}`}
               onClick={() => onTabChange('chat')}
