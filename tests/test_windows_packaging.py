@@ -132,3 +132,31 @@ def test_verify_payload_hygiene_rejects_secrets_and_dbs(tmp_path: Path) -> None:
         with pytest.raises(RuntimeError, match=r"forbidden directory"):
             stage_mod.verify_payload_hygiene(core_dir, python_dir)
         stage_mod.shutil.rmtree(forbidden_logs)
+
+
+def test_load_locked_runtime_requirements_rejects_stale_or_unhashed_lockfile(tmp_path: Path) -> None:
+    req_path = tmp_path / "requirements.txt"
+    lock_path = tmp_path / "requirements-windows-runtime.lock"
+    valid_hash = "a" * 64
+
+    req_path.write_text("fastapi==0.165.2\npytest==9.2.0\n", encoding="utf-8")
+    lock_path.write_text(f"fastapi==0.165.0 --hash=sha256:{valid_hash}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"out of sync"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
+
+    req_path.write_text("fastapi==0.165.2\nsqlalchemy==2.1.10\n", encoding="utf-8")
+    lock_path.write_text(f"fastapi==0.165.2 --hash=sha256:{valid_hash}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"out of sync"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
+
+    req_path.write_text("fastapi==0.165.2\n", encoding="utf-8")
+    lock_path.write_text("fastapi==0.165.2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Invalid hash-locked entry"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
+
+    lock_path.write_text(
+        f"fastapi==0.165.2 --hash=sha256:{valid_hash}\npytest==9.2.0 --hash=sha256:{valid_hash}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Forbidden dev package"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
