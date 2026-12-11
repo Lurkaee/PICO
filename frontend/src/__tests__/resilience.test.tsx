@@ -1,15 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { ConnectivityProvider } from '../context/ConnectivityContext';
+import { ConnectivityManager } from '../api/connectivity';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { ApprovalInbox } from '../components/approvals/ApprovalInbox';
 import { WorkflowTimeline } from '../components/workflows/WorkflowTimeline';
 import { VoiceControl } from '../components/voice/VoiceControl';
-import { ConnectivityProvider } from '../context/ConnectivityContext';
-import { ConnectivityManager } from '../api/connectivity';
+import { MemoryInspector } from '../components/memory/MemoryInspector';
 import { api } from '../api/client';
 import { NetworkError } from '../api/errors';
-import { MemoryInspector } from '../components/memory/MemoryInspector';
 import { ToolExecution, WorkflowRun, SemanticFact } from '../types';
 
 vi.mock('../api/client', () => ({
@@ -54,7 +54,7 @@ describe('UI Resilience & Safe Degradation', () => {
       const manager = new ConnectivityManager({ baseIntervalMs: 60000 });
       manager.simulateStatus('offline', 'Connection refused');
 
-      const user = userEvent.setup();
+      userEvent.setup();
 
       render(
         <ConnectivityProvider manager={manager}>
@@ -67,11 +67,18 @@ describe('UI Resilience & Safe Degradation', () => {
         </ConnectivityProvider>
       );
 
-      const textarea = screen.getByLabelText(/message input/i);
-      await user.type(textarea, 'Offline note to remember');
+      const textarea = screen.getByLabelText(/message input/i) as HTMLTextAreaElement;
+      // For controlled components in jsdom/React 19: set DOM value + fire input event
+      act(() => {
+        textarea.value = 'Offline note to remember';
+        fireEvent.input(textarea);
+      });
 
       const saveBtn = screen.getByLabelText(/save as draft/i);
-      await user.click(saveBtn);
+      // Use await act(async) for proper async state update handling
+      await act(async () => {
+        fireEvent.click(saveBtn);
+      });
 
       // Verify createConversation or network request was NOT initiated
       expect(api.createConversation).not.toHaveBeenCalled();
@@ -519,4 +526,5 @@ describe('UI Resilience & Safe Degradation', () => {
       manager.dispose();
     });
   });
+
 });
