@@ -49,22 +49,35 @@ impl DesktopObservationTrayState {
     }
 
     /// Completes the observation matching `seq`, restoring idle tray state.
-    pub fn finish_observation(&mut self, seq: u64) {
+    pub fn finish_observation(&mut self, seq: u64) -> bool {
         if self.operation_seq == seq {
             self.in_flight = false;
             self.cancel_in_flight = false;
+            self.menu_generation = self.menu_generation.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Bumps generation when the active intent ID becomes ready for cancellation.
+    pub fn mark_intent_ready(&mut self) {
+        if self.in_flight {
             self.menu_generation = self.menu_generation.saturating_add(1);
         }
     }
 
     /// Returns `(menu_generation, explain_enabled, cancel_enabled)` for the system tray menu.
-    pub fn tray_menu_snapshot(&self) -> (u64, bool, bool) {
-        (self.menu_generation, !self.in_flight, self.in_flight)
+    pub fn tray_menu_snapshot(&self, intent_ready: bool) -> (u64, bool, bool) {
+        (
+            self.menu_generation,
+            !self.in_flight,
+            self.in_flight && intent_ready && !self.cancel_in_flight,
+        )
     }
 
     /// Returns `(explain_enabled, cancel_enabled)` for the system tray menu.
     pub fn tray_menu_enabled(&self) -> (bool, bool) {
-        (!self.in_flight, self.in_flight)
+        (!self.in_flight, self.in_flight && !self.cancel_in_flight)
     }
 
     /// Authorizes a cancellation attempt while preserving the active intent ID until completion.
@@ -88,6 +101,7 @@ impl DesktopObservationTrayState {
                 "Desktop observation is initializing; please retry cancellation.".to_string()
             })?;
         self.cancel_in_flight = true;
+        self.menu_generation = self.menu_generation.saturating_add(1);
         Ok((self.operation_seq, intent_id.to_string()))
     }
 
@@ -96,6 +110,7 @@ impl DesktopObservationTrayState {
     pub fn finish_cancel(&mut self, seq: u64) -> bool {
         if self.operation_seq == seq {
             self.cancel_in_flight = false;
+            self.menu_generation = self.menu_generation.saturating_add(1);
             return true;
         }
         false
@@ -785,7 +800,12 @@ fn sync_observation_tray_ui(app: &tauri::AppHandle, state: &SupervisorState) {
             .observation_tray_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.tray_menu_snapshot()
+        let intent_ready = state
+            .active_observation_intent_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        guard.tray_menu_snapshot(intent_ready)
     };
     if let Some(handles) = app.try_state::<ObservationTrayHandles>() {
         handles.sync_enabled(generation, explain_enabled, cancel_enabled);
@@ -830,6 +850,7 @@ async fn explain_active_window_internal(
     sync_observation_tray_ui(app, state);
 
     let app_on = app.clone();
+    let app_ready = app.clone();
     let app_off = app.clone();
     let res = supervisor::execute_native_explain_active_window(
         port,
@@ -845,6 +866,18 @@ async fn explain_active_window_internal(
             coord.set_observing_desktop(true)
         },
         move || {
+            if let Some(ready_state) = app_ready.try_state::<SupervisorState>() {
+                {
+                    let mut tray_guard = ready_state
+                        .observation_tray_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tray_guard.mark_intent_ready();
+                }
+                sync_observation_tray_ui(&app_ready, &ready_state);
+            }
+        },
+        move || {
             let coord = app_off
                 .try_state::<companion_render::CompanionRenderCoordinator>()
                 .ok_or_else(|| "CompanionRenderCoordinator unavailable".to_string())?;
@@ -858,10 +891,16 @@ async fn explain_active_window_internal(
             .observation_tray_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tray_guard.finish_observation(seq);
-    }
-    if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
-        *last_guard = Some(res.clone());
+        if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
+            *last_guard = Some(res.clone());
+        }
+        if tray_guard.finish_observation(seq) {
+            let mut intent_guard = state
+                .active_observation_intent_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *intent_guard = None;
+        }
     }
     sync_observation_tray_ui(app, state);
     res
@@ -883,6 +922,7 @@ async fn cancel_active_desktop_observation_internal(
             .clone();
         tray_guard.begin_cancel(active_intent.as_deref())?
     };
+    sync_observation_tray_ui(app, state);
 
     let bridge_target = read_supervised_bridge_target(state);
     let res = match bridge_target {
@@ -904,12 +944,20 @@ async fn cancel_active_desktop_observation_internal(
             .observation_tray_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if tray_guard.finish_cancel(seq) && res.is_ok() {
-            if let Some(coord) = app.try_state::<companion_render::CompanionRenderCoordinator>() {
-                let _ = coord.set_observing_desktop(false);
+        if tray_guard.finish_cancel(seq) {
+            if res.is_ok() {
+                if let Some(coord) = app.try_state::<companion_render::CompanionRenderCoordinator>()
+                {
+                    let _ = coord.set_observing_desktop(false);
+                }
+            } else if let Err(ref cancel_err) = res {
+                if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
+                    *last_guard = Some(Err(format!("Cancellation failed: {}", cancel_err)));
+                }
             }
         }
     }
+    sync_observation_tray_ui(app, state);
     res
 }
 
@@ -1304,13 +1352,36 @@ pub fn run() {
                             lc.request_close(app);
                         }
                     } else {
-                        // Native companion window close hides or respects close policy
+                        // Native companion window close hides or respects close policy.
+                        // If a desktop observation is in flight, cancel it so capture never continues
+                        // while the capture indicator window is hidden.
                         let policy = evaluate_close_request_policy();
                         if policy.prevent_close {
                             api.prevent_close();
                         }
                         if policy.hide_window {
                             let _ = window.hide();
+                            let app_handle = window.app_handle().clone();
+                            let active = app_handle
+                                .try_state::<SupervisorState>()
+                                .map(|st| {
+                                    st.observation_tray_state
+                                        .lock()
+                                        .map(|g| g.in_flight)
+                                        .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            if active {
+                                tauri::async_runtime::spawn(async move {
+                                    if let Some(st) = app_handle.try_state::<SupervisorState>() {
+                                        let _ = cancel_active_desktop_observation_internal(
+                                            &st,
+                                            &app_handle,
+                                        )
+                                        .await;
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -1494,27 +1565,38 @@ mod tests {
         assert_eq!(tray.tray_menu_enabled(), (true, false));
         assert!(tray.begin_cancel(None).is_err());
 
-        // Start observation 1: Explain disabled, Cancel enabled
+        // Start observation 1: Explain disabled, Cancel disabled until intent_id is ready
         let seq1 = tray.begin_observation().unwrap();
-        assert_eq!(tray.tray_menu_enabled(), (false, true));
+        assert_eq!(
+            tray.tray_menu_snapshot(false),
+            (tray.menu_generation, false, false)
+        );
         assert!(tray.begin_observation().is_err());
 
         // Before intent_id is populated, cancel asks caller to retry
         assert!(tray.begin_cancel(None).is_err());
 
-        // Once intent_id is active, cancel succeeds and rejects duplicate concurrent cancel
+        // Once intent_id is active, mark_intent_ready enables Cancel; begin_cancel disables duplicate
+        tray.mark_intent_ready();
+        assert_eq!(
+            tray.tray_menu_snapshot(true),
+            (tray.menu_generation, false, true)
+        );
         let (cancel_seq, intent_id) = tray.begin_cancel(Some("dint_1")).unwrap();
         assert_eq!(cancel_seq, seq1);
         assert_eq!(intent_id, "dint_1");
         assert!(tray.begin_cancel(Some("dint_1")).is_err());
-        assert_eq!(tray.tray_menu_enabled(), (false, true));
+        assert_eq!(
+            tray.tray_menu_snapshot(true),
+            (tray.menu_generation, false, false)
+        );
 
         // Finish cancel leaves operation cleanup to finish_observation(seq1)
         assert!(tray.finish_cancel(cancel_seq));
         assert!(!tray.finish_cancel(cancel_seq + 99));
         assert_eq!(tray.tray_menu_enabled(), (false, true));
         let gen_before_finish = tray.menu_generation;
-        tray.finish_observation(seq1);
+        assert!(tray.finish_observation(seq1));
         assert!(tray.menu_generation > gen_before_finish);
         assert_eq!(tray.tray_menu_enabled(), (true, false));
 

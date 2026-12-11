@@ -108,9 +108,15 @@ class ObservationIntentManager:
             )
             return self._indicator
 
-    def clear_native_indicator(self) -> None:
-        """Clear active native companion capture indicator state."""
+    def clear_native_indicator(self, *, expected_ack_id: str | None = None) -> None:
+        """Clear active native companion capture indicator state.
+
+        When ``expected_ack_id`` is provided, only clear if the active indicator still
+        matches that acknowledgment ID so a finishing operation never clears a newer one.
+        """
         with self._lock:
+            if expected_ack_id is not None and self._indicator.ack_id != expected_ack_id:
+                return
             self._clear_indicator_locked()
 
     def is_native_indicator_active(self, capture_mode: CaptureMode = CaptureMode.ACTIVE_WINDOW) -> bool:
@@ -275,13 +281,19 @@ class ObservationIntentManager:
 
     def complete_intent(self, intent_id: str) -> None:
         """Mark an in-flight ObservationIntent as completed so it can no longer be cancelled."""
+        normalized_id = (intent_id or "").strip()
+        if not normalized_id:
+            return
         with self._lock:
-            intent = self._intents.get(intent_id)
+            intent = self._intents.get(normalized_id)
             if intent is not None:
                 intent.completed = True
 
     def is_cancelled(self, intent_id: str) -> bool:
         """Check whether a given ObservationIntent has been cancelled."""
+        normalized_id = (intent_id or "").strip()
+        if not normalized_id:
+            return False
         with self._lock:
-            intent = self._intents.get(intent_id)
+            intent = self._intents.get(normalized_id)
             return bool(intent and intent.cancelled)

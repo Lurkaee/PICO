@@ -234,30 +234,42 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
         proc = self._spawn_ocr_process()
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
+        stdout_errors: list[Exception] = []
+        stderr_errors: list[Exception] = []
 
-        def _drain_stream(stream, target: list[bytes]) -> None:
+        def _drain_stream(stream, target: list[bytes], err_target: list[Exception]) -> None:
             if stream is None:
                 return
             try:
                 target.append(stream.read())
+            except Exception as exc:
+                err_target.append(exc)
+
+        def _write_stdin() -> None:
+            if proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(memoryview(image_bytes))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
             except Exception:
                 pass
 
-        stdout_thread = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
-        stderr_thread = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+        stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
+        stdout_thread = threading.Thread(
+            target=_drain_stream, args=(proc.stdout, stdout_chunks, stdout_errors), daemon=True
+        )
+        stderr_thread = threading.Thread(
+            target=_drain_stream, args=(proc.stderr, stderr_chunks, stderr_errors), daemon=True
+        )
+        stdin_thread.start()
         stdout_thread.start()
         stderr_thread.start()
 
         stdout_bytes = b""
         stderr_bytes = b""
         try:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.write(memoryview(image_bytes))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-
             deadline = time.monotonic() + self.timeout_seconds
             while proc.poll() is None:
                 if is_cancelled and is_cancelled():
@@ -288,6 +300,7 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
             if is_cancelled and is_cancelled():
                 raise CaptureCancelledError("Desktop perception cancelled immediately after OCR.")
 
+            stdin_thread.join(timeout=0.5)
             stdout_thread.join(timeout=1.0)
             stderr_thread.join(timeout=1.0)
             stdout_bytes = b"".join(stdout_chunks)
@@ -299,6 +312,7 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
                         stream.close()
                     except Exception:
                         pass
+            stdin_thread.join(timeout=0.5)
             stdout_thread.join(timeout=0.5)
             stderr_thread.join(timeout=0.5)
 
@@ -315,8 +329,31 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
                 error=err[:300],
             )
 
+        if stdout_errors:
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error=f"OCR stdout read failed: {stdout_errors[0]}",
+            )
+
+        raw_stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if not raw_stdout:
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error="OCR process exited without producing output.",
+            )
+
         try:
-            parsed = json.loads(stdout_bytes.decode("utf-8", errors="replace").strip() or "{}")
+            parsed = json.loads(raw_stdout)
+            if not isinstance(parsed, dict):
+                raise ValueError("OCR output JSON must be an object.")
             raw_text = str(parsed.get("text") or "").strip()
         except Exception as exc:
             return OcrResult(

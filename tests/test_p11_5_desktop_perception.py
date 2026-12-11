@@ -750,6 +750,7 @@ def test_cancellation_during_blocked_ocr_subprocess_terminates_and_cleans_up(mon
 
         ocr_engine = WindowsWinRtOcrEngine(timeout_seconds=10.0, poll_interval_seconds=0.02)
         spawned_procs: list[subprocess.Popen] = []
+        proc_spawned = threading.Event()
 
         def _spawn_blocked():
             p = subprocess.Popen(
@@ -759,6 +760,7 @@ def test_cancellation_during_blocked_ocr_subprocess_terminates_and_cleans_up(mon
                 stderr=subprocess.PIPE,
             )
             spawned_procs.append(p)
+            proc_spawned.set()
             return p
 
         monkeypatch.setattr(ocr_engine, "_spawn_ocr_process", _spawn_blocked)
@@ -774,7 +776,7 @@ def test_cancellation_during_blocked_ocr_subprocess_terminates_and_cleans_up(mon
         )
 
         def _cancel_shortly():
-            time.sleep(0.12)
+            assert proc_spawned.wait(timeout=2.0)
             mgr.cancel_intent(intent.intent_id, operator_id="op_1")
 
         t = threading.Thread(target=_cancel_shortly)
@@ -1009,17 +1011,10 @@ def test_http_explain_concurrent_cancel_does_not_block_event_loop(monkeypatch, t
                 stderr=subprocess.PIPE,
             )
             spawned_procs.append(p)
+            loop.call_soon_threadsafe(ocr_started.set)
             return p
 
     blocking_ocr = _BlockedSubprocessOcr(timeout_seconds=10.0, poll_interval_seconds=0.02)
-    orig_extract = blocking_ocr.extract_text
-
-    def _signaling_extract(*args, **kwargs):
-        # Signal from worker thread when OCR starts; asyncio loop stays free to serve /cancel
-        loop.call_soon_threadsafe(ocr_started.set)
-        return orig_extract(*args, **kwargs)
-
-    monkeypatch.setattr(blocking_ocr, "extract_text", _signaling_extract)
 
     provider = _RecordingLocalProvider(healthy=True)
 
@@ -1072,7 +1067,6 @@ def test_http_explain_concurrent_cancel_does_not_block_event_loop(monkeypatch, t
             )
 
             await asyncio.wait_for(ocr_started.wait(), timeout=2.0)
-            await asyncio.sleep(0.05)
 
             cancel_target = f"/api/perception/desktop/intent/{intent_id}/cancel"
             resp_cancel = await client.post(
@@ -1084,7 +1078,7 @@ def test_http_explain_concurrent_cancel_does_not_block_event_loop(monkeypatch, t
             assert resp_cancel.json()["cancelled"] is True
 
             resp_explain = await asyncio.wait_for(explain_task, timeout=3.0)
-            assert resp_explain.status_code >= 400
+            assert resp_explain.status_code == 409
             assert "cancelled" in resp_explain.text.lower()
 
     loop: asyncio.AbstractEventLoop
@@ -1195,6 +1189,7 @@ def test_stalled_provider_stream_interrupted_promptly_by_cancel(monkeypatch, tmp
     mgr = ObservationIntentManager()
     intent = _issue_verified_intent(mgr, operator_id="op_1")
     frame = CapturedFrame(image_bytes=_make_synthetic_bmp(), width=64, height=32, window_title="Editor")
+    provider_stalled = asyncio.Event()
 
     class _StalledStreamingProvider(ModelProvider):
         @property
@@ -1206,6 +1201,7 @@ def test_stalled_provider_stream_interrupted_promptly_by_cancel(monkeypatch, tmp
 
         async def stream_chat(self, messages: list[ChatMessage], options: GenerationOptions | None = None):
             yield TokenEvent(delta="first ")
+            provider_stalled.set()
             await asyncio.sleep(10.0)  # Stalls indefinitely unless interrupted
             yield DoneEvent(finish_reason="stop")
 
@@ -1225,7 +1221,7 @@ def test_stalled_provider_stream_interrupted_promptly_by_cancel(monkeypatch, tmp
                 question="Explain?",
             )
         )
-        await asyncio.sleep(0.08)
+        await asyncio.wait_for(provider_stalled.wait(), timeout=2.0)
         mgr.cancel_intent(intent.intent_id, operator_id="op_1")
         with pytest.raises(CaptureCancelledError, match="cancelled during model inference"):
             await asyncio.wait_for(task, timeout=1.0)
@@ -1289,3 +1285,44 @@ def test_stale_intent_does_not_clear_newer_ack_and_busy_retry_does_not_finalize_
 
     assert errors == []
     assert intent_b.completed is True
+
+
+def test_scoped_indicator_clear_whitespace_intent_and_ocr_stdout_error(monkeypatch):
+    """Verify expected_ack_id scoping, whitespace intent_id normalization, and OCR stdout error handling."""
+    import subprocess
+
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    mgr = ObservationIntentManager()
+
+    ack_1 = mgr.acknowledge_native_indicator(bridge_principal="desktop_bridge")
+    ack_2 = mgr.acknowledge_native_indicator(bridge_principal="desktop_bridge")
+    # Clearing with stale ack_1 must NOT clear newer ack_2
+    mgr.clear_native_indicator(expected_ack_id=ack_1.ack_id)
+    assert mgr.is_native_indicator_active() is True
+    # Clearing with matching ack_2 succeeds
+    mgr.clear_native_indicator(expected_ack_id=ack_2.ack_id)
+    assert mgr.is_native_indicator_active() is False
+
+    # Padded whitespace intent_id is trimmed consistently across cancel/complete/is_cancelled
+    intent = _issue_verified_intent(mgr, operator_id="op_1")
+    mgr.cancel_intent(f"  {intent.intent_id}  ", operator_id="op_1")
+    assert mgr.is_cancelled(f" {intent.intent_id} ") is True
+    mgr.complete_intent(f" {intent.intent_id} ")
+    assert intent.completed is True
+
+    # Empty stdout on exit code 0 reports OCR unavailable rather than "no text detected"
+    ocr_empty = WindowsWinRtOcrEngine(timeout_seconds=5.0, poll_interval_seconds=0.01)
+    monkeypatch.setattr(
+        ocr_empty,
+        "_spawn_ocr_process",
+        lambda: subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ),
+    )
+    monkeypatch.setattr(ocr_empty, "is_available", lambda: True)
+    res = ocr_empty.extract_text(_make_synthetic_bmp(), image_format="bmp")
+    assert res.available is False
+    assert res.error is not None

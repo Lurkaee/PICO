@@ -2162,7 +2162,49 @@ pub fn simple_sha256(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Dispatches an authenticated POST request over VerifiedConnection with X-Pico-Bridge-Proof: v2.
+/// Dispatches an authenticated POST request over VerifiedConnection with X-Pico-Bridge-Proof: v2
+/// and an explicit bounded timeout covering connection, proof handshake, request, and body read.
+pub async fn dispatch_verified_bridge_post_with_timeout(
+    port: u16,
+    job_object: &Arc<JobObject>,
+    launch_secret: &str,
+    expected_pid: Option<u32>,
+    uri: &str,
+    body_bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Result<(hyper::StatusCode, String), String> {
+    tokio::time::timeout(timeout, async {
+        let mut conn =
+            VerifiedConnection::connect(port, job_object, launch_secret, expected_pid).await?;
+        let proof_header = build_v2_bridge_proof_header(launch_secret, "POST", uri, body_bytes)?;
+        let host_header = format!("127.0.0.1:{}", port);
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("Host", host_header)
+            .header("Content-Type", "application/json")
+            .header("X-Pico-Bridge-Proof", proof_header)
+            .body(Full::new(Bytes::from(body_bytes.to_vec())))
+            .map_err(|e| format!("Failed to build bridge POST request: {}", e))?;
+
+        let resp = conn.send_request(req).await?;
+        let status_code = resp.status();
+        let resp_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("Failed to read bridge response body: {}", e))?
+            .to_bytes();
+        Ok((
+            status_code,
+            String::from_utf8_lossy(&resp_bytes).to_string(),
+        ))
+    })
+    .await
+    .map_err(|_| format!("Bridge POST {} timed out after {:?}", uri, timeout))?
+}
+
+/// Dispatches an authenticated POST request over VerifiedConnection with a 15-second default timeout.
 pub async fn dispatch_verified_bridge_post(
     port: u16,
     job_object: &Arc<JobObject>,
@@ -2171,31 +2213,16 @@ pub async fn dispatch_verified_bridge_post(
     uri: &str,
     body_bytes: &[u8],
 ) -> Result<(hyper::StatusCode, String), String> {
-    let mut conn =
-        VerifiedConnection::connect(port, job_object, launch_secret, expected_pid).await?;
-    let proof_header = build_v2_bridge_proof_header(launch_secret, "POST", uri, body_bytes)?;
-    let host_header = format!("127.0.0.1:{}", port);
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("Host", host_header)
-        .header("Content-Type", "application/json")
-        .header("X-Pico-Bridge-Proof", proof_header)
-        .body(Full::new(Bytes::from(body_bytes.to_vec())))
-        .map_err(|e| format!("Failed to build bridge POST request: {}", e))?;
-
-    let resp = conn.send_request(req).await?;
-    let status_code = resp.status();
-    let resp_bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| format!("Failed to read bridge response body: {}", e))?
-        .to_bytes();
-    Ok((
-        status_code,
-        String::from_utf8_lossy(&resp_bytes).to_string(),
-    ))
+    dispatch_verified_bridge_post_with_timeout(
+        port,
+        job_object,
+        launch_secret,
+        expected_pid,
+        uri,
+        body_bytes,
+        std::time::Duration::from_secs(15),
+    )
+    .await
 }
 
 /// Orchestrates the P11.5 native desktop perception flow over the verified loopback bridge:
@@ -2205,7 +2232,7 @@ pub async fn dispatch_verified_bridge_post(
 /// 4. Invoke `/api/perception/desktop/explain` (active-window capture + WinRT OCR + local explanation).
 /// 5. Always clear native indicator and active intent ID on success, error, or cancellation,
 ///    propagating any cleanup failure without silently masking the primary result.
-pub async fn execute_native_explain_active_window<FOn, FOff>(
+pub async fn execute_native_explain_active_window<FOn, FReady, FOff>(
     port: u16,
     job_object: &Arc<JobObject>,
     launch_secret: &str,
@@ -2213,10 +2240,12 @@ pub async fn execute_native_explain_active_window<FOn, FOff>(
     question: &str,
     active_intent_id: &std::sync::Mutex<Option<String>>,
     on_indicator_on: FOn,
+    on_intent_ready: FReady,
     on_indicator_off: FOff,
 ) -> Result<String, String>
 where
     FOn: FnOnce() -> Result<(), String>,
+    FReady: FnOnce(),
     FOff: FnOnce() -> Result<(), String>,
 {
     // 1. Transition native companion HWND into ObservingDesktop before bridge acknowledgment
@@ -2235,13 +2264,14 @@ where
     let result: Result<String, String> = async {
         // 2. Acknowledge native indicator and obtain one-time acknowledgment_id
         let ack_body = br#"{"capture_mode":"active_window","ttl_seconds":10}"#;
-        let (ack_status, ack_resp) = dispatch_verified_bridge_post(
+        let (ack_status, ack_resp) = dispatch_verified_bridge_post_with_timeout(
             port,
             job_object,
             launch_secret,
             expected_pid,
             "/api/perception/desktop/indicator/acknowledge",
             ack_body,
+            std::time::Duration::from_secs(5),
         )
         .await?;
         if ack_status != hyper::StatusCode::OK {
@@ -2265,13 +2295,14 @@ where
         });
         let intent_bytes = serde_json::to_vec(&intent_payload)
             .map_err(|e| format!("Failed to serialize intent request: {}", e))?;
-        let (intent_status, intent_resp) = dispatch_verified_bridge_post(
+        let (intent_status, intent_resp) = dispatch_verified_bridge_post_with_timeout(
             port,
             job_object,
             launch_secret,
             expected_pid,
             "/api/perception/desktop/intent",
             &intent_bytes,
+            std::time::Duration::from_secs(5),
         )
         .await?;
         if intent_status != hyper::StatusCode::CREATED {
@@ -2288,11 +2319,15 @@ where
             .ok_or_else(|| "Missing intent_id in bridge response".to_string())?
             .to_string();
 
-        if let Ok(mut guard) = active_intent_id.lock() {
+        {
+            let mut guard = active_intent_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Some(intent_id.clone());
         }
+        on_intent_ready();
 
-        // 4. Invoke explain endpoint
+        // 4. Invoke explain endpoint with bounded 60s budget
         let explain_payload = serde_json::json!({
             "observation_intent_id": intent_id,
             "question": question,
@@ -2300,13 +2335,14 @@ where
         });
         let explain_bytes = serde_json::to_vec(&explain_payload)
             .map_err(|e| format!("Failed to serialize explain request: {}", e))?;
-        let (exp_status, exp_resp) = dispatch_verified_bridge_post(
+        let (exp_status, exp_resp) = dispatch_verified_bridge_post_with_timeout(
             port,
             job_object,
             launch_secret,
             expected_pid,
             "/api/perception/desktop/explain",
             &explain_bytes,
+            std::time::Duration::from_secs(60),
         )
         .await?;
         if exp_status != hyper::StatusCode::OK {
@@ -2385,9 +2421,16 @@ pub async fn execute_native_cancel_desktop_observation(
     intent_id: &str,
 ) -> Result<String, String> {
     let uri = format!("/api/perception/desktop/intent/{}/cancel", intent_id);
-    let (status_code, body) =
-        dispatch_verified_bridge_post(port, job_object, launch_secret, expected_pid, &uri, b"")
-            .await?;
+    let (status_code, body) = dispatch_verified_bridge_post_with_timeout(
+        port,
+        job_object,
+        launch_secret,
+        expected_pid,
+        &uri,
+        b"",
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
     if status_code != hyper::StatusCode::OK {
         return Err(format!(
             "Desktop observation cancellation failed ({}): {}",
@@ -2786,6 +2829,7 @@ mod tests {
             "What is on screen?",
             &active_intent,
             || Err("indicator transition failed".to_string()),
+            || {},
             move || {
                 off_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err("indicator reset failed".to_string())
@@ -2820,6 +2864,7 @@ mod tests {
             "What is on screen?",
             &active_intent,
             || Ok(()),
+            || {},
             move || {
                 off_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err("HWND reset failed".to_string())

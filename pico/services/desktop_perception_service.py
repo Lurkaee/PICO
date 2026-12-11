@@ -159,107 +159,109 @@ class DesktopPerceptionService:
                 "Another desktop capture is already in progress. Concurrent captures are rejected."
             )
 
+        normalized_intent_id = (intent_id or "").strip()
         frame: CapturedFrame | None = None
         zeroized = False
-        capture_phase_ok = False
-        intent_consumed = False
+        consumed_ack_id: str | None = None
+        handed_off = False
         try:
-            self.intent_manager.consume_intent(
-                intent_id=intent_id,
-                operator_id=operator_id,
-                capture_mode=capture_mode,
-            )
-            intent_consumed = True
-
-            frame = self.capturer.capture(
-                capture_mode=capture_mode,
-                is_cancelled=lambda: self.intent_manager.is_cancelled(intent_id),
-            )
-
-            if self.intent_manager.is_cancelled(intent_id):
-                raise CaptureCancelledError("Desktop capture was cancelled by the user.")
-
-            char_limit = min(
-                max(128, max_ocr_chars or settings.DESKTOP_MAX_OCR_CHARS),
-                settings.DESKTOP_MAX_OCR_CHARS,
-            )
-            ocr_res: OcrResult = self.ocr_engine.extract_text(
-                frame.image_bytes,
-                image_format=frame.image_format,
-                max_chars=char_limit,
-                is_cancelled=lambda: self.intent_manager.is_cancelled(intent_id),
-            )
-
-            if self.intent_manager.is_cancelled(intent_id):
-                raise CaptureCancelledError("Desktop capture was cancelled immediately after OCR.")
-
-            # Resolve classification BEFORE ContextItem admission; window_title stays strictly in-memory
-            effective_class = resolve_desktop_observation_classification(
-                window_title=frame.window_title,
-                extracted_text=ocr_res.text,
-                requested_classification=requested_classification,
-            )
-            width, height = frame.width, frame.height
-            capture_phase_ok = True
-        finally:
             try:
-                if frame is not None:
-                    zeroized = frame.dispose()
+                consumed_intent = self.intent_manager.consume_intent(
+                    intent_id=normalized_intent_id,
+                    operator_id=operator_id,
+                    capture_mode=capture_mode,
+                )
+                consumed_ack_id = consumed_intent.acknowledgment_id
+
+                frame = self.capturer.capture(
+                    capture_mode=capture_mode,
+                    is_cancelled=lambda: self.intent_manager.is_cancelled(normalized_intent_id),
+                )
+
+                if self.intent_manager.is_cancelled(normalized_intent_id):
+                    raise CaptureCancelledError("Desktop capture was cancelled by the user.")
+
+                char_limit = min(
+                    max(128, max_ocr_chars or settings.DESKTOP_MAX_OCR_CHARS),
+                    settings.DESKTOP_MAX_OCR_CHARS,
+                )
+                ocr_res: OcrResult = self.ocr_engine.extract_text(
+                    frame.image_bytes,
+                    image_format=frame.image_format,
+                    max_chars=char_limit,
+                    is_cancelled=lambda: self.intent_manager.is_cancelled(normalized_intent_id),
+                )
+
+                if self.intent_manager.is_cancelled(normalized_intent_id):
+                    raise CaptureCancelledError("Desktop capture was cancelled immediately after OCR.")
+
+                # Resolve classification BEFORE ContextItem admission; window_title stays strictly in-memory
+                effective_class = resolve_desktop_observation_classification(
+                    window_title=frame.window_title,
+                    extracted_text=ocr_res.text,
+                    requested_classification=requested_classification,
+                )
+                width, height = frame.width, frame.height
             finally:
                 try:
-                    if intent_consumed and (finalize_operation or not capture_phase_ok):
-                        self.intent_manager.complete_intent(intent_id)
+                    if frame is not None:
+                        zeroized = frame.dispose()
                 finally:
                     try:
-                        if intent_consumed:
-                            self.intent_manager.clear_native_indicator()
+                        if consumed_ack_id is not None:
+                            self.intent_manager.clear_native_indicator(expected_ack_id=consumed_ack_id)
                     finally:
                         self._capture_lease_lock.release()
 
-        # Persist ONLY strictly minimized metadata (never raw pixels, OCR text, window titles, PIDs, or HWNDs)
-        verification_status = "buffer_zeroized_and_freed" if zeroized else "release_error"
-        event = NormalizedPerceptionEvent(
-            modality=Modality.VISION,
-            event_type="desktop_observation",
-            source_device_id=f"screen:{capture_mode.value}",
-            data_classification=effective_class,
-            confidence=ocr_res.confidence,
-            confidence_available=ocr_res.confidence_available,
-            raw_payload_scrubbed=zeroized,
-            structured_data={
-                "capability_id": "desktop.observe_active_window",
-                "outcome": "success" if ocr_res.available else "ocr_unavailable",
-                "sanitized_source": capture_mode.value,
-                "width": width,
-                "height": height,
-                "character_count": len(ocr_res.text),
-                "ocr_engine": ocr_res.engine_name,
-                "confidence_available": ocr_res.confidence_available,
-                "verification_result": verification_status,
-            },
-            provenance=f"untrusted_desktop:{capture_mode.value}",
-            retention_policy=RetentionPolicy.TRANSIENT_ONLY,
-        )
-        if self.repo is not None:
-            self.repo.create(event)
+            # Persist ONLY strictly minimized metadata (never raw pixels, OCR text, window titles, PIDs, or HWNDs)
+            verification_status = "buffer_zeroized_and_freed" if zeroized else "release_error"
+            event = NormalizedPerceptionEvent(
+                modality=Modality.VISION,
+                event_type="desktop_observation",
+                source_device_id=f"screen:{capture_mode.value}",
+                data_classification=effective_class,
+                confidence=ocr_res.confidence,
+                confidence_available=ocr_res.confidence_available,
+                raw_payload_scrubbed=zeroized,
+                structured_data={
+                    "capability_id": "desktop.observe_active_window",
+                    "outcome": "success" if ocr_res.available else "ocr_unavailable",
+                    "sanitized_source": capture_mode.value,
+                    "width": width,
+                    "height": height,
+                    "character_count": len(ocr_res.text),
+                    "ocr_engine": ocr_res.engine_name,
+                    "confidence_available": ocr_res.confidence_available,
+                    "verification_result": verification_status,
+                },
+                provenance=f"untrusted_desktop:{capture_mode.value}",
+                retention_policy=RetentionPolicy.TRANSIENT_ONLY,
+            )
+            if self.repo is not None:
+                self.repo.create(event)
 
-        return DesktopObservationResult(
-            event_id=event.event_id,
-            capture_mode=capture_mode.value,
-            width=width,
-            height=height,
-            ocr_engine=ocr_res.engine_name,
-            ocr_available=ocr_res.available,
-            extracted_text=ocr_res.text,
-            character_count=len(ocr_res.text),
-            truncated=ocr_res.truncated,
-            data_classification=effective_class,
-            source_provenance=event.provenance,
-            raw_buffer_scrubbed=zeroized,
-            ocr_confidence=ocr_res.confidence,
-            ocr_confidence_available=ocr_res.confidence_available,
-            timestamp=event.timestamp,
-        )
+            result = DesktopObservationResult(
+                event_id=event.event_id,
+                capture_mode=capture_mode.value,
+                width=width,
+                height=height,
+                ocr_engine=ocr_res.engine_name,
+                ocr_available=ocr_res.available,
+                extracted_text=ocr_res.text,
+                character_count=len(ocr_res.text),
+                truncated=ocr_res.truncated,
+                data_classification=effective_class,
+                source_provenance=event.provenance,
+                raw_buffer_scrubbed=zeroized,
+                ocr_confidence=ocr_res.confidence,
+                ocr_confidence_available=ocr_res.confidence_available,
+                timestamp=event.timestamp,
+            )
+            handed_off = True
+            return result
+        finally:
+            if consumed_ack_id is not None and (finalize_operation or not handed_off):
+                self.intent_manager.complete_intent(normalized_intent_id)
 
     def build_quarantined_context_item(self, obs: DesktopObservationResult) -> ContextItem:
         """Wrap extracted screen text in quarantine delimiters with non-mandatory turn priority."""
@@ -310,9 +312,10 @@ class DesktopPerceptionService:
         if not question or not question.strip():
             raise ValidationError("A user question is required to explain desktop context.")
 
+        normalized_intent_id = (intent_id or "").strip()
         obs = await asyncio.to_thread(
             self.observe_active_desktop,
-            intent_id=intent_id,
+            intent_id=normalized_intent_id,
             operator_id=operator_id,
             capture_mode=capture_mode,
             max_ocr_chars=max_ocr_chars,
@@ -321,8 +324,7 @@ class DesktopPerceptionService:
         )
 
         try:
-
-            if self.intent_manager.is_cancelled(intent_id):
+            if self.intent_manager.is_cancelled(normalized_intent_id):
                 raise CaptureCancelledError("Desktop observation cancelled before explanation.")
 
             if not obs.ocr_available:
@@ -413,18 +415,32 @@ class DesktopPerceptionService:
                 override_instance=self._provider_override,
             )
 
-            if self.intent_manager.is_cancelled(intent_id):
+            if self.intent_manager.is_cancelled(normalized_intent_id):
                 raise CaptureCancelledError("Desktop observation cancelled before explanation.")
 
             try:
-                healthy = await provider.check_health()
+                health_task = asyncio.create_task(provider.check_health())
+                while not health_task.done():
+                    await asyncio.wait({health_task}, timeout=0.05)
+                    if self.intent_manager.is_cancelled(normalized_intent_id):
+                        health_task.cancel()
+                        try:
+                            await health_task
+                        except (asyncio.CancelledError, ProviderError):
+                            pass
+                        raise CaptureCancelledError(
+                            "Desktop observation cancelled during provider health check."
+                        )
+                healthy = health_task.result()
+                if self.intent_manager.is_cancelled(normalized_intent_id):
+                    raise CaptureCancelledError(
+                        "Desktop observation cancelled before model inference."
+                    )
                 if not healthy:
                     raise ExecutionError(
                         f"Local reasoning runtime '{route.provider}' ({route.model_name}) is unavailable. "
                         "Screen context remains local and will not be forwarded to cloud providers."
                     )
-                if self.intent_manager.is_cancelled(intent_id):
-                    raise CaptureCancelledError("Desktop observation cancelled before model inference.")
 
                 collected: list[str] = []
                 stream_iter = provider.stream_chat(
@@ -436,7 +452,7 @@ class DesktopPerceptionService:
                         next_task = asyncio.create_task(anext(stream_iter))
                         while not next_task.done():
                             await asyncio.wait({next_task}, timeout=0.05)
-                            if self.intent_manager.is_cancelled(intent_id):
+                            if self.intent_manager.is_cancelled(normalized_intent_id):
                                 next_task.cancel()
                                 try:
                                     await next_task
@@ -449,7 +465,7 @@ class DesktopPerceptionService:
                             stream_event = next_task.result()
                         except StopAsyncIteration:
                             break
-                        if self.intent_manager.is_cancelled(intent_id):
+                        if self.intent_manager.is_cancelled(normalized_intent_id):
                             raise CaptureCancelledError(
                                 "Desktop observation cancelled during model inference."
                             )
@@ -465,7 +481,7 @@ class DesktopPerceptionService:
                         except Exception:
                             pass
 
-                if self.intent_manager.is_cancelled(intent_id):
+                if self.intent_manager.is_cancelled(normalized_intent_id):
                     raise CaptureCancelledError("Desktop observation cancelled after model inference.")
                 explanation_text = "".join(collected)
             except ProviderError as exc:
@@ -494,4 +510,4 @@ class DesktopPerceptionService:
                 ocr_available=True,
             )
         finally:
-            self.intent_manager.complete_intent(intent_id)
+            self.intent_manager.complete_intent(normalized_intent_id)

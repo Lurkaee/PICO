@@ -27,7 +27,7 @@ from pico.perception.contracts import (
     VisionCaptureRequest,
     VisionCaptureResponse,
 )
-from pico.perception.desktop.capture import CaptureConcurrencyError
+from pico.perception.desktop.capture import CaptureCancelledError, CaptureConcurrencyError
 from pico.perception.desktop.intent import CaptureMode
 from pico.perception.pipeline import PerceptionPipeline
 from pico.repositories.perception_event_repo import PerceptionEventRepository
@@ -582,6 +582,8 @@ async def observe_desktop_window(
         )
     except CaptureConcurrencyError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except CaptureCancelledError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return DesktopObserveResponse(
         event_id=obs.event_id,
@@ -625,6 +627,8 @@ async def explain_desktop_window(
         )
     except CaptureConcurrencyError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except CaptureCancelledError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return DesktopExplainResponse(
         event_id=res.event_id,
