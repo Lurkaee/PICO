@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConnectivityProvider } from '../context/ConnectivityContext';
 import { ConnectivityManager } from '../api/connectivity';
@@ -49,11 +49,11 @@ describe('UI Resilience & Safe Degradation', () => {
 
   describe('Chat Resilience', () => {
     it('saves user message to in-memory drafts when backend is offline and does not submit', async () => {
+      const user = userEvent.setup();
       vi.mocked(api.getHealth).mockRejectedValue(new NetworkError('Connection refused'));
 
       const manager = new ConnectivityManager({ baseIntervalMs: 60000 });
       manager.simulateStatus('offline', 'Connection refused');
-      const user = userEvent.setup();
 
       render(
         <ConnectivityProvider manager={manager}>
@@ -66,19 +66,68 @@ describe('UI Resilience & Safe Degradation', () => {
         </ConnectivityProvider>
       );
 
-      // Verify offline state renders correctly
-      expect(screen.getByText(/Backend offline/i)).toBeInTheDocument();
+      const textarea = screen.getByRole('textbox', { name: /message input/i });
+      const save = screen.getByRole('button', { name: /save as draft/i });
+      await user.type(textarea, 'Keep this instruction');
+      await user.click(save);
 
-      const textarea = screen.getByLabelText(/message input/i);
-      await user.type(textarea, 'Offline draft instruction');
-      await user.click(screen.getByLabelText(/save as draft/i));
+      expect(screen.getByText(/preserved as an unsent in-memory draft/i)).toBeInTheDocument();
+      const outbox = within(screen.getByRole('region', { name: /in-memory draft outbox/i }));
+      expect(outbox.getByText('Keep this instruction')).toBeInTheDocument();
+      expect(outbox.getByRole('button', { name: /offline — cannot send/i })).toBeDisabled();
 
-      await waitFor(() => {
-        expect(screen.getByText('Offline draft instruction')).toBeInTheDocument();
+      await user.click(outbox.getByRole('button', { name: /load draft into editor/i }));
+      expect(textarea).toHaveValue('Keep this instruction');
+      await user.click(save);
+      await user.click(screen.getByRole('button', { name: /discard draft/i }));
+      expect(screen.queryByRole('region', { name: /in-memory draft outbox/i })).not.toBeInTheDocument();
+      expect(api.createConversation).not.toHaveBeenCalled();
+
+      manager.dispose();
+    });
+
+    it('keeps an active voice session through connectivity changes in an empty chat', async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.getHealth).mockResolvedValue({
+        status: 'ok', environment: 'dev', version: '0.1.0', timestamp: new Date().toISOString(),
+      });
+      vi.mocked(api.getPerceptionStatus).mockResolvedValue({
+        enabled: true,
+        audio_capture_enabled: true,
+        vision_enabled: false,
+        motion_enabled: false,
+        environmental_enabled: false,
+        adapter_mode: 'local',
+        active_audio_sessions: 0,
+      });
+      vi.mocked(api.startAudioSession).mockResolvedValue({
+        session_id: 'audio_sess_chat',
+        status: 'recording',
       });
 
-      // Verify createConversation or network request was NOT initiated
-      expect(api.createConversation).not.toHaveBeenCalled();
+      const manager = new ConnectivityManager({ baseIntervalMs: 60000 });
+      manager.simulateStatus('online');
+      render(
+        <ConnectivityProvider manager={manager}>
+          <ChatPanel
+            activeConversation={null}
+            onConversationCreated={vi.fn()}
+            classification="INTERNAL"
+            onClassificationChange={vi.fn()}
+          />
+        </ConnectivityProvider>
+      );
+
+      const start = screen.getByRole('button', { name: /start voice capture session/i });
+      await waitFor(() => expect(start).toBeEnabled());
+      await user.click(start);
+      const stop = await screen.findByRole('button', { name: /stop recording and transcribe/i });
+
+      act(() => manager.simulateStatus('offline'));
+      expect(screen.getByRole('button', { name: /stop recording and transcribe/i })).toBe(stop);
+      act(() => manager.simulateStatus('online'));
+      expect(screen.getByRole('button', { name: /stop recording and transcribe/i })).toBe(stop);
+      expect(api.cancelAudioSession).not.toHaveBeenCalled();
 
       manager.dispose();
     });

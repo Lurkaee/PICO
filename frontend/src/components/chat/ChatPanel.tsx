@@ -235,7 +235,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         setSynthesizingMessageId(null);
       }
     }
-  }, [isBackendReachable, isStreaming, _synthesizingMessageId, activeConversation?.id]);
+  }, [activeConversation?.id, isBackendReachable, isStreaming, _synthesizingMessageId]);
 
 
 
@@ -265,7 +265,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         setIsSubmittingWorkflow(false);
       }
     }
-  }, [isBackendReachable, isSubmittingWorkflow, activeConversation?.id]);
+  }, [activeConversation?.id, isBackendReachable, isSubmittingWorkflow]);
 
   const handleDismissProposal = useCallback(() => {
     synthesisRequestIdRef.current += 1;
@@ -584,6 +584,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           aria-live="polite"
           aria-label="Conversation"
         >
+          {!isBackendReachable && (
+            <Banner
+              type="warning"
+              title="Backend offline"
+              message="You can save messages as drafts while the backend is unavailable."
+            />
+          )}
+
           {loadingHistory && (
             <div style={{ display: 'flex', justifyContent: 'center', padding: 'var(--space-4)', color: 'var(--text-muted)' }}>
               <Loader2 className="pio-spinner" style={{ width: 20, height: 20, marginRight: 'var(--space-2)' }} />
@@ -591,7 +599,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             </div>
           )}
 
-          {messages.length === 0 && !loadingHistory && (
+          {isBackendReachable && messages.length === 0 && !loadingHistory && (
             <EmptyState
               icon={<Sparkles style={{ width: 48, height: 48, color: 'var(--primary)', opacity: 0.8 }} />}
               title="Start a conversation"

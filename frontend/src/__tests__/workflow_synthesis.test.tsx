@@ -388,6 +388,40 @@ describe('Conversational Workflow Synthesis UI (Milestone P11.1)', () => {
     model_name: 'qwen3.5:2b',
   };
 
+  it('plans and submits a persisted message after selecting a different conversation', async () => {
+    const nextConversation = { ...activeConv, id: 'conv_next' };
+    const nextMessage = {
+      ...persistedUserMessage,
+      id: 'msg_next',
+      conversation_id: nextConversation.id,
+      content: 'Plan this request from the next conversation',
+    };
+    vi.mocked(api.getMessages).mockResolvedValueOnce([]).mockResolvedValueOnce([nextMessage]);
+    vi.mocked(api.synthesizeWorkflow).mockResolvedValueOnce({
+      ...sampleReadyProposal,
+      conversation_id: nextConversation.id,
+      user_message_id: nextMessage.id,
+    });
+    vi.mocked(api.submitWorkflow).mockResolvedValueOnce({
+      id: 'run_next',
+      name: 'Calculated Test Workflow',
+      status: 'queued',
+    } as WorkflowRun);
+
+    const { rerender } = render(<ChatPanel {...defaultProps} />);
+    await screen.findByText('Start a conversation');
+    rerender(<ChatPanel {...defaultProps} activeConversation={nextConversation} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /plan request msg_next as workflow/i }));
+    expect(api.synthesizeWorkflow).toHaveBeenCalledWith({
+      conversation_id: nextConversation.id,
+      user_message_id: nextMessage.id,
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: /submit workflow/i }));
+    expect(await screen.findByText(/workflow submitted successfully/i)).toBeInTheDocument();
+  });
+
   it('does not apply synthesis response if user navigates to another conversation before completion', async () => {
     let resolveSynthesis: (val: any) => void = () => {};
     const deferredPromise = new Promise((resolve) => {
