@@ -19,6 +19,14 @@ class PerceptionEventRepository(BaseRepository[PerceptionEvent]):
         super().__init__(db)
 
     def create(self, event: "NormalizedPerceptionEvent") -> PerceptionEvent:
+        db_confidence = (
+            float(event.confidence)
+            if (event.confidence_available and event.confidence is not None)
+            else -1.0
+        )
+        structured = dict(event.structured_data)
+        if not event.confidence_available or event.confidence is None:
+            structured.setdefault("confidence_available", False)
         db_event = PerceptionEvent(
             id=event.event_id,
             correlation_id=event.correlation_id,
@@ -26,9 +34,9 @@ class PerceptionEventRepository(BaseRepository[PerceptionEvent]):
             event_type=event.event_type,
             source_device_id=event.source_device_id,
             data_classification=event.data_classification,
-            confidence=event.confidence,
+            confidence=db_confidence,
             raw_payload_scrubbed=event.raw_payload_scrubbed,
-            structured_data=event.structured_data,
+            structured_data=structured,
             provenance=event.provenance,
             retention_policy=event.retention_policy.value if hasattr(event.retention_policy, "value") else str(event.retention_policy),
             session_id=event.session_id,

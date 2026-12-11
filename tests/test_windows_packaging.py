@@ -114,3 +114,49 @@ def test_verify_payload_hygiene_rejects_secrets_and_dbs(tmp_path: Path) -> None:
     (core_dir / "tests" / "test_x.py").write_text("pass\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match=r"tests"):
         stage_mod.verify_payload_hygiene(core_dir, python_dir)
+    stage_mod.shutil.rmtree(core_dir / "tests")
+
+    # opentelemetry/logs module inside site-packages must be allowed, while other logs dirs fail closed
+    otel_logs = python_dir / "Lib" / "site-packages" / "opentelemetry" / "logs"
+    otel_logs.mkdir(parents=True)
+    (otel_logs / "__init__.py").write_text("# otel logs\n", encoding="utf-8")
+    stage_mod.verify_payload_hygiene(core_dir, python_dir)
+
+    for forbidden_logs in (
+        python_dir / "logs",
+        python_dir / "Lib" / "logs",
+        python_dir / "Lib" / "site-packages" / "other_package" / "logs",
+        python_dir / "Lib" / "site-packages" / "opentelemetry" / "other" / "logs",
+    ):
+        forbidden_logs.mkdir(parents=True)
+        with pytest.raises(RuntimeError, match=r"forbidden directory"):
+            stage_mod.verify_payload_hygiene(core_dir, python_dir)
+        stage_mod.shutil.rmtree(forbidden_logs)
+
+
+def test_load_locked_runtime_requirements_rejects_stale_or_unhashed_lockfile(tmp_path: Path) -> None:
+    req_path = tmp_path / "requirements.txt"
+    lock_path = tmp_path / "requirements-windows-runtime.lock"
+    valid_hash = "a" * 64
+
+    req_path.write_text("fastapi==0.165.2\npytest==9.2.0\n", encoding="utf-8")
+    lock_path.write_text(f"fastapi==0.165.0 --hash=sha256:{valid_hash}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"out of sync"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
+
+    req_path.write_text("fastapi==0.165.2\nsqlalchemy==2.1.10\n", encoding="utf-8")
+    lock_path.write_text(f"fastapi==0.165.2 --hash=sha256:{valid_hash}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"out of sync"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
+
+    req_path.write_text("fastapi==0.165.2\n", encoding="utf-8")
+    lock_path.write_text("fastapi==0.165.2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Invalid hash-locked entry"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)
+
+    lock_path.write_text(
+        f"fastapi==0.165.2 --hash=sha256:{valid_hash}\npytest==9.2.0 --hash=sha256:{valid_hash}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Forbidden dev package"):
+        stage_mod.load_locked_runtime_requirements(lock_path, req_path)

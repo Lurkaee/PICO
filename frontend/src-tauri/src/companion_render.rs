@@ -47,6 +47,8 @@ pub enum CompanionExpression {
     Confused,
     /// Drooping outer corners expressing concern or distress.
     Concerned,
+    /// Explicit P11.5 desktop capture indicator: alert widened aperture with active capture dot.
+    ObservingDesktop,
 }
 
 /// Maps authoritative supervisor state into PICO's visual expression without inventing
@@ -195,7 +197,8 @@ impl AnimationState {
             | CompanionExpression::Thinking
             | CompanionExpression::Curious
             | CompanionExpression::Happy
-            | CompanionExpression::Confused => {
+            | CompanionExpression::Confused
+            | CompanionExpression::ObservingDesktop => {
                 self.starting_step = 3;
                 self.verifying_pulse_phase = false;
                 self.gaze_step = 0;
@@ -398,6 +401,7 @@ impl AnimationState {
             CompanionExpression::Curious => 1.02,
             CompanionExpression::Happy => 0.80,
             CompanionExpression::Confused => 0.94,
+            CompanionExpression::ObservingDesktop => 1.04,
             CompanionExpression::Concerned | CompanionExpression::Error => 0.68,
         };
         let closure = self.blink_closure_amount();
@@ -632,6 +636,14 @@ pub fn palette_for_expression(
             highlight_argb: 0xDCFEF3C7,
             resting_lid_argb: 0xD8F59E0B,
         },
+        CompanionExpression::ObservingDesktop => ExpressionPalette {
+            halo_argb: 0x2CF43F5E,
+            rim_argb: 0xF0FB7185,
+            iris_outer_argb: 0xE00284C7,
+            iris_core_argb: 0xF038BDF8,
+            highlight_argb: 0xECFFFFFF,
+            resting_lid_argb: 0xD8FB7185,
+        },
     }
 }
 
@@ -793,6 +805,16 @@ pub fn contour_params_for_expression(
             cheek_lift: 0.0,
             corner_factor: 0.38,
             vertical_offset: 0.02,
+        },
+        CompanionExpression::ObservingDesktop => EyeContourParams {
+            width_scale: 1.04,
+            height_scale: 1.06,
+            openness,
+            upper_arch: 0.14,
+            brow_slant: 0.0,
+            cheek_lift: 0.0,
+            corner_factor: 0.44,
+            vertical_offset: -0.02,
         },
     }
 }
@@ -2059,6 +2081,7 @@ mod win32 {
                         | CompanionExpression::WakingUp => 0xCC06_B6D4,
                         CompanionExpression::Resting => 0x6064_748B,
                         CompanionExpression::Confused => 0xCCA8_55F7,
+                        CompanionExpression::ObservingDesktop => 0xEEF4_3F5E,
                     };
                     if let Some(dot_brush) = create_solid_brush(dot_color) {
                         unsafe {
@@ -2217,6 +2240,7 @@ mod win32 {
                 | CompanionExpression::WakingUp => 0xCC06_B6D4,
                 CompanionExpression::Resting => 0x6064_748B,
                 CompanionExpression::Confused => 0xCCA8_55F7,
+                CompanionExpression::ObservingDesktop => 0xEEF4_3F5E,
             };
             if let Some(dot_brush) = create_solid_brush(dot_color) {
                 GdipFillEllipse(
@@ -3134,5 +3158,23 @@ mod tests {
         assert_eq!(anim.effective_expression(), CompanionExpression::Neutral);
         assert!(anim.timer_schedule().want_blink_schedule);
         assert_eq!(anim.expression, CompanionExpression::Online);
+    }
+
+    #[test]
+    fn observing_desktop_indicator_state_and_palette() {
+        let mut anim = AnimationState::new(CompanionExpression::Online);
+        assert!(anim.set_expression(CompanionExpression::ObservingDesktop));
+        assert_eq!(
+            anim.effective_expression(),
+            CompanionExpression::ObservingDesktop
+        );
+        assert!(anim.eye_openness() > 1.0);
+
+        let palette = palette_for_expression(CompanionExpression::ObservingDesktop, false);
+        assert_eq!(palette.rim_argb, 0xF0FB7185);
+
+        let contour =
+            contour_params_for_expression(CompanionExpression::ObservingDesktop, 1.04, 0, false);
+        assert_eq!(contour.width_scale, 1.04);
     }
 }
