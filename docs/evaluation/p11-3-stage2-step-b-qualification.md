@@ -76,12 +76,15 @@ tracerpt C:\Temp\pico_step_b.etl -o C:\Temp\pico_step_b_events.xml -of XML
 
 ## 5. Supporting Automated Qualification Tests Executed
 
-- `..\PICO\.venv\Scripts\python.exe -m pytest tests/test_option_b_benchmark.py tests/test_voice_qualification_prototype.py tests/test_perception_audio.py -q`:
-  - **198 passed, 4 skipped** (4 skipped tests require Windows symlink/hardlink elevation/developer mode).
-- `..\PICO\.venv\Scripts\python.exe -m pytest tests/test_p11_5_desktop_perception.py -q`:
-  - **37 passed** (verified for `docs/PROJECT_STATE.md` reconciliation).
-- `..\PICO\.venv\Scripts\python.exe -m pytest tests/test_voice_runtime_slice.py -q`:
-  - **34 passed, 15 failed** (15 DB delivery tests failed in this fresh isolated worktree because `conversations` table was not initialized via `alembic` prior to standalone execution).
+- **Initial Unmigrated Standalone Run (Preserved):**
+  - `..\PICO\.venv\Scripts\python.exe -m pytest tests/test_voice_runtime_slice.py -q` (without prior `apply_pending_migrations()` in the fresh worktree):
+    - **34 passed, 15 failed** (`sqlite3.OperationalError: no such table: conversations` on tests using global `SessionLocal` directly).
+- **Root-Cause Verification & Corrected Isolated Disposable-DB Runs:**
+  - Confirmed `pico/core/config.py` (`DATABASE_URL`), `pico/db/session.py` (`SessionLocal` + `apply_pending_migrations()`), and `pico/main.py` (`lifespan` startup migration). Setting `DATABASE_URL` to a unique temporary SQLite file outside the repository, running `apply_pending_migrations()`, and cleaning up the `.db`/`.db-wal`/`.db-shm`/lock files afterward resolved all 15 failures:
+  - `..\PICO\.venv\Scripts\python.exe -m pytest tests/test_voice_runtime_slice.py -q` (with `apply_pending_migrations()` on disposable `DATABASE_URL`):
+    - **49 passed** (`1.15s`).
+  - `..\PICO\.venv\Scripts\python.exe -m pytest tests/test_option_b_benchmark.py tests/test_voice_qualification_prototype.py tests/test_perception_audio.py tests/test_p11_5_desktop_perception.py tests/test_voice_runtime_slice.py -q` (with `apply_pending_migrations()` on disposable `DATABASE_URL`):
+    - **284 passed, 4 skipped** (`33.33s`; the 4 skipped tests require Windows symlink/hardlink elevation/developer mode).
 
 ---
 
