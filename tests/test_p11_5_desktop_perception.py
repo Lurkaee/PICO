@@ -1446,3 +1446,222 @@ def test_ocr_large_stdout_pipe_drain_and_blocked_stdin_cancellation(monkeypatch)
     assert spawned[0].poll() is not None
     zeroize_bytearray(big_payload)
     assert all(b == 0 for b in big_payload)
+
+
+def test_real_win32_capturer_raster_cancel_race_and_gdi_cleanup(monkeypatch):
+    """Exercise real Win32DesktopCapturer.capture() raster guard without calling real PrintWindow/BitBlt."""
+    import ctypes
+    from pico.perception.desktop.capture import Win32DesktopCapturer
+
+    calls: list[str] = []
+    cancelled = False
+
+    class _FakeUser32:
+        def SetProcessDpiAwarenessContext(self, _val):
+            return 1
+
+        def GetForegroundWindow(self):
+            return 1001
+
+        def IsWindowVisible(self, _hwnd):
+            return 1
+
+        def IsIconic(self, _hwnd):
+            return 0
+
+        def GetClientRect(self, _hwnd, rect_ptr):
+            rect = ctypes.cast(rect_ptr, ctypes.POINTER(ctypes.c_long * 4)).contents
+            rect[0], rect[1], rect[2], rect[3] = 0, 0, 64, 32
+            return 1
+
+        def GetWindowTextLengthW(self, _hwnd):
+            return 4
+
+        def GetWindowTextW(self, _hwnd, buf, _n):
+            buf.value = "Test"
+            return 4
+
+        def GetDC(self, _hwnd):
+            calls.append("GetDC")
+            return 2001
+
+        def ReleaseDC(self, _hwnd, _hdc):
+            calls.append("ReleaseDC")
+            return 1
+
+        def PrintWindow(self, *_args):
+            calls.append("PrintWindow")
+            return 1
+
+    class _FakeGdi32:
+        def CreateCompatibleDC(self, _hdc):
+            calls.append("CreateCompatibleDC")
+            return 3001
+
+        def CreateCompatibleBitmap(self, _hdc, _w, _h):
+            calls.append("CreateCompatibleBitmap")
+            return 4001
+
+        def SelectObject(self, _dc, _obj):
+            nonlocal cancelled
+            calls.append("SelectObject")
+            # Cancel arrives right before raster transfer (PrintWindow/BitBlt)
+            cancelled = True
+            return 5001
+
+        def BitBlt(self, *_args):
+            calls.append("BitBlt")
+            return 1
+
+        def DeleteObject(self, _obj):
+            calls.append("DeleteObject")
+            return 1
+
+        def DeleteDC(self, _dc):
+            calls.append("DeleteDC")
+            return 1
+
+    fake_windll = type("FakeWinDll", (), {"user32": _FakeUser32(), "gdi32": _FakeGdi32()})()
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    capturer = Win32DesktopCapturer()
+    with pytest.raises(CaptureCancelledError, match="before raster transfer"):
+        capturer.capture(capture_mode=CaptureMode.ACTIVE_WINDOW, is_cancelled=lambda: cancelled)
+
+    assert "PrintWindow" not in calls
+    assert "BitBlt" not in calls
+    assert "DeleteObject" in calls
+    assert "DeleteDC" in calls
+    assert "ReleaseDC" in calls
+
+
+def test_ocr_delayed_stdout_reader_and_synchronized_blocked_stdin_writer(monkeypatch):
+    """Verify delayed stdout reader errors cleanly and synchronized stdin write cancellation settles before dispose."""
+    import subprocess
+    import threading
+
+    # 1. Delayed stdout reader exceeding bounded join deadline returns controlled error (not empty success)
+    class _DoneProc:
+        returncode = 0
+        stdin = None
+        stderr = None
+
+        class _SlowStdout:
+            closed = False
+
+            def read(self):
+                time.sleep(2.0)
+                return b'{"text":"partial"}'
+
+            def close(self):
+                self.closed = True
+
+        stdout = _SlowStdout()
+
+        def poll(self):
+            return 0
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    ocr_slow_reader = WindowsWinRtOcrEngine(timeout_seconds=0.25, poll_interval_seconds=0.01)
+    monkeypatch.setattr(ocr_slow_reader, "_spawn_ocr_process", lambda: _DoneProc())
+    monkeypatch.setattr(ocr_slow_reader, "is_available", lambda: True)
+    res_slow = ocr_slow_reader.extract_text(_make_synthetic_bmp(), image_format="bmp")
+    assert res_slow.available is False
+    assert "deadline" in (res_slow.error or "").lower()
+
+    # 2. Synchronized blocked stdin writer: cancel triggers while write() is actively blocked holding memoryview,
+    #    and frame.dispose() succeeds cleanly only after writer terminates.
+    write_entered = threading.Event()
+    write_unblocked = threading.Event()
+    writer_finished = threading.Event()
+
+    class _BlockedStdinProc:
+        returncode = None
+        stdout = None
+        stderr = None
+
+        class _BlockingStdin:
+            closed = False
+
+            def write(self, data):
+                write_entered.set()
+                write_unblocked.wait(timeout=3.0)
+                writer_finished.set()
+                raise BrokenPipeError("terminated")
+
+            def close(self):
+                self.closed = True
+                write_unblocked.set()
+
+        stdin = _BlockingStdin()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+            write_unblocked.set()
+
+        def kill(self):
+            self.returncode = -9
+            write_unblocked.set()
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    ocr_sync = WindowsWinRtOcrEngine(timeout_seconds=5.0, poll_interval_seconds=0.01)
+    monkeypatch.setattr(ocr_sync, "_spawn_ocr_process", lambda: _BlockedStdinProc())
+    monkeypatch.setattr(ocr_sync, "is_available", lambda: True)
+
+    buf = _make_synthetic_bmp()
+    frame = CapturedFrame(image_bytes=buf, width=64, height=32, window_title="Editor")
+    cancelled = threading.Event()
+
+    def _cancel_after_write_blocks():
+        assert write_entered.wait(timeout=2.0)
+        cancelled.set()
+
+    t = threading.Thread(target=_cancel_after_write_blocks)
+    t.start()
+    try:
+        with pytest.raises(CaptureCancelledError, match="cancelled during OCR"):
+            ocr_sync.extract_text(frame.image_bytes, image_format="bmp", is_cancelled=cancelled.is_set)
+    finally:
+        t.join(timeout=2.0)
+
+    assert writer_finished.is_set()
+    assert frame.dispose() is True
+    assert frame.zeroized is True
+    assert len(buf) == 0
+
+
+def test_consumed_intent_remains_cancellable_after_ttl_expiry_until_completed(monkeypatch):
+    """A consumed intent in inference remains cancellable even after expires_at; capture_completed is distinct."""
+    from datetime import timedelta
+
+    monkeypatch.setattr(settings, "DESKTOP_CAPTURE_ENABLED", True)
+    mgr = ObservationIntentManager()
+    intent = _issue_verified_intent(mgr, operator_id="op_1")
+    mgr.consume_intent(intent_id=intent.intent_id, operator_id="op_1", capture_mode=CaptureMode.ACTIVE_WINDOW)
+
+    # Simulate acknowledgment & intent TTL elapsing while local inference is still running
+    intent.expires_at = intent.created_at - timedelta(seconds=1)
+    mgr.mark_capture_completed(intent.intent_id)
+    st = mgr.get_intent_status(intent.intent_id, operator_id="op_1")
+    assert st["capture_completed"] is True
+    assert st["capture_indicator_active"] is False
+    assert st["completed"] is False
+
+    # Consumed + incomplete intent MUST still be cancellable after TTL expiry
+    mgr.cancel_intent(intent.intent_id, operator_id="op_1")
+    assert mgr.is_cancelled(intent.intent_id) is True
+
+    # Once completed, further cancellation is rejected
+    mgr.complete_intent(intent.intent_id)
+    with pytest.raises(AuthorizationError, match="already been completed"):
+        mgr.cancel_intent(intent.intent_id, operator_id="op_1")

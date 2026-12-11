@@ -964,6 +964,7 @@ mod win32 {
 
     const COMPANION_SUBCLASS_ID: usize = 0x5049_434F_4559;
     const WM_APP_PICO_STATUS: UINT = 0x8000 + 0x41;
+    const WM_APP_PICO_VERIFY_OBSERVING: UINT = 0x8000 + 0x42;
 
     const WM_SIZE: UINT = 0x0005;
     const WM_PAINT: UINT = 0x000F;
@@ -1444,6 +1445,8 @@ mod win32 {
         pressing: bool,
         down_x: i32,
         down_y: i32,
+        last_paint_succeeded: bool,
+        last_painted_expression: CompanionExpression,
     }
 
     impl CompanionWindowContext {
@@ -1537,7 +1540,8 @@ mod win32 {
             return Err("Invalid null HWND for native companion.".to_string());
         }
         let hwnd = raw_hwnd as HWND;
-        // SAFETY: `IsWindow`, `IsWindowVisible`, `IsIconic`, and `SendMessageW` validate the HWND.
+        // SAFETY: `IsWindow`, `IsWindowVisible`, `IsIconic`, `SendMessageW`, and `UpdateWindow`
+        // validate the HWND and confirm synchronous UI-thread ObservingDesktop painting.
         unsafe {
             if IsWindow(hwnd) == 0 {
                 return Err("Native companion HWND is no longer valid.".to_string());
@@ -1548,8 +1552,24 @@ mod win32 {
                         .to_string(),
                 );
             }
-            let _ = SendMessageW(hwnd, WM_APP_PICO_STATUS, 0, 0);
-            let _ = UpdateWindow(hwnd);
+            if SendMessageW(hwnd, WM_APP_PICO_STATUS, 0, 0) == 0 {
+                return Err(
+                    "Native companion failed to invalidate status before capture acknowledgment."
+                        .to_string(),
+                );
+            }
+            if UpdateWindow(hwnd) == 0 {
+                return Err(
+                    "Native companion UpdateWindow failed; capture indicator paint not confirmed."
+                        .to_string(),
+                );
+            }
+            if SendMessageW(hwnd, WM_APP_PICO_VERIFY_OBSERVING, 0, 0) != 1 {
+                return Err(
+                    "Native companion ObservingDesktop indicator did not visibly paint on UI thread."
+                        .to_string(),
+                );
+            }
         }
         Ok(())
     }
@@ -1604,6 +1624,8 @@ mod win32 {
             pressing: false,
             down_x: 0,
             down_y: 0,
+            last_paint_succeeded: false,
+            last_painted_expression: initial_expr,
         });
 
         ctx.reconcile_timers(hwnd);
@@ -2058,14 +2080,16 @@ mod win32 {
         }
     }
 
-    fn paint_companion(hwnd: HWND, ctx: &mut CompanionWindowContext) {
+    fn paint_companion(hwnd: HWND, ctx: &mut CompanionWindowContext) -> bool {
         let mut ps = PAINTSTRUCT::default();
         // SAFETY: Standard `BeginPaint` / `EndPaint` UI-thread paint block.
         let screen_dc = unsafe { BeginPaint(hwnd, &mut ps) };
         if screen_dc.is_null() {
-            return;
+            ctx.last_paint_succeeded = false;
+            return false;
         }
 
+        let mut painted = false;
         let mut rc = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
             let width = (rc.right - rc.left).max(1);
@@ -2173,14 +2197,20 @@ mod win32 {
 
                     // Ensure GDI+ flushes before BitBlt (dropping `graphics` flushes)
                     drop(graphics);
-                    unsafe {
-                        BitBlt(screen_dc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
-                    }
+                    let blt_ok = unsafe {
+                        BitBlt(screen_dc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY) != 0
+                    };
+                    painted = blt_ok;
                 }
             }
         }
 
+        ctx.last_paint_succeeded = painted;
+        if painted {
+            ctx.last_painted_expression = ctx.animation.expression;
+        }
         unsafe { EndPaint(hwnd, &ps) };
+        painted
     }
 
     /// Offscreen render utility used to capture pixel-perfect visual verification frames.
@@ -2443,15 +2473,34 @@ mod win32 {
                 WM_ERASEBKGND => 1,
                 WM_PAINT => {
                     let ctx = &mut *(dw_ref_data as *mut CompanionWindowContext);
-                    paint_companion(hwnd, ctx);
+                    let _ = paint_companion(hwnd, ctx);
                     0
                 }
                 WM_APP_PICO_STATUS => {
                     let ctx = &mut *(dw_ref_data as *mut CompanionWindowContext);
                     ctx.sync_status();
                     ctx.reconcile_timers(hwnd);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    0
+                    ctx.last_paint_succeeded = false;
+                    if InvalidateRect(hwnd, ptr::null(), 0) != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                WM_APP_PICO_VERIFY_OBSERVING => {
+                    let ctx = &*(dw_ref_data as *mut CompanionWindowContext);
+                    let visible = IsWindowVisible(hwnd) != 0;
+                    let not_minimized = IsIconic(hwnd) == 0;
+                    if visible
+                        && not_minimized
+                        && ctx.animation.expression == CompanionExpression::ObservingDesktop
+                        && ctx.last_paint_succeeded
+                        && ctx.last_painted_expression == CompanionExpression::ObservingDesktop
+                    {
+                        1
+                    } else {
+                        0
+                    }
                 }
                 WM_SHOWWINDOW => {
                     let ctx = &mut *(dw_ref_data as *mut CompanionWindowContext);
@@ -3251,5 +3300,22 @@ mod tests {
         let contour =
             contour_params_for_expression(CompanionExpression::ObservingDesktop, 1.04, 0, false);
         assert_eq!(contour.width_scale, 1.04);
+    }
+
+    #[test]
+    fn test_observing_desktop_fails_closed_without_visible_painted_hwnd() {
+        let coord = CompanionRenderCoordinator::new(
+            BackendSupervisionStatus::Online { pid: 1234 },
+            "Status: Online".to_string(),
+        );
+        let err = coord.set_observing_desktop(true).unwrap_err();
+        assert!(err.contains("not attached"));
+        assert!(!coord.is_observing_desktop());
+
+        #[cfg(windows)]
+        {
+            let null_err = win32::verify_visible_and_sync_status(0).unwrap_err();
+            assert!(null_err.contains("null HWND"));
+        }
     }
 }

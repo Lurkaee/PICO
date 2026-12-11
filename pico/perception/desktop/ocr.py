@@ -236,6 +236,7 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
         stderr_chunks: list[bytes] = []
         stdout_errors: list[Exception] = []
         stderr_errors: list[Exception] = []
+        abort_write = threading.Event()
 
         def _drain_stream(stream, target: list[bytes], err_target: list[Exception]) -> None:
             if stream is None:
@@ -249,7 +250,12 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
             if proc.stdin is None:
                 return
             try:
-                proc.stdin.write(memoryview(image_bytes))
+                with memoryview(image_bytes) as mv:
+                    chunk_size = 65536
+                    for offset in range(0, len(mv), chunk_size):
+                        if abort_write.is_set():
+                            break
+                        proc.stdin.write(mv[offset : offset + chunk_size])
                 proc.stdin.close()
             except BrokenPipeError:
                 pass
@@ -269,10 +275,12 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
 
         stdout_bytes = b""
         stderr_bytes = b""
+        readers_timed_out = False
         try:
             deadline = time.monotonic() + self.timeout_seconds
             while proc.poll() is None:
                 if is_cancelled and is_cancelled():
+                    abort_write.set()
                     proc.terminate()
                     try:
                         proc.wait(timeout=0.5)
@@ -281,6 +289,7 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
                         proc.wait(timeout=0.5)
                     raise CaptureCancelledError("Desktop perception cancelled during OCR execution.")
                 if time.monotonic() >= deadline:
+                    abort_write.set()
                     proc.terminate()
                     try:
                         proc.wait(timeout=0.5)
@@ -298,23 +307,56 @@ class WindowsWinRtOcrEngine(BaseDesktopOcrEngine):
                 time.sleep(self.poll_interval_seconds)
 
             if is_cancelled and is_cancelled():
+                abort_write.set()
                 raise CaptureCancelledError("Desktop perception cancelled immediately after OCR.")
 
-            stdin_thread.join(timeout=0.5)
-            stdout_thread.join(timeout=1.0)
-            stderr_thread.join(timeout=1.0)
-            stdout_bytes = b"".join(stdout_chunks)
-            stderr_bytes = b"".join(stderr_chunks)
+            stdin_thread.join(timeout=1.0)
+            stdout_thread.join(timeout=min(1.5, max(0.2, self.timeout_seconds)))
+            stderr_thread.join(timeout=min(1.5, max(0.2, self.timeout_seconds)))
+            if stdout_thread.is_alive() or stderr_thread.is_alive():
+                readers_timed_out = True
+            else:
+                stdout_bytes = b"".join(stdout_chunks)
+                stderr_bytes = b"".join(stderr_chunks)
         finally:
+            abort_write.set()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None and not stream.closed:
                     try:
                         stream.close()
                     except Exception:
                         pass
-            stdin_thread.join(timeout=0.5)
+            stdin_thread.join(timeout=1.0)
+            if stdin_thread.is_alive():
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                stdin_thread.join(timeout=1.0)
             stdout_thread.join(timeout=0.5)
             stderr_thread.join(timeout=0.5)
+
+        if stdin_thread.is_alive():
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error="OCR stdin writer did not terminate before frame cleanup.",
+            )
+
+        if readers_timed_out or stdout_thread.is_alive() or stderr_thread.is_alive():
+            return OcrResult(
+                text="",
+                engine_name=self.get_engine_name(),
+                available=False,
+                confidence=None,
+                confidence_available=False,
+                error="OCR stream reader did not terminate within bounded deadline.",
+            )
 
         if proc.returncode != 0:
             err = (stderr_bytes or stdout_bytes or b"WinRT OCR invocation failed").decode(

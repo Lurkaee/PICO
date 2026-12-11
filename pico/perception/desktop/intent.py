@@ -52,6 +52,7 @@ class ObservationIntent:
     created_at: datetime
     expires_at: datetime
     used: bool = False
+    capture_completed: bool = False
     cancelled: bool = False
     completed: bool = False
 
@@ -270,7 +271,7 @@ class ObservationIntentManager:
                 raise AuthorizationError(
                     "Cross-operator cancellation rejected: ObservationIntent belongs to another operator."
                 )
-            if now > intent.expires_at:
+            if not intent.used and now > intent.expires_at:
                 raise AuthorizationError("ObservationIntent has expired and cannot be revived.")
             if intent.completed:
                 raise AuthorizationError("ObservationIntent has already been completed.")
@@ -278,6 +279,16 @@ class ObservationIntentManager:
             intent.cancelled = True
             self._clear_indicator_locked()
             return intent
+
+    def mark_capture_completed(self, intent_id: str) -> None:
+        """Record that capture+OCR has finished for an intent while explanation may continue."""
+        normalized_id = (intent_id or "").strip()
+        if not normalized_id:
+            return
+        with self._lock:
+            intent = self._intents.get(normalized_id)
+            if intent is not None:
+                intent.capture_completed = True
 
     def complete_intent(self, intent_id: str) -> None:
         """Mark an in-flight ObservationIntent as completed so it can no longer be cancelled."""
@@ -315,7 +326,10 @@ class ObservationIntentManager:
                 raise AuthorizationError("ObservationIntent operator binding mismatch.")
 
             indicator_active = (
-                self._indicator.active
+                (not intent.capture_completed)
+                and (not intent.cancelled)
+                and (not intent.completed)
+                and self._indicator.active
                 and self._indicator.expires_at is not None
                 and now <= self._indicator.expires_at
                 and self._indicator.acknowledged_by == "desktop_bridge"
@@ -323,6 +337,7 @@ class ObservationIntentManager:
             )
             return {
                 "intent_id": intent.intent_id,
+                "capture_completed": intent.capture_completed,
                 "capture_indicator_active": indicator_active,
                 "completed": intent.completed,
                 "cancelled": intent.cancelled,

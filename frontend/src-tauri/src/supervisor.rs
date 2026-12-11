@@ -2225,6 +2225,45 @@ pub async fn dispatch_verified_bridge_post(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureStatusPollOutcome {
+    ClearAndStop,
+    Continue,
+    StopPolling,
+}
+
+fn evaluate_capture_status_poll(
+    result: Result<(hyper::StatusCode, String), String>,
+    consecutive_errors: &mut u8,
+) -> CaptureStatusPollOutcome {
+    match result {
+        Ok((st, body)) if st == hyper::StatusCode::OK => {
+            *consecutive_errors = 0;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                if val.get("capture_completed").and_then(|v| v.as_bool()) == Some(true) {
+                    return CaptureStatusPollOutcome::ClearAndStop;
+                }
+            }
+            CaptureStatusPollOutcome::Continue
+        }
+        Ok((st, _))
+            if st == hyper::StatusCode::UNAUTHORIZED
+                || st == hyper::StatusCode::FORBIDDEN
+                || st == hyper::StatusCode::NOT_FOUND =>
+        {
+            CaptureStatusPollOutcome::StopPolling
+        }
+        Ok(_) | Err(_) => {
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            if *consecutive_errors >= 3 {
+                CaptureStatusPollOutcome::StopPolling
+            } else {
+                CaptureStatusPollOutcome::Continue
+            }
+        }
+    }
+}
+
 /// Orchestrates the P11.5 native desktop perception flow over the verified loopback bridge:
 /// 1. Transition native companion HWND into ObservingDesktop (`on_indicator_on`).
 /// 2. Acknowledge indicator via `/api/perception/desktop/indicator/acknowledge` (one-time ack_id).
@@ -2353,12 +2392,13 @@ where
         poll_interval.tick().await;
         let mut capture_indicator_cleared = false;
         let mut polling_enabled = true;
+        let mut consecutive_poll_errors: u8 = 0;
 
         let (exp_status, exp_resp) = loop {
             tokio::select! {
                 res = &mut explain_fut => break res?,
                 _ = poll_interval.tick(), if polling_enabled && !capture_indicator_cleared => {
-                    match dispatch_verified_bridge_post_with_timeout(
+                    let poll_res = dispatch_verified_bridge_post_with_timeout(
                         port,
                         job_object,
                         launch_secret,
@@ -2367,17 +2407,14 @@ where
                         b"",
                         std::time::Duration::from_secs(2),
                     )
-                    .await
-                    {
-                        Ok((st, body)) if st == hyper::StatusCode::OK => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                                if val.get("capture_indicator_active").and_then(|v| v.as_bool()) == Some(false) {
-                                    let _ = on_indicator_off();
-                                    capture_indicator_cleared = true;
-                                }
-                            }
+                    .await;
+                    match evaluate_capture_status_poll(poll_res, &mut consecutive_poll_errors) {
+                        CaptureStatusPollOutcome::ClearAndStop => {
+                            let _ = on_indicator_off();
+                            capture_indicator_cleared = true;
                         }
-                        Ok(_) | Err(_) => {
+                        CaptureStatusPollOutcome::Continue => {}
+                        CaptureStatusPollOutcome::StopPolling => {
                             polling_enabled = false;
                         }
                     }
@@ -2914,5 +2951,63 @@ mod tests {
         let err = res.unwrap_err();
         assert!(err.contains("cleanup also failed"));
         assert!(err.contains("HWND reset failed"));
+    }
+
+    #[test]
+    fn test_capture_status_poll_retries_transient_and_ignores_ttl_expiry_without_capture_completed()
+    {
+        let mut errs = 0u8;
+
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((hyper::StatusCode::SERVICE_UNAVAILABLE, "busy".to_string())),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::Continue
+        );
+        assert_eq!(errs, 1);
+
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((
+                    hyper::StatusCode::OK,
+                    r#"{"capture_completed":false,"capture_indicator_active":false}"#.to_string()
+                )),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::Continue
+        );
+        assert_eq!(errs, 0);
+
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((
+                    hyper::StatusCode::OK,
+                    r#"{"capture_completed":true,"capture_indicator_active":false}"#.to_string()
+                )),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::ClearAndStop
+        );
+
+        for _ in 0..2 {
+            assert_eq!(
+                evaluate_capture_status_poll(Err("timeout".to_string()), &mut errs),
+                CaptureStatusPollOutcome::Continue
+            );
+        }
+        assert_eq!(
+            evaluate_capture_status_poll(Err("timeout".to_string()), &mut errs),
+            CaptureStatusPollOutcome::StopPolling
+        );
+
+        errs = 0;
+        assert_eq!(
+            evaluate_capture_status_poll(
+                Ok((hyper::StatusCode::FORBIDDEN, "denied".to_string())),
+                &mut errs
+            ),
+            CaptureStatusPollOutcome::StopPolling
+        );
     }
 }

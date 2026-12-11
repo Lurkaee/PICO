@@ -209,6 +209,7 @@ class DesktopPerceptionService:
                 finally:
                     try:
                         if consumed_ack_id is not None:
+                            self.intent_manager.mark_capture_completed(normalized_intent_id)
                             self.intent_manager.clear_native_indicator(expected_ack_id=consumed_ack_id)
                     finally:
                         self._capture_lease_lock.release()
