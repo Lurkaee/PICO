@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { api } from './api/client';
 import { Conversation, DataClassification, OperatorSessionState } from './types';
 import { ConnectivityProvider } from './context/ConnectivityContext';
@@ -25,6 +27,42 @@ export const App: React.FC = () => {
   const [companionStateRecord, setCompanionStateRecord] = useState<StateRecord>(() => companionStateMachine.getState());
   const [isCompactMode, setIsCompactMode] = useState(false);
   const [isRefreshingHealth, setIsRefreshingHealth] = useState(false);
+  const [trayDesktopNotice, setTrayDesktopNotice] = useState<{
+    kind: 'explanation' | 'error';
+    summary?: string;
+    message: string;
+    uncertainty?: string;
+  } | null>(null);
+
+  const applyNativeDesktopResult = useCallback((raw: unknown) => {
+    if (!raw || typeof raw !== 'object') {
+      return;
+    }
+    const record = raw as Record<string, unknown>;
+    if (typeof record.Err === 'string') {
+      setTrayDesktopNotice({
+        kind: 'error',
+        message: record.Err,
+      });
+      return;
+    }
+    if (typeof record.Ok === 'string') {
+      try {
+        const parsed = JSON.parse(record.Ok) as Record<string, unknown>;
+        setTrayDesktopNotice({
+          kind: 'explanation',
+          summary: typeof parsed.observation_summary === 'string' ? parsed.observation_summary : undefined,
+          message: typeof parsed.explanation === 'string' ? parsed.explanation : record.Ok,
+          uncertainty: typeof parsed.uncertainty_note === 'string' ? parsed.uncertainty_note : undefined,
+        });
+      } catch {
+        setTrayDesktopNotice({
+          kind: 'explanation',
+          message: record.Ok,
+        });
+      }
+    }
+  }, []);
 
   // Subscribe to companion state changes
   useEffect(() => {
@@ -85,6 +123,49 @@ export const App: React.FC = () => {
     };
   }, [pollHealth]);
 
+  // Retrieve retained tray desktop observation result/error and subscribe to live updates
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+    let cancelled = false;
+    invoke<unknown>('pico_get_last_desktop_explanation')
+      .then((res) => {
+        if (!cancelled && res != null) {
+          applyNativeDesktopResult(res);
+        }
+      })
+      .catch(() => {});
+
+    let unlistenExplain: (() => void) | undefined;
+    let unlistenCancel: (() => void) | undefined;
+    listen<unknown>('pico://desktop-explanation', (event) => {
+      applyNativeDesktopResult(event.payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenExplain = fn;
+      })
+      .catch(() => {});
+
+    listen<unknown>('pico://desktop-observation-cancelled', (event) => {
+      if (event.payload && typeof event.payload === 'object' && 'Err' in event.payload) {
+        applyNativeDesktopResult(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenCancel = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlistenExplain) unlistenExplain();
+      if (unlistenCancel) unlistenCancel();
+    };
+  }, [applyNativeDesktopResult]);
+
   const handleNewConversation = () => {
     setActiveConversation(null);
     setCurrentTab('chat');
@@ -118,6 +199,46 @@ export const App: React.FC = () => {
       <a href="#main-content" className="skip-to-content">
         Skip to main content
       </a>
+      {trayDesktopNotice && (
+        <div
+          role={trayDesktopNotice.kind === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          data-testid="tray-desktop-explanation-banner"
+          style={{
+            padding: '0.75rem 1rem',
+            borderBottom: '1px solid var(--border-subtle, #334155)',
+            background: trayDesktopNotice.kind === 'error' ? 'rgba(185, 28, 28, 0.14)' : 'rgba(14, 165, 233, 0.12)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'flex-start',
+            gap: '1rem',
+          }}
+        >
+          <div>
+            <strong>
+              {trayDesktopNotice.kind === 'error' ? 'Desktop Observation Notice' : 'Active Window Explanation'}
+            </strong>
+            {trayDesktopNotice.summary && <div style={{ fontSize: '0.85rem', opacity: 0.85 }}>{trayDesktopNotice.summary}</div>}
+            <div style={{ marginTop: '0.25rem' }}>{trayDesktopNotice.message}</div>
+            {trayDesktopNotice.uncertainty && (
+              <div style={{ fontSize: '0.8rem', opacity: 0.75, marginTop: '0.25rem' }}>
+                {trayDesktopNotice.uncertainty}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setTrayDesktopNotice(null);
+              if (isTauri()) {
+                invoke('pico_clear_last_desktop_explanation').catch(() => {});
+              }
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <AppLayout
         currentTab={currentTab}
         onTabChange={setCurrentTab}

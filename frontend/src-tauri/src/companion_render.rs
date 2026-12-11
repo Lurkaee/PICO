@@ -825,6 +825,7 @@ pub struct CompanionRenderCoordinator {
     hwnd: Mutex<Option<isize>>,
     status: Arc<Mutex<BackendSupervisionStatus>>,
     status_label: Arc<Mutex<String>>,
+    observing_desktop: Arc<Mutex<bool>>,
 }
 
 impl CompanionRenderCoordinator {
@@ -833,7 +834,52 @@ impl CompanionRenderCoordinator {
             hwnd: Mutex::new(None),
             status: Arc::new(Mutex::new(initial_status)),
             status_label: Arc::new(Mutex::new(initial_label)),
+            observing_desktop: Arc::new(Mutex::new(false)),
         }
+    }
+
+    /// Transitions the native companion HWND into or out of `ObservingDesktop`.
+    /// Fails closed if `active == true` and no companion HWND is attached.
+    pub fn set_observing_desktop(&self, active: bool) -> Result<(), String> {
+        if active {
+            let hwnd_guard = self
+                .hwnd
+                .lock()
+                .map_err(|_| "Companion HWND lock poisoned".to_string())?;
+            if hwnd_guard.is_none() {
+                return Err(
+                    "Native companion window is not attached; cannot display capture indicator."
+                        .to_string(),
+                );
+            }
+        }
+        {
+            let mut obs_guard = self
+                .observing_desktop
+                .lock()
+                .map_err(|_| "Observing state lock poisoned".to_string())?;
+            *obs_guard = active;
+        }
+        #[cfg(windows)]
+        if let Ok(guard) = self.hwnd.lock() {
+            if let Some(raw_hwnd) = *guard {
+                if active {
+                    if let Err(err) = win32::verify_visible_and_sync_status(raw_hwnd) {
+                        if let Ok(mut obs_guard) = self.observing_desktop.lock() {
+                            *obs_guard = false;
+                        }
+                        return Err(err);
+                    }
+                } else {
+                    win32::post_status_update(raw_hwnd);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_observing_desktop(&self) -> bool {
+        self.observing_desktop.lock().map(|g| *g).unwrap_or(false)
     }
 
     pub fn update_status(&self, status: &BackendSupervisionStatus, label: String) {
@@ -878,6 +924,7 @@ pub fn attach_companion_renderer(
         app_handle,
         Arc::clone(&coordinator.status),
         Arc::clone(&coordinator.status_label),
+        Arc::clone(&coordinator.observing_desktop),
     ) {
         coordinator.clear_hwnd();
         return Err(err);
@@ -917,6 +964,7 @@ mod win32 {
 
     const COMPANION_SUBCLASS_ID: usize = 0x5049_434F_4559;
     const WM_APP_PICO_STATUS: UINT = 0x8000 + 0x41;
+    const WM_APP_PICO_VERIFY_OBSERVING: UINT = 0x8000 + 0x42;
 
     const WM_SIZE: UINT = 0x0005;
     const WM_PAINT: UINT = 0x000F;
@@ -1389,6 +1437,7 @@ mod win32 {
         app_handle: tauri::AppHandle,
         status_snapshot: Arc<Mutex<BackendSupervisionStatus>>,
         status_label: Arc<Mutex<String>>,
+        observing_desktop: Arc<Mutex<bool>>,
         animation: AnimationState,
         timers: ActiveTimers,
         backbuffer: Option<OffscreenSurface>,
@@ -1396,11 +1445,16 @@ mod win32 {
         pressing: bool,
         down_x: i32,
         down_y: i32,
+        last_paint_succeeded: bool,
+        last_painted_expression: CompanionExpression,
     }
 
     impl CompanionWindowContext {
         fn sync_status(&mut self) -> bool {
-            let expr = if let Ok(guard) = self.status_snapshot.lock() {
+            let is_observing = self.observing_desktop.lock().map(|g| *g).unwrap_or(false);
+            let expr = if is_observing {
+                CompanionExpression::ObservingDesktop
+            } else if let Ok(guard) = self.status_snapshot.lock() {
                 expression_from_status(&guard)
             } else {
                 CompanionExpression::Error
@@ -1481,11 +1535,51 @@ mod win32 {
         }
     }
 
+    pub fn verify_visible_and_sync_status(raw_hwnd: isize) -> Result<(), String> {
+        if raw_hwnd == 0 {
+            return Err("Invalid null HWND for native companion.".to_string());
+        }
+        let hwnd = raw_hwnd as HWND;
+        // SAFETY: `IsWindow`, `IsWindowVisible`, `IsIconic`, `SendMessageW`, and `UpdateWindow`
+        // validate the HWND and confirm synchronous UI-thread ObservingDesktop painting.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return Err("Native companion HWND is no longer valid.".to_string());
+            }
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return Err(
+                    "Native companion window is hidden or minimized; capture indicator cannot be visibly displayed."
+                        .to_string(),
+                );
+            }
+            if SendMessageW(hwnd, WM_APP_PICO_STATUS, 0, 0) == 0 {
+                return Err(
+                    "Native companion failed to invalidate status before capture acknowledgment."
+                        .to_string(),
+                );
+            }
+            if UpdateWindow(hwnd) == 0 {
+                return Err(
+                    "Native companion UpdateWindow failed; capture indicator paint not confirmed."
+                        .to_string(),
+                );
+            }
+            if SendMessageW(hwnd, WM_APP_PICO_VERIFY_OBSERVING, 0, 0) != 1 {
+                return Err(
+                    "Native companion ObservingDesktop indicator did not visibly paint on UI thread."
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn attach_hwnd(
         raw_hwnd: isize,
         app_handle: tauri::AppHandle,
         status_snapshot: Arc<Mutex<BackendSupervisionStatus>>,
         status_label: Arc<Mutex<String>>,
+        observing_desktop: Arc<Mutex<bool>>,
     ) -> Result<(), String> {
         if raw_hwnd == 0 {
             return Err("Invalid null HWND for native companion".to_string());
@@ -1522,6 +1616,7 @@ mod win32 {
             app_handle,
             status_snapshot,
             status_label,
+            observing_desktop,
             animation,
             timers: ActiveTimers::default(),
             backbuffer: None,
@@ -1529,6 +1624,8 @@ mod win32 {
             pressing: false,
             down_x: 0,
             down_y: 0,
+            last_paint_succeeded: false,
+            last_painted_expression: initial_expr,
         });
 
         ctx.reconcile_timers(hwnd);
@@ -1983,14 +2080,16 @@ mod win32 {
         }
     }
 
-    fn paint_companion(hwnd: HWND, ctx: &mut CompanionWindowContext) {
+    fn paint_companion(hwnd: HWND, ctx: &mut CompanionWindowContext) -> bool {
         let mut ps = PAINTSTRUCT::default();
         // SAFETY: Standard `BeginPaint` / `EndPaint` UI-thread paint block.
         let screen_dc = unsafe { BeginPaint(hwnd, &mut ps) };
         if screen_dc.is_null() {
-            return;
+            ctx.last_paint_succeeded = false;
+            return false;
         }
 
+        let mut painted = false;
         let mut rc = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
             let width = (rc.right - rc.left).max(1);
@@ -2098,14 +2197,20 @@ mod win32 {
 
                     // Ensure GDI+ flushes before BitBlt (dropping `graphics` flushes)
                     drop(graphics);
-                    unsafe {
-                        BitBlt(screen_dc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
-                    }
+                    let blt_ok = unsafe {
+                        BitBlt(screen_dc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY) != 0
+                    };
+                    painted = blt_ok;
                 }
             }
         }
 
+        ctx.last_paint_succeeded = painted;
+        if painted {
+            ctx.last_painted_expression = ctx.animation.expression;
+        }
         unsafe { EndPaint(hwnd, &ps) };
+        painted
     }
 
     /// Offscreen render utility used to capture pixel-perfect visual verification frames.
@@ -2368,15 +2473,34 @@ mod win32 {
                 WM_ERASEBKGND => 1,
                 WM_PAINT => {
                     let ctx = &mut *(dw_ref_data as *mut CompanionWindowContext);
-                    paint_companion(hwnd, ctx);
+                    let _ = paint_companion(hwnd, ctx);
                     0
                 }
                 WM_APP_PICO_STATUS => {
                     let ctx = &mut *(dw_ref_data as *mut CompanionWindowContext);
                     ctx.sync_status();
                     ctx.reconcile_timers(hwnd);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    0
+                    ctx.last_paint_succeeded = false;
+                    if InvalidateRect(hwnd, ptr::null(), 0) != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                WM_APP_PICO_VERIFY_OBSERVING => {
+                    let ctx = &*(dw_ref_data as *mut CompanionWindowContext);
+                    let visible = IsWindowVisible(hwnd) != 0;
+                    let not_minimized = IsIconic(hwnd) == 0;
+                    if visible
+                        && not_minimized
+                        && ctx.animation.expression == CompanionExpression::ObservingDesktop
+                        && ctx.last_paint_succeeded
+                        && ctx.last_painted_expression == CompanionExpression::ObservingDesktop
+                    {
+                        1
+                    } else {
+                        0
+                    }
                 }
                 WM_SHOWWINDOW => {
                     let ctx = &mut *(dw_ref_data as *mut CompanionWindowContext);
@@ -3176,5 +3300,22 @@ mod tests {
         let contour =
             contour_params_for_expression(CompanionExpression::ObservingDesktop, 1.04, 0, false);
         assert_eq!(contour.width_scale, 1.04);
+    }
+
+    #[test]
+    fn test_observing_desktop_fails_closed_without_visible_painted_hwnd() {
+        let coord = CompanionRenderCoordinator::new(
+            BackendSupervisionStatus::Online { pid: 1234 },
+            "Status: Online".to_string(),
+        );
+        let err = coord.set_observing_desktop(true).unwrap_err();
+        assert!(err.contains("not attached"));
+        assert!(!coord.is_observing_desktop());
+
+        #[cfg(windows)]
+        {
+            let null_err = win32::verify_visible_and_sync_status(0).unwrap_err();
+            assert!(null_err.contains("null HWND"));
+        }
     }
 }
