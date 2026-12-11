@@ -322,11 +322,15 @@ export const MemoryInspector: React.FC = () => {
                         <span>•</span>
                         {fact.conflict_status === 'conflicted' ? (
                           <span style={{ color: 'var(--warning)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                            <Info style={{ width: 12, height: 12 }} /> Inferred Hypothesis
+                            <AlertCircle style={{ width: 12, height: 12 }} /> Conflicted
+                          </span>
+                        ) : fact.is_verified ? (
+                          <span style={{ color: 'var(--success)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                            <CheckCircle style={{ width: 12, height: 12 }} /> Verified
                           </span>
                         ) : (
-                          <span style={{ color: 'var(--success)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                            <CheckCircle style={{ width: 12, height: 12 }} /> Observed Ground Truth
+                          <span style={{ color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                            <Info style={{ width: 12, height: 12 }} /> Unverified
                           </span>
                         )}
                       </div>

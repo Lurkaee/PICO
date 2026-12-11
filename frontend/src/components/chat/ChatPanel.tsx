@@ -19,6 +19,7 @@ import { useScrollReveal } from '../../hooks/useScrollReveal';
 
 interface StreamingMessage {
   id: string;
+  conversationId?: string;
   content: string;
   role: 'user' | 'assistant';
   timestamp: Date;
@@ -155,26 +156,27 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         if (isMounted && historyRequestIdRef.current === currentToken && activeConversationIdRef.current === targetConvId) {
           const sorted = [...(history || [])].reverse();
           setMessages((prev) => {
-            if (prev.length === 0) return sorted.map(msg => ({
+            const mappedServer: StreamingMessage[] = sorted.map((msg) => ({
               id: msg.id,
+              conversationId: msg.conversation_id ?? targetConvId,
               content: msg.content,
               role: msg.role === 'system' ? 'assistant' : msg.role,
               timestamp: new Date(msg.created_at),
               routing_metadata: msg.routing_metadata,
               isStreaming: false,
             }));
-            // const existingIds = new Set(sorted.map((m) => m.id));
+            if (prev.length === 0) return mappedServer;
+            const serverIds = new Set(sorted.map((m) => m.id));
             const newLocal = prev.filter(
-              (m) => m.id.includes(`_${activeConversation.id}_`) || m.id.startsWith(`local_user_${activeConversation.id}_`) || m.id.startsWith(`asst_${activeConversation.id}_`) || m.id.startsWith(`asst_interrupted_${activeConversation.id}_`)
+              (m) =>
+                !serverIds.has(m.id) &&
+                (m.conversationId === targetConvId ||
+                  m.id.includes(`_${targetConvId}_`) ||
+                  m.id.startsWith(`local_user_${targetConvId}_`) ||
+                  m.id.startsWith(`asst_${targetConvId}_`) ||
+                  m.id.startsWith(`asst_interrupted_${targetConvId}_`))
             );
-            return [...sorted.map(msg => ({
-              id: msg.id,
-              content: msg.content,
-              role: msg.role === 'system' ? 'assistant' : msg.role,
-              timestamp: new Date(msg.created_at),
-              routing_metadata: msg.routing_metadata,
-              isStreaming: false,
-            })), ...newLocal];
+            return [...mappedServer, ...newLocal];
           });
         }
       })
@@ -207,7 +209,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const handlePlanWorkflow = useCallback(async (msg: StreamingMessage) => {
     if (!isBackendReachable || isStreaming || _synthesizingMessageId !== null) return;
     const reqId = ++synthesisRequestIdRef.current;
-    const targetConvId = msg.id.startsWith('local_') ? msg.id.split('_')[2] : activeConversation?.id;
+    const targetConvId =
+      msg.conversationId ??
+      (msg.id.startsWith('local_') ? msg.id.split('_')[2] : undefined) ??
+      activeConversation?.id;
     if (!targetConvId) return;
     setSynthesizingMessageId(msg.id);
     setSynthesisError(null);
@@ -230,7 +235,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         setSynthesizingMessageId(null);
       }
     }
-  }, [isBackendReachable, isStreaming, _synthesizingMessageId]);
+  }, [isBackendReachable, isStreaming, _synthesizingMessageId, activeConversation?.id]);
 
 
 
@@ -260,7 +265,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         setIsSubmittingWorkflow(false);
       }
     }
-  }, [isBackendReachable]);
+  }, [isBackendReachable, isSubmittingWorkflow, activeConversation?.id]);
 
   const handleDismissProposal = useCallback(() => {
     synthesisRequestIdRef.current += 1;
@@ -307,6 +312,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
     const userMessage: StreamingMessage = {
       id: `local_user_${convId}_${Date.now()}`,
+      conversationId: convId,
       content: trimmed,
       role: 'user',
       timestamp: new Date(),
@@ -375,7 +381,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               }
               const assistantMessage: StreamingMessage = {
                 id: `asst_${convId}_${Date.now()}`,
-                // // conversation_id: convId!,
+                conversationId: convId,
                 content: accumulated,
                 role: 'assistant',
                 timestamp: new Date(),
@@ -500,87 +506,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     }
   };
 
-  if (!isBackendReachable && messages.length === 0) {
-    return (
-      <div className="workspace-root" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-        <header className="workspace-header">
-          <h1 className="workspace-title">Chat</h1>
-          <p className="workspace-description">AI-powered conversational interface for workflows, approvals, and system interaction.</p>
-        </header>
-        <main className="workspace-content" style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-          <div style={{ padding: 'var(--space-4)', backgroundColor: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: 'var(--radius-md)', color: '#fca5a5', margin: 'var(--space-4)', display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-            <AlertTriangle style={{ width: 20, height: 20 }} />
-            <span>Backend offline — Chat unavailable until connectivity restored.</span>
-          </div>
-          <div className="pio-slide-in-from-bottom" style={{ padding: 'var(--space-4) var(--space-6)', borderTop: '1px solid var(--border-subtle)', backgroundColor: 'var(--bg-surface-elevated)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-3)', gap: 'var(--space-3)' }}>
-              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Shift + Enter for new line</span>
-            </div>
-            <div className="pio-flex pio-items-end pio-gap-3">
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <VoiceControl
-                  conversationId={activeConversation?.id}
-                  onTranscription={(text) => setInput((prev) => (prev ? `${prev} ${text}` : text))}
-                  onDelivered={(delivery) => { void loadConversationHistory(delivery?.conversation_id); }}
-                />
-                <textarea
-                  className="pio-flex-1"
-                  rows={1}
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={handleKeyDown}
-                  placeholder="Backend is offline — type message to save as local draft..."
-                  aria-label="Message input"
-                  disabled={isStreaming}
-                  style={{
-                    width: '100%',
-                    minHeight: 44,
-                    maxHeight: 200,
-                    padding: 'var(--space-3) var(--space-4)',
-                    fontSize: 'var(--text-base)',
-                    fontFamily: 'var(--font-family)',
-                    lineHeight: 'var(--line-height-normal)',
-                    backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-default)',
-                    borderRadius: 'var(--radius-lg)',
-                    color: 'var(--text-primary)',
-                    resize: 'none',
-                    transition: 'border-color var(--transition-fast), box-shadow var(--transition-fast)',
-                    outline: 'none',
-                  }}
-                  onFocus={(e) => {
-                    e.target.style.borderColor = 'var(--border-focus)';
-                    e.target.style.boxShadow = '0 0 0 2px rgba(124, 141, 240, 0.2)';
-                  }}
-                  onBlur={(e) => {
-                    e.target.style.borderColor = 'var(--border-default)';
-                    e.target.style.boxShadow = 'none';
-                  }}
-                />
-              </div>
-              <div
-                onClick={handleSendMessage}
-                style={{ display: 'inline-flex' }}
-              >
-                <Button
-                  variant="secondary"
-                  size="md"
-                  onClick={handleSendMessage}
-                  disabled={isStreaming}
-                  aria-label="Save as draft"
-                  style={{ minWidth: 44, height: 44, padding: 'var(--space-2)', flexShrink: 0 }}
-                  className="pio-tap-feedback"
-                >
-                  <FileText style={{ width: 20, height: 20 }} />
-                </Button>
-              </div>
-            </div>
-          </div>
-        </main>
-      </div>
-    );
-  }
-
   return (
     <div className="workspace-root" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <header className="workspace-header">
@@ -645,6 +570,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       </header>
 
       <main className="workspace-content" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        {!isBackendReachable && (
+          <div style={{ padding: 'var(--space-4)', backgroundColor: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: 'var(--radius-md)', color: '#fca5a5', margin: 'var(--space-4) var(--space-6) 0', display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+            <AlertTriangle style={{ width: 20, height: 20 }} />
+            <span>Backend offline — Chat unavailable until connectivity restored.</span>
+          </div>
+        )}
         <div
           ref={scrollRevealRef}
           className="pio-fade-in"

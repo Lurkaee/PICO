@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -25,7 +27,7 @@ from pico.perception.contracts import (
     VisionCaptureRequest,
     VisionCaptureResponse,
 )
-from pico.perception.desktop.capture import CaptureConcurrencyError
+from pico.perception.desktop.capture import CaptureCancelledError, CaptureConcurrencyError
 from pico.perception.desktop.intent import CaptureMode
 from pico.perception.pipeline import PerceptionPipeline
 from pico.repositories.perception_event_repo import PerceptionEventRepository
@@ -366,12 +368,14 @@ class DesktopIndicatorAckRequest(BaseModel):
 
 class DesktopIntentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    acknowledgment_id: str = Field(min_length=4, max_length=64)
     capture_mode: CaptureMode = Field(default=CaptureMode.ACTIVE_WINDOW)
     ttl_seconds: int = Field(default=5, ge=1, le=5)
 
 
 class DesktopIntentResponse(BaseModel):
     intent_id: str
+    acknowledgment_id: str
     capture_mode: str
     indicator_acknowledged: bool
     expires_at: str
@@ -487,6 +491,7 @@ def acknowledge_desktop_indicator(
         ttl_seconds=payload.ttl_seconds,
     )
     return {
+        "acknowledgment_id": state.ack_id,
         "active": state.active,
         "capture_mode": state.capture_mode.value,
         "expires_at": state.expires_at.isoformat() if state.expires_at else None,
@@ -524,11 +529,13 @@ def issue_desktop_observation_intent(
     service = DesktopPerceptionService(db=db)
     intent = service.intent_manager.issue_intent(
         operator_id=operator_id,
+        acknowledgment_id=payload.acknowledgment_id,
         capture_mode=payload.capture_mode,
         ttl_seconds=payload.ttl_seconds,
     )
     return DesktopIntentResponse(
         intent_id=intent.intent_id,
+        acknowledgment_id=intent.acknowledgment_id,
         capture_mode=intent.capture_mode.value,
         indicator_acknowledged=intent.indicator_acknowledged,
         expires_at=intent.expires_at.isoformat(),
@@ -552,11 +559,26 @@ def cancel_desktop_observation_intent(
 
 
 @router.post(
+    "/desktop/intent/{intent_id}/status",
+    summary="Query intent-scoped capture indicator and lifecycle state for the owning operator",
+)
+def get_desktop_observation_intent_status(
+    intent_id: str,
+    request: Request,
+    auth_ctx: AuthorizationContext = Depends(get_authorization_context),
+    db: Session = Depends(get_db),
+) -> dict:
+    operator_id = _require_desktop_operator(request, auth_ctx)
+    service = DesktopPerceptionService(db=db)
+    return service.intent_manager.get_intent_status(intent_id, operator_id=operator_id)
+
+
+@router.post(
     "/desktop/observe",
     response_model=DesktopObserveResponse,
     summary="Execute explicit-consent active-window capture and local OCR extraction",
 )
-def observe_desktop_window(
+async def observe_desktop_window(
     payload: DesktopObserveRequest,
     request: Request,
     auth_ctx: AuthorizationContext = Depends(get_authorization_context),
@@ -565,7 +587,8 @@ def observe_desktop_window(
     operator_id = _require_desktop_operator(request, auth_ctx)
     service = DesktopPerceptionService(db=db)
     try:
-        obs = service.observe_active_desktop(
+        obs = await asyncio.to_thread(
+            service.observe_active_desktop,
             intent_id=payload.observation_intent_id,
             operator_id=operator_id,
             capture_mode=payload.capture_mode,
@@ -574,6 +597,8 @@ def observe_desktop_window(
         )
     except CaptureConcurrencyError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except CaptureCancelledError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return DesktopObserveResponse(
         event_id=obs.event_id,
@@ -617,6 +642,8 @@ async def explain_desktop_window(
         )
     except CaptureConcurrencyError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except CaptureCancelledError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return DesktopExplainResponse(
         event_id=res.event_id,

@@ -47,9 +47,9 @@ export const Overview: React.FC = () => {
         const mem = memoryRes.value as MemoryStatusResponse;
         if (mem) {
           setMemoryStats({
-            semantic: mem.episodic_memory_total_events || 0,
+            semantic: mem.semantic_memory_total_facts || 0,
             working: mem.working_memory_active_items || 0,
-            procedural: 0,
+            procedural: mem.procedural_memory_total || 0,
           });
         }
       }

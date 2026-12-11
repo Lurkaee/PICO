@@ -244,6 +244,11 @@ export interface SystemHealth {
 export interface MemoryStatusResponse {
   working_memory_active_items: number;
   episodic_memory_total_events: number;
+  semantic_memory_total_facts: number;
+  semantic_memory_verified_facts: number;
+  procedural_memory_total: number;
+  procedural_memory_active: number;
+  storage_type: string;
 }
 
 export interface SynthesizedStepDetail {

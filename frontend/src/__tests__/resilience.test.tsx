@@ -53,14 +53,7 @@ describe('UI Resilience & Safe Degradation', () => {
 
       const manager = new ConnectivityManager({ baseIntervalMs: 60000 });
       manager.simulateStatus('offline', 'Connection refused');
-
-      // Test ChatPanel + ConnectivityProvider integration:
-      // - Offline banner renders
-      // - No network requests initiated (createConversation not called)
-      // - Draft functionality verified via ConnectivityProvider direct test (separate passing test)
-      // Note: DOM event simulation for controlled textarea in jsdom/React 19 has known limitations
-      // preventing full user-flow testing. Draft rendering is verified by separate
-      // "ConnectivityProvider Draft Outbox" test which passes.
+      const user = userEvent.setup();
 
       render(
         <ConnectivityProvider manager={manager}>
@@ -76,12 +69,16 @@ describe('UI Resilience & Safe Degradation', () => {
       // Verify offline state renders correctly
       expect(screen.getByText(/Backend offline/i)).toBeInTheDocument();
 
+      const textarea = screen.getByLabelText(/message input/i);
+      await user.type(textarea, 'Offline draft instruction');
+      await user.click(screen.getByLabelText(/save as draft/i));
+
+      await waitFor(() => {
+        expect(screen.getByText('Offline draft instruction')).toBeInTheDocument();
+      });
+
       // Verify createConversation or network request was NOT initiated
       expect(api.createConversation).not.toHaveBeenCalled();
-
-      // Verify input area is present for draft entry
-      expect(screen.getByLabelText(/message input/i)).toBeInTheDocument();
-      expect(screen.getByLabelText(/save as draft/i)).toBeInTheDocument();
 
       manager.dispose();
     });

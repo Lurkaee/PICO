@@ -41,7 +41,7 @@ describe('MemoryInspector Component', () => {
     expect(input).toHaveValue('');
   });
 
-  it('renders semantic facts and distinguishes observed truth from inferred hypotheses', async () => {
+  it('renders semantic facts and distinguishes verified facts from conflicted facts', async () => {
     vi.mocked(api.getSemanticFacts).mockResolvedValueOnce([
       {
         id: 'fact_1',
@@ -76,8 +76,8 @@ describe('MemoryInspector Component', () => {
       expect(screen.getByText('FastAPI Backend')).toBeInTheDocument();
     });
 
-    expect(screen.getByText('Observed Ground Truth')).toBeInTheDocument();
-    expect(screen.getByText('Inferred Hypothesis')).toBeInTheDocument();
+    expect(screen.getByText('Verified')).toBeInTheDocument();
+    expect(screen.getByText('Conflicted')).toBeInTheDocument();
   });
 
   it('requires confirmation before forgetting a semantic fact and reflects deletion', async () => {

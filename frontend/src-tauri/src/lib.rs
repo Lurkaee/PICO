@@ -25,6 +25,158 @@ pub enum BackendSupervisionStatus {
     Offline { reason: String },
 }
 
+/// Pure lifecycle state for tray-driven desktop observation and cancellation controls.
+#[derive(Debug, Default)]
+pub struct DesktopObservationTrayState {
+    pub in_flight: bool,
+    pub operation_seq: u64,
+    pub cancel_in_flight: bool,
+    pub menu_generation: u64,
+    pub companion_hidden: bool,
+    pub cancel_requested_before_intent: bool,
+    pub pending_hide_on_finish: bool,
+}
+
+impl DesktopObservationTrayState {
+    /// Begins a new desktop observation operation, assigning a fresh sequence token and resetting
+    /// any prior cancellation state so subsequent operations never inherit stale cancellation.
+    pub fn begin_observation(&mut self) -> Result<u64, String> {
+        if self.in_flight {
+            return Err("Another desktop observation is already in progress.".to_string());
+        }
+        if self.companion_hidden {
+            return Err(
+                "Native companion window is hidden; capture cannot start without a visible indicator."
+                    .to_string(),
+            );
+        }
+        self.operation_seq = self.operation_seq.saturating_add(1);
+        self.menu_generation = self.menu_generation.saturating_add(1);
+        self.in_flight = true;
+        self.cancel_in_flight = false;
+        self.cancel_requested_before_intent = false;
+        self.pending_hide_on_finish = false;
+        Ok(self.operation_seq)
+    }
+
+    /// Completes the observation matching `seq`, restoring idle tray state.
+    pub fn finish_observation(&mut self, seq: u64) -> bool {
+        if self.operation_seq == seq {
+            self.in_flight = false;
+            self.cancel_in_flight = false;
+            self.cancel_requested_before_intent = false;
+            if self.pending_hide_on_finish {
+                self.pending_hide_on_finish = false;
+                self.companion_hidden = true;
+            }
+            self.menu_generation = self.menu_generation.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Bumps generation when the active intent ID becomes ready for cancellation.
+    pub fn mark_intent_ready(&mut self) {
+        if self.in_flight {
+            self.menu_generation = self.menu_generation.saturating_add(1);
+        }
+    }
+
+    /// Returns `(menu_generation, explain_enabled, cancel_enabled)` for the system tray menu.
+    pub fn tray_menu_snapshot(&self, intent_ready: bool) -> (u64, bool, bool) {
+        (
+            self.menu_generation,
+            !self.in_flight,
+            self.in_flight && intent_ready && !self.cancel_in_flight,
+        )
+    }
+
+    /// Returns `(explain_enabled, cancel_enabled)` for the system tray menu.
+    pub fn tray_menu_enabled(&self) -> (bool, bool) {
+        (!self.in_flight, self.in_flight && !self.cancel_in_flight)
+    }
+
+    /// Authorizes a cancellation attempt while preserving the active intent ID until completion.
+    pub fn begin_cancel(
+        &mut self,
+        active_intent_id: Option<&str>,
+    ) -> Result<(u64, String), String> {
+        if !self.in_flight {
+            return Err("No active desktop observation to cancel".to_string());
+        }
+        if self.cancel_in_flight {
+            return Err(
+                "Cancellation is already in progress for the active desktop observation."
+                    .to_string(),
+            );
+        }
+        let intent_id = active_intent_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                "Desktop observation is initializing; please retry cancellation.".to_string()
+            })?;
+        self.cancel_in_flight = true;
+        self.menu_generation = self.menu_generation.saturating_add(1);
+        Ok((self.operation_seq, intent_id.to_string()))
+    }
+
+    /// Marks the in-flight cancellation request finished for `seq`, returning `true` iff `seq`
+    /// still owns the active observation.
+    pub fn finish_cancel(&mut self, seq: u64) -> bool {
+        if self.operation_seq == seq {
+            self.cancel_in_flight = false;
+            self.menu_generation = self.menu_generation.saturating_add(1);
+            return true;
+        }
+        false
+    }
+}
+
+/// Tray menu handles updated dynamically during desktop observation lifecycle transitions.
+#[derive(Default)]
+struct ObservationTrayHandles {
+    explain_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+    cancel_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+    applied_generation: Mutex<u64>,
+}
+
+impl ObservationTrayHandles {
+    fn register(
+        &self,
+        explain: tauri::menu::MenuItem<tauri::Wry>,
+        cancel: tauri::menu::MenuItem<tauri::Wry>,
+    ) {
+        if let Ok(mut guard) = self.explain_item.lock() {
+            *guard = Some(explain);
+        }
+        if let Ok(mut guard) = self.cancel_item.lock() {
+            *guard = Some(cancel);
+        }
+    }
+
+    fn sync_enabled(&self, generation: u64, explain_enabled: bool, cancel_enabled: bool) {
+        let mut gen_guard = self
+            .applied_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generation < *gen_guard {
+            return;
+        }
+        *gen_guard = generation;
+        if let Ok(guard) = self.explain_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_enabled(explain_enabled);
+            }
+        }
+        if let Ok(guard) = self.cancel_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_enabled(cancel_enabled);
+            }
+        }
+    }
+}
+
 /// Global managed state holding the supervised PICO Core child process and its operational status.
 pub struct SupervisorState {
     pub child: Mutex<Option<supervisor::ManagedChild>>,
@@ -33,6 +185,9 @@ pub struct SupervisorState {
     pub watcher_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub session_store: supervisor::OperatorSessionStore,
     pub bind_port: Mutex<u16>,
+    pub active_observation_intent_id: Mutex<Option<String>>,
+    pub observation_tray_state: Mutex<DesktopObservationTrayState>,
+    pub last_desktop_explanation: Mutex<Option<Result<String, String>>>,
 }
 
 impl SupervisorState {
@@ -45,6 +200,9 @@ impl SupervisorState {
             watcher_handle: Mutex::new(None),
             session_store: supervisor::OperatorSessionStore::new(),
             bind_port: Mutex::new(8000),
+            active_observation_intent_id: Mutex::new(None),
+            observation_tray_state: Mutex::new(DesktopObservationTrayState::default()),
+            last_desktop_explanation: Mutex::new(None),
         }
     }
 
@@ -439,6 +597,8 @@ pub fn resolve_backend_launch_config() -> Result<supervisor::LaunchConfig, Strin
 pub enum TrayAction {
     Status,
     OpenUi,
+    ExplainActiveWindow,
+    CancelDesktopObservation,
     PausePerception,
     Settings,
     Quit,
@@ -450,6 +610,8 @@ impl TrayAction {
         match id {
             "status" => Some(Self::Status),
             "open_ui" => Some(Self::OpenUi),
+            "explain_active_window" => Some(Self::ExplainActiveWindow),
+            "cancel_desktop_observation" => Some(Self::CancelDesktopObservation),
             "pause_perception" => Some(Self::PausePerception),
             "settings" => Some(Self::Settings),
             "quit" => Some(Self::Quit),
@@ -462,15 +624,17 @@ impl TrayAction {
         match self {
             Self::Status => "status",
             Self::OpenUi => "open_ui",
+            Self::ExplainActiveWindow => "explain_active_window",
+            Self::CancelDesktopObservation => "cancel_desktop_observation",
             Self::PausePerception => "pause_perception",
             Self::Settings => "settings",
             Self::Quit => "quit",
         }
     }
 
-    /// Returns whether the menu item is enabled in the current P11.2.1 milestone.
+    /// Returns whether the menu item is enabled in the initial idle state.
     pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::OpenUi | Self::Quit)
+        matches!(self, Self::OpenUi | Self::ExplainActiveWindow | Self::Quit)
     }
 }
 
@@ -525,6 +689,10 @@ pub enum MenuDispatchEffect {
     NoAction,
     /// Restore, unminimize, and focus the primary companion window.
     OpenWindow,
+    /// Trigger P11.5 explicit active-window observation and explanation.
+    ExplainActiveWindow,
+    /// Cancel an in-flight P11.5 desktop observation via the verified native bridge.
+    CancelDesktopObservation,
     /// Terminate the companion process with the specified exit code.
     Exit(i32),
 }
@@ -534,6 +702,8 @@ pub fn decide_menu_dispatch_effect(action: TrayAction) -> MenuDispatchEffect {
     match action {
         TrayAction::Status => MenuDispatchEffect::NoAction,
         TrayAction::OpenUi => MenuDispatchEffect::OpenWindow,
+        TrayAction::ExplainActiveWindow => MenuDispatchEffect::ExplainActiveWindow,
+        TrayAction::CancelDesktopObservation => MenuDispatchEffect::CancelDesktopObservation,
         TrayAction::PausePerception => MenuDispatchEffect::NoAction,
         TrayAction::Settings => MenuDispatchEffect::NoAction,
         TrayAction::Quit => MenuDispatchEffect::Exit(0),
@@ -640,10 +810,298 @@ async fn pico_set_autostart(enabled: bool) -> Result<autostart::AutoStartStatus,
     }
 }
 
+fn sync_observation_tray_ui(app: &tauri::AppHandle, state: &SupervisorState) {
+    let (generation, explain_enabled, cancel_enabled) = {
+        let guard = state
+            .observation_tray_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let intent_ready = state
+            .active_observation_intent_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        guard.tray_menu_snapshot(intent_ready)
+    };
+    if let Some(handles) = app.try_state::<ObservationTrayHandles>() {
+        handles.sync_enabled(generation, explain_enabled, cancel_enabled);
+    }
+}
+
+fn read_supervised_bridge_target(
+    state: &SupervisorState,
+) -> Result<(u16, Arc<supervisor::JobObject>, String, Option<u32>), String> {
+    let port = *state
+        .bind_port
+        .lock()
+        .map_err(|_| "Port lock poisoned".to_string())?;
+    let child_guard = state
+        .child
+        .lock()
+        .map_err(|_| "Child lock poisoned".to_string())?;
+    let child = child_guard
+        .as_ref()
+        .ok_or_else(|| "Supervised backend is not running".to_string())?;
+    Ok((
+        port,
+        Arc::clone(&child.job_object),
+        child.launch_secret.clone(),
+        Some(child.pid),
+    ))
+}
+
+fn record_early_explanation_error(state: &SupervisorState, err: &str) {
+    if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
+        *last_guard = Some(Err(err.to_string()));
+    }
+}
+
+async fn explain_active_window_internal(
+    question: String,
+    state: &SupervisorState,
+    app: &tauri::AppHandle,
+) -> Result<String, String> {
+    let (port, job_object, launch_secret, expected_pid) = match read_supervised_bridge_target(state)
+    {
+        Ok(target) => target,
+        Err(err) => {
+            record_early_explanation_error(state, &err);
+            return Err(err);
+        }
+    };
+    let seq = {
+        let mut tray_guard = state
+            .observation_tray_state
+            .lock()
+            .map_err(|_| "Observation tray state lock poisoned".to_string())?;
+        match tray_guard.begin_observation() {
+            Ok(seq) => seq,
+            Err(err) => {
+                if !tray_guard.in_flight {
+                    record_early_explanation_error(state, &err);
+                }
+                return Err(err);
+            }
+        }
+    };
+    sync_observation_tray_ui(app, state);
+
+    let app_on = app.clone();
+    let app_ready = app.clone();
+    let app_off = app.clone();
+    let res = supervisor::execute_native_explain_active_window(
+        port,
+        &job_object,
+        &launch_secret,
+        expected_pid,
+        &question,
+        &state.active_observation_intent_id,
+        move || {
+            let coord = app_on
+                .try_state::<companion_render::CompanionRenderCoordinator>()
+                .ok_or_else(|| "CompanionRenderCoordinator unavailable".to_string())?;
+            coord.set_observing_desktop(true)
+        },
+        move || {
+            if let Some(ready_state) = app_ready.try_state::<SupervisorState>() {
+                let should_cancel = {
+                    let mut tray_guard = ready_state
+                        .observation_tray_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tray_guard.mark_intent_ready();
+                    tray_guard.cancel_requested_before_intent
+                };
+                sync_observation_tray_ui(&app_ready, &ready_state);
+                if should_cancel {
+                    let app_cancel = app_ready.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(st) = app_cancel.try_state::<SupervisorState>() {
+                            let _ =
+                                cancel_active_desktop_observation_internal(&st, &app_cancel).await;
+                        }
+                    });
+                }
+            }
+        },
+        move || {
+            let coord = app_off
+                .try_state::<companion_render::CompanionRenderCoordinator>()
+                .ok_or_else(|| "CompanionRenderCoordinator unavailable".to_string())?;
+            coord.set_observing_desktop(false)
+        },
+    )
+    .await;
+
+    let should_hide_companion = {
+        let mut tray_guard = state
+            .observation_tray_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
+            *last_guard = Some(res.clone());
+        }
+        let was_pending_hide = tray_guard.pending_hide_on_finish;
+        if tray_guard.finish_observation(seq) {
+            let mut intent_guard = state
+                .active_observation_intent_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *intent_guard = None;
+            was_pending_hide
+        } else {
+            false
+        }
+    };
+    if should_hide_companion {
+        if let Some(win) = tauri::Manager::get_window(app, "companion") {
+            let _ = win.hide();
+        }
+    }
+    sync_observation_tray_ui(app, state);
+    res
+}
+
+async fn cancel_active_desktop_observation_internal(
+    state: &SupervisorState,
+    app: &tauri::AppHandle,
+) -> Result<String, String> {
+    let (seq, intent_id) = {
+        let mut tray_guard = state
+            .observation_tray_state
+            .lock()
+            .map_err(|_| "Observation tray state lock poisoned".to_string())?;
+        let active_intent = state
+            .active_observation_intent_id
+            .lock()
+            .map_err(|_| "Observation intent lock poisoned".to_string())?
+            .clone();
+        tray_guard.begin_cancel(active_intent.as_deref())?
+    };
+    sync_observation_tray_ui(app, state);
+
+    let bridge_target = read_supervised_bridge_target(state);
+    let res = match bridge_target {
+        Ok((port, job_object, launch_secret, expected_pid)) => {
+            supervisor::execute_native_cancel_desktop_observation(
+                port,
+                &job_object,
+                &launch_secret,
+                expected_pid,
+                &intent_id,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
+
+    {
+        let mut tray_guard = state
+            .observation_tray_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if tray_guard.finish_cancel(seq) {
+            if let Err(ref cancel_err) = res {
+                if let Ok(mut last_guard) = state.last_desktop_explanation.lock() {
+                    *last_guard = Some(Err(format!("Cancellation failed: {}", cancel_err)));
+                }
+            }
+        }
+    }
+    sync_observation_tray_ui(app, state);
+    res
+}
+
+#[tauri::command]
+async fn pico_get_last_desktop_explanation(
+    state: tauri::State<'_, SupervisorState>,
+) -> Result<Option<Result<String, String>>, String> {
+    let guard = state
+        .last_desktop_explanation
+        .lock()
+        .map_err(|_| "Desktop explanation lock poisoned".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn pico_clear_last_desktop_explanation(
+    state: tauri::State<'_, SupervisorState>,
+) -> Result<(), String> {
+    let mut guard = state
+        .last_desktop_explanation
+        .lock()
+        .map_err(|_| "Desktop explanation lock poisoned".to_string())?;
+    *guard = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pico_explain_active_window(
+    question: Option<String>,
+    state: tauri::State<'_, SupervisorState>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let q = question.unwrap_or_else(|| {
+        "Explain what is visible in the active window, including any errors.".to_string()
+    });
+    explain_active_window_internal(q, &state, &app).await
+}
+
+#[tauri::command]
+async fn pico_cancel_desktop_observation(
+    state: tauri::State<'_, SupervisorState>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    cancel_active_desktop_observation_internal(&state, &app).await
+}
+
 fn open_or_focus_command_center(app: &tauri::AppHandle) {
     if let Some(lc) = app.try_state::<window_lifecycle::CommandCenterLifecycle>() {
         lc.request_open(app);
     }
+}
+
+fn sanitize_native_dialog_error(err: &str) -> String {
+    let cleaned: String = err
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(240)
+        .collect();
+    format!("Unable to cancel desktop observation: {}", cleaned.trim())
+}
+
+fn show_native_cancel_error_dialog(err: &str) {
+    let msg = sanitize_native_dialog_error(err);
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut core::ffi::c_void,
+                lp_text: *const u16,
+                lp_caption: *const u16,
+                u_type: u32,
+            ) -> i32;
+        }
+        let text_w: Vec<u16> = OsStr::new(&msg).encode_wide().chain(Some(0)).collect();
+        let title_w: Vec<u16> = OsStr::new("PICO Desktop Observation")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // MB_OK (0x0) | MB_ICONWARNING (0x30) | MB_TOPMOST (0x40000) | MB_SETFOREGROUND (0x10000)
+        unsafe {
+            let _ = MessageBoxW(
+                core::ptr::null_mut(),
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                0x0005_0030,
+            );
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = msg;
 }
 
 fn sync_supervision_status_ui(
@@ -689,6 +1147,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(SupervisorState::new())
+        .manage(ObservationTrayHandles::default())
         .manage(window_lifecycle::CommandCenterLifecycle::new())
         .manage(companion_render::CompanionRenderCoordinator::new(
             BackendSupervisionStatus::Unmanaged,
@@ -698,7 +1157,11 @@ pub fn run() {
             pico_get_system_status,
             pico_pair_operator,
             pico_get_autostart_status,
-            pico_set_autostart
+            pico_set_autostart,
+            pico_explain_active_window,
+            pico_cancel_desktop_observation,
+            pico_get_last_desktop_explanation,
+            pico_clear_last_desktop_explanation
         ])
         .setup(|app| {
             // 1. Initial state transition: Unmanaged -> Starting
@@ -742,6 +1205,24 @@ pub fn run() {
                 .enabled(TrayAction::OpenUi.is_enabled())
                 .build(app)?;
 
+            let explain_item = MenuItemBuilder::with_id(
+                TrayAction::ExplainActiveWindow.id(),
+                "Explain Active Window",
+            )
+            .enabled(TrayAction::ExplainActiveWindow.is_enabled())
+            .build(app)?;
+
+            let cancel_item = MenuItemBuilder::with_id(
+                TrayAction::CancelDesktopObservation.id(),
+                "Cancel Desktop Observation",
+            )
+            .enabled(TrayAction::CancelDesktopObservation.is_enabled())
+            .build(app)?;
+
+            if let Some(handles) = app.try_state::<ObservationTrayHandles>() {
+                handles.register(explain_item.clone(), cancel_item.clone());
+            }
+
             let pause_item = MenuItemBuilder::with_id(
                 TrayAction::PausePerception.id(),
                 "Pause Perception (Disabled)",
@@ -762,6 +1243,8 @@ pub fn run() {
                 .item(&status_item)
                 .separator()
                 .item(&open_item)
+                .item(&explain_item)
+                .item(&cancel_item)
                 .item(&pause_item)
                 .item(&settings_item)
                 .separator()
@@ -875,6 +1358,41 @@ pub fn run() {
                             MenuDispatchEffect::OpenWindow => {
                                 open_or_focus_command_center(app);
                             }
+                            MenuDispatchEffect::ExplainActiveWindow => {
+                                let app_handle = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Some(state) = app_handle.try_state::<SupervisorState>() {
+                                        let res = explain_active_window_internal(
+                                            "Explain what is visible in the active window, including any errors.".to_string(),
+                                            &state,
+                                            &app_handle,
+                                        )
+                                        .await;
+                                        let _ = tauri::Emitter::emit(&app_handle, "pico://desktop-explanation", res);
+                                        open_or_focus_command_center(&app_handle);
+                                    }
+                                });
+                            }
+                            MenuDispatchEffect::CancelDesktopObservation => {
+                                let app_handle = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Some(state) = app_handle.try_state::<SupervisorState>() {
+                                        let res = cancel_active_desktop_observation_internal(
+                                            &state,
+                                            &app_handle,
+                                        )
+                                        .await;
+                                        if let Err(ref err) = res {
+                                            show_native_cancel_error_dialog(err);
+                                        }
+                                        let _ = tauri::Emitter::emit(
+                                            &app_handle,
+                                            "pico://desktop-observation-cancelled",
+                                            res,
+                                        );
+                                    }
+                                });
+                            }
                             MenuDispatchEffect::Exit(code) => {
                                 if let Some(lc) =
                                     app.try_state::<window_lifecycle::CommandCenterLifecycle>()
@@ -945,13 +1463,75 @@ pub fn run() {
                             lc.request_close(app);
                         }
                     } else {
-                        // Native companion window close hides or respects close policy
+                        // Native companion window close hides or respects close policy.
+                        // Hold `observation_tray_state` lock across the visibility/hide transition
+                        // so `begin_observation` cannot race with `window.hide()`. If an observation
+                        // is in flight, refuse hiding, mark early cancel/pending hide, and cancel.
                         let policy = evaluate_close_request_policy();
                         if policy.prevent_close {
                             api.prevent_close();
                         }
-                        if policy.hide_window {
+                        let app_handle = window.app_handle().clone();
+                        enum CloseDisposition {
+                            CancelNow,
+                            PendingCancelBeforeIntent,
+                            HiddenCleanly,
+                            Noop,
+                        }
+                        let disp = if let Some(st) = app_handle.try_state::<SupervisorState>() {
+                            let mut tray_guard = st
+                                .observation_tray_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if tray_guard.in_flight {
+                                api.prevent_close();
+                                tray_guard.cancel_requested_before_intent = true;
+                                tray_guard.pending_hide_on_finish = true;
+                                let intent_ready = st
+                                    .active_observation_intent_id
+                                    .lock()
+                                    .map(|g| g.is_some())
+                                    .unwrap_or(false);
+                                if intent_ready {
+                                    CloseDisposition::CancelNow
+                                } else {
+                                    CloseDisposition::PendingCancelBeforeIntent
+                                }
+                            } else if policy.hide_window {
+                                tray_guard.companion_hidden = true;
+                                let _ = window.hide();
+                                CloseDisposition::HiddenCleanly
+                            } else {
+                                CloseDisposition::Noop
+                            }
+                        } else if policy.hide_window {
                             let _ = window.hide();
+                            CloseDisposition::HiddenCleanly
+                        } else {
+                            CloseDisposition::Noop
+                        };
+
+                        if matches!(disp, CloseDisposition::CancelNow) {
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(st) = app_handle.try_state::<SupervisorState>() {
+                                    let _ = cancel_active_desktop_observation_internal(
+                                        &st,
+                                        &app_handle,
+                                    )
+                                    .await;
+                                }
+                            });
+                        } else if matches!(disp, CloseDisposition::PendingCancelBeforeIntent) {
+                            // `on_intent_ready` will immediately trigger cancellation once intent_id arrives.
+                        }
+                    }
+                }
+                WindowEvent::Focused(true) => {
+                    if window.label() != "main" {
+                        if let Some(st) = window.app_handle().try_state::<SupervisorState>() {
+                            if let Ok(mut tray_guard) = st.observation_tray_state.lock() {
+                                tray_guard.companion_hidden = false;
+                            }
                         }
                     }
                 }
@@ -1001,6 +1581,8 @@ mod tests {
         let all_actions = [
             TrayAction::Status,
             TrayAction::OpenUi,
+            TrayAction::ExplainActiveWindow,
+            TrayAction::CancelDesktopObservation,
             TrayAction::PausePerception,
             TrayAction::Settings,
             TrayAction::Quit,
@@ -1012,11 +1594,13 @@ mod tests {
 
     #[test]
     fn test_tray_action_enabled_state() {
-        // Only interactive actions are enabled in P11.2.1
+        // Only interactive idle actions are enabled initially
         assert!(TrayAction::OpenUi.is_enabled());
+        assert!(TrayAction::ExplainActiveWindow.is_enabled());
         assert!(TrayAction::Quit.is_enabled());
 
-        // Deferred capabilities remain disabled
+        // Cancel is disabled when idle; deferred capabilities remain disabled
+        assert!(!TrayAction::CancelDesktopObservation.is_enabled());
         assert!(!TrayAction::Status.is_enabled());
         assert!(!TrayAction::PausePerception.is_enabled());
         assert!(!TrayAction::Settings.is_enabled());
@@ -1104,6 +1688,14 @@ mod tests {
             MenuDispatchEffect::OpenWindow
         );
         assert_eq!(
+            decide_menu_dispatch_effect(TrayAction::ExplainActiveWindow),
+            MenuDispatchEffect::ExplainActiveWindow
+        );
+        assert_eq!(
+            decide_menu_dispatch_effect(TrayAction::CancelDesktopObservation),
+            MenuDispatchEffect::CancelDesktopObservation
+        );
+        assert_eq!(
             decide_menu_dispatch_effect(TrayAction::PausePerception),
             MenuDispatchEffect::NoAction
         );
@@ -1115,6 +1707,100 @@ mod tests {
             decide_menu_dispatch_effect(TrayAction::Quit),
             MenuDispatchEffect::Exit(0)
         );
+    }
+
+    #[test]
+    fn test_desktop_observation_tray_state_lifecycle_and_cancellation() {
+        let mut tray = DesktopObservationTrayState::default();
+        assert_eq!(tray.tray_menu_enabled(), (true, false));
+        assert!(tray.begin_cancel(None).is_err());
+
+        // Start observation 1: Explain disabled, Cancel disabled until intent_id is ready
+        let seq1 = tray.begin_observation().unwrap();
+        assert_eq!(
+            tray.tray_menu_snapshot(false),
+            (tray.menu_generation, false, false)
+        );
+        assert!(tray.begin_observation().is_err());
+
+        // Before intent_id is populated, cancel asks caller to retry
+        assert!(tray.begin_cancel(None).is_err());
+
+        // Once intent_id is active, mark_intent_ready enables Cancel; begin_cancel disables duplicate
+        tray.mark_intent_ready();
+        assert_eq!(
+            tray.tray_menu_snapshot(true),
+            (tray.menu_generation, false, true)
+        );
+        let (cancel_seq, intent_id) = tray.begin_cancel(Some("dint_1")).unwrap();
+        assert_eq!(cancel_seq, seq1);
+        assert_eq!(intent_id, "dint_1");
+        assert!(tray.begin_cancel(Some("dint_1")).is_err());
+        assert_eq!(
+            tray.tray_menu_snapshot(true),
+            (tray.menu_generation, false, false)
+        );
+
+        // Finish cancel leaves operation cleanup to finish_observation(seq1)
+        assert!(tray.finish_cancel(cancel_seq));
+        assert!(!tray.finish_cancel(cancel_seq + 99));
+        assert_eq!(tray.tray_menu_enabled(), (false, true));
+        let gen_before_finish = tray.menu_generation;
+        assert!(tray.finish_observation(seq1));
+        assert!(tray.menu_generation > gen_before_finish);
+        assert_eq!(tray.tray_menu_enabled(), (true, false));
+
+        // Subsequent observation starts clean with no inherited cancellation state
+        let seq2 = tray.begin_observation().unwrap();
+        assert!(seq2 > seq1);
+        assert!(!tray.cancel_in_flight);
+        assert_eq!(tray.tray_menu_enabled(), (false, true));
+        let (cancel_seq2, intent_id2) = tray.begin_cancel(Some("dint_2")).unwrap();
+        assert_eq!(cancel_seq2, seq2);
+        assert_eq!(intent_id2, "dint_2");
+        assert!(tray.finish_observation(seq2));
+        assert_eq!(tray.tray_menu_enabled(), (true, false));
+
+        let sanitized = sanitize_native_dialog_error("bridge\nerror\t503");
+        assert!(sanitized.starts_with("Unable to cancel desktop observation:"));
+        assert!(!sanitized.contains('\n'));
+    }
+
+    #[test]
+    fn test_explain_active_window_early_backend_unavailable_retains_error_and_clears_stale_result()
+    {
+        let state = SupervisorState::new();
+        {
+            let mut last = state.last_desktop_explanation.lock().unwrap();
+            *last = Some(Ok("{\"explanation\":\"stale previous\"}".to_string()));
+        }
+        // Core is unavailable (child is None)
+        let err = read_supervised_bridge_target(&state).err().unwrap();
+        record_early_explanation_error(&state, &err);
+
+        let retained = state.last_desktop_explanation.lock().unwrap().clone();
+        assert_eq!(
+            retained,
+            Some(Err("Supervised backend is not running".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_companion_hidden_blocks_observation_and_early_close_requests_cancel() {
+        let mut tray = DesktopObservationTrayState::default();
+        tray.companion_hidden = true;
+        let err = tray.begin_observation().unwrap_err();
+        assert!(err.contains("hidden"));
+
+        // Re-showing allows observation; close before intent_id sets early cancel + pending hide
+        tray.companion_hidden = false;
+        let seq = tray.begin_observation().unwrap();
+        tray.cancel_requested_before_intent = true;
+        tray.pending_hide_on_finish = true;
+        assert!(tray.finish_observation(seq));
+        assert!(!tray.in_flight);
+        assert!(tray.companion_hidden);
+        assert!(!tray.pending_hide_on_finish);
     }
 
     #[test]
