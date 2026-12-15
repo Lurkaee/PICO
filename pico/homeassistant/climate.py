@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -5,7 +8,7 @@ import logging
 import math
 import re
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
 from pico.core.config import settings
 from pico.core.errors import EntityNotFoundError, ValidationError
@@ -680,7 +683,8 @@ def validate_climate_mode_allowlist(
 
         if not isinstance(raw_modes, (list, tuple)) or len(raw_modes) == 0:
             raise ValidationError(
-                f"Mode list for '{clean_id}' in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST must be a non-empty list of strings."
+                f"Mode list for '{clean_id}' in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST "
+                "must be a non-empty list of strings."
             )
 
         modes_list: list[str] = []
@@ -707,6 +711,64 @@ def compute_climate_mode_allowlist_digest(entity_id: str, permitted_modes: list[
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class TrustedClimateModeSnapshot:
+    """Server-only observation snapshot bound during the dedicated mode actuation proposal path."""
+
+    entity_id: str
+    target_hvac_mode: str
+    current_hvac_mode: str
+    hvac_modes: tuple[str, ...]
+
+
+_TRUSTED_CLIMATE_MODE_SNAPSHOT: ContextVar[TrustedClimateModeSnapshot | None] = ContextVar(
+    "pico_trusted_climate_mode_snapshot",
+    default=None,
+)
+
+
+@contextmanager
+def trusted_climate_mode_snapshot(
+    *,
+    entity_id: str,
+    target_hvac_mode: str,
+    current_hvac_mode: str,
+    hvac_modes: list[str] | tuple[str, ...],
+) -> Iterator[TrustedClimateModeSnapshot]:
+    """Bind a server-observed HVAC mode snapshot for the current execution submission scope only."""
+    clean_entity = entity_id.strip() if isinstance(entity_id, str) else ""
+    clean_target = validate_hvac_mode_value(target_hvac_mode, field_name="target_hvac_mode")
+    clean_current = validate_hvac_mode_value(current_hvac_mode, field_name="current_hvac_mode")
+    if clean_current.lower() in ("unavailable", "unreachable", "unknown"):
+        raise ValidationError(f"Cannot bind untrustworthy current HVAC mode '{clean_current}' into snapshot.")
+    validated_modes = validate_observed_hvac_modes(hvac_modes)
+    if clean_current not in validated_modes:
+        raise ValidationError(
+            f"Observed current HVAC mode '{clean_current}' is not in advertised hvac_modes ({validated_modes})."
+        )
+    if clean_target not in validated_modes:
+        raise ValidationError(
+            f"Requested target HVAC mode '{clean_target}' is not in advertised hvac_modes ({validated_modes})."
+        )
+
+    snapshot = TrustedClimateModeSnapshot(
+        entity_id=clean_entity,
+        target_hvac_mode=clean_target,
+        current_hvac_mode=clean_current,
+        hvac_modes=tuple(validated_modes),
+    )
+    token = _TRUSTED_CLIMATE_MODE_SNAPSHOT.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _TRUSTED_CLIMATE_MODE_SNAPSHOT.reset(token)
+
+
+def get_trusted_climate_mode_snapshot() -> TrustedClimateModeSnapshot | None:
+    """Retrieve the active server-bound HVAC mode observation snapshot, if any."""
+    return _TRUSTED_CLIMATE_MODE_SNAPSHOT.get()
 
 
 class HomeAssistantClimateService:
@@ -1873,7 +1935,7 @@ class HomeAssistantClimateService:
                 physical_device_connectivity_claimed=False,
             )
 
-        # 1. Integration & climate awareness & mode actuation enablement checks
+        # 1. Integration, actuation, climate awareness, and mode actuation enablement checks
         if not settings.HOME_ASSISTANT_ENABLED:
             return make_mode_plan(
                 "disabled",
@@ -1884,6 +1946,21 @@ class HomeAssistantClimateService:
             return make_mode_plan(
                 "disabled",
                 ["Climate awareness is disabled by policy (HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED=false)."],
+            )
+
+        if not settings.HOME_ASSISTANT_ACTUATION_ENABLED:
+            return make_mode_plan(
+                "disabled",
+                ["Physical actuation is disabled by policy (HOME_ASSISTANT_ACTUATION_ENABLED=false)."],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED", False):
+            return make_mode_plan(
+                "disabled",
+                [
+                    "Stage D climate actuation is disabled by policy "
+                    "(HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED=false)."
+                ],
             )
 
         if not getattr(settings, "HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED", False):
@@ -2138,7 +2215,10 @@ class HomeAssistantClimateService:
             preconditions=[
                 f"Configured climate entity '{clean_id}' is allowlisted and reachable",
                 f"Current HVAC mode is '{current_mode}'",
-                f"Target HVAC mode '{clean_mode}' is permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST and advertised in hvac_modes",
+                (
+                    f"Target HVAC mode '{clean_mode}' is permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST "
+                    "and advertised in hvac_modes"
+                ),
                 "Human operator approval is required before dispatch",
             ],
             allowlist_digest=allowlist_digest,

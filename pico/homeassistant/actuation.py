@@ -29,7 +29,6 @@ from pico.homeassistant.contracts import (
     ClimateDualSetpointActuationPlan,
     ClimateDualSetpointActuationResult,
     ClimateModeActuationPlan,
-    ClimateModeActuationResult,
     SwitchActuationPlan,
     SwitchActuationResult,
     TestLightActuationPlan,
@@ -313,7 +312,11 @@ class HomeAssistantActuationService:
         )
         desired_state = expected_state.strip().lower()
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_state = "unknown"
@@ -799,7 +802,11 @@ class HomeAssistantSwitchActuationService:
         )
         desired_state = expected_state.strip().lower()
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_state = "unknown"
@@ -1437,7 +1444,11 @@ class HomeAssistantClimateActuationService:
             target_unit=target_unit,
         )
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_temp: Any = "unknown"
@@ -1777,7 +1788,11 @@ class HomeAssistantClimateActuationService:
             target_unit=target_unit,
         )
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_low: Any = "unknown"
@@ -1945,7 +1960,10 @@ class HomeAssistantClimateActuationService:
                 "target_hvac_mode": valid_mode,
                 "http_status": None,
                 "dispatch_status": "blocked_precondition",
-                "reason": f"Pre-dispatch mode feasibility assessment failed for '{valid_entity_id}' ({type(exc).__name__}): {exc}",
+                "reason": (
+                    f"Pre-dispatch mode feasibility assessment failed for '{valid_entity_id}' "
+                    f"({type(exc).__name__}): {exc}"
+                ),
                 "reported_hvac_mode": None,
                 "hvac_modes": [],
             }
@@ -2054,7 +2072,11 @@ class HomeAssistantClimateActuationService:
                 "hvac_modes": plan.hvac_modes,
             }
         except httpx.TimeoutException:
-            logger.warning("Climate mode actuation dispatch timed out after %ss for %s", self._timeout, valid_entity_id)
+            logger.warning(
+                "Climate mode actuation dispatch timed out after %ss for %s",
+                self._timeout,
+                valid_entity_id,
+            )
             return {
                 "dispatched": True,
                 "service": "climate.set_hvac_mode",
@@ -2086,7 +2108,11 @@ class HomeAssistantClimateActuationService:
             target_hvac_mode=expected_hvac_mode,
         )
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_mode: Any = "unknown"

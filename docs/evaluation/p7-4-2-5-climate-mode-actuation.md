@@ -52,17 +52,22 @@ Read-only planning (`POST /api/homeassistant/climate/mode/plan`) never issues mu
 - `state_unknown`: Entity state is `unknown`, missing, or entity ID mismatched.
 - `metadata_invalid`: Missing, non-list, empty, malformed, or duplicate `hvac_modes`, or reported current mode not in `hvac_modes`.
 
-## 5. Approval & Digest Binding
+## 5. Trusted Observation Snapshot, Approval & Digest Binding
 
-- `HomeAssistantClimateModeActuationInput` uses `ConfigDict(extra="forbid")` and explicitly rejects untrusted fields (`allowlist`, `mode_allowlist`, `permitted_modes`, `hvac_modes`, `available_modes`, `current_hvac_mode`, `service`, `service_name`, `payload`, `permission`, `permissions`, `approver`, `input_digest`, `digest`).
-- `prepare_input` binds `bound_capability_id`, `bound_capability_version`, and `expected_mode_allowlist_digest` (SHA-256 of the entity's server-side mode allowlist).
-- `POST /api/homeassistant/climate/mode/propose` performs a read-only `assess_mode_feasibility` check and binds `expected_current_hvac_mode` and `expected_hvac_modes` into the submitted input snapshot, creating the execution in `awaiting_approval`.
-- `ToolExecutionEngine.execute` re-validates triple-digest agreement, climate allowlist membership, mode allowlist membership, and `expected_mode_allowlist_digest` before dispatch; any post-approval change to `HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST` fails closed with `AuthorizationError` and records `authorization_denied` in the Event Ledger.
-- `GET /api/homeassistant/climate/mode/execution/{execution_id}` enforces `capability_id == "homeassistant.allowlisted_climate_mode_actuate"` isolation.
+- `HomeAssistantClimateModeActuationInput` uses `ConfigDict(extra="forbid")` and explicitly rejects untrusted fields (`allowlist`, `mode_allowlist`, `permitted_modes`, `hvac_modes`, `available_modes`, `current_hvac_mode`, `service`, `service_name`, `payload`, `permission`, `permissions`, `approver`, `input_digest`, `digest`, `trusted`, `_trusted`, `provenance`).
+- **Required Server-Trusted Snapshot**: `expected_current_hvac_mode`, `expected_hvac_modes`, `expected_mode_allowlist_digest`, `bound_capability_id`, and `bound_capability_version` are all **required** on `HomeAssistantClimateModeActuationInput`, and the model validator verifies that `expected_current_hvac_mode` is non-empty and not `unavailable`/`unreachable`/`unknown`, and that both `expected_current_hvac_mode` and `target_hvac_mode` belong to `expected_hvac_modes`.
+- **Protected Submission Boundary**:
+  - `HomeAssistantClimateModeActuationCapability.prepare_input()` rejects any caller-supplied `expected_current_hvac_mode`, `expected_hvac_modes`, `expected_mode_allowlist_digest`, `bound_capability_id`, or `bound_capability_version` in `input_data` (regardless of value, including `None`).
+  - `prepare_input()` requires an active `TrustedClimateModeSnapshot` bound via the server-only `ContextVar` (`trusted_climate_mode_snapshot(...)` in `pico/homeassistant/climate.py`), which is set exclusively inside `POST /api/homeassistant/climate/mode/propose` after `assess_mode_feasibility()` returns `ready` or `already_satisfied` with a valid, non-empty observation.
+  - Generic `POST /api/tools/executions`, direct `ToolExecutionEngine.submit()` calls without the server binding, and workflow/delegation paths all fail closed (`ValidationError`) and cannot manufacture, substitute, omit, or null out the observation snapshot.
+- **Digest & Execution-Time Invalidation**:
+  - `POST /api/homeassistant/climate/mode/propose` binds the server-observed `expected_current_hvac_mode` and `expected_hvac_modes` into `execution.input_json` and `execution.input_digest` in `awaiting_approval` status. Untrustworthy observations (`state_unavailable`, `state_unknown`, `metadata_invalid`, `mode_unsupported`) fail closed on proposal without creating an execution.
+  - `ToolExecutionEngine.execute()` re-validates `execution.input_json` against `HomeAssistantClimateModeActuationInput`, re-verifies triple-digest agreement, and re-validates `HOME_ASSISTANT_CLIMATE_ALLOWLIST`, `HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST`, and `expected_mode_allowlist_digest`; any post-approval change fails closed with `AuthorizationError` and records `authorization_denied` in the Event Ledger.
+  - `GET /api/homeassistant/climate/mode/execution/{execution_id}` enforces `capability_id == "homeassistant.allowlisted_climate_mode_actuate"` isolation.
 
 ## 6. Dispatch & Independent Verification Boundaries
 
-- Immediately prior to dispatch, `dispatch_mode_actuation` performs a fresh read-only `assess_mode_feasibility` check, verifies `expected_current_hvac_mode` and `expected_hvac_modes` if bound, skips mutation with `already_satisfied` if already in target mode, and blocks replay via `execution_id` tracking.
+- Immediately prior to dispatch, `dispatch_mode_actuation` performs a fresh read-only `assess_mode_feasibility` check, verifies `expected_current_hvac_mode` and `expected_hvac_modes` against the live Home Assistant observation (blocking stale-state or changed `hvac_modes` with zero mutations), skips mutation with `already_satisfied` if already in target mode, and blocks replay via `execution_id` tracking.
 - At most one `POST /api/services/climate/set_hvac_mode` call is issued with exact JSON payload `{"entity_id": <entity_id>, "hvac_mode": <hvac_mode>}`.
 - Retries are prohibited (`max_retries=0`); timeouts return `dispatch_status="timeout_uncertain"` without retrying.
 - `verify_mode_state` independently polls `GET /api/states/{entity_id}` and confirms the reported state matches `target_hvac_mode` and is present in valid `hvac_modes`. `physical_device_connectivity_claimed` is always `False`.
@@ -72,8 +77,14 @@ Read-only planning (`POST /api/homeassistant/climate/mode/plan`) never issues mu
 - Fan mode control (`climate.set_fan_mode`) and preset activation (`climate.set_preset_mode`) are **not** supported in this slice.
 - Combined temperature + HVAC mode changes in a single operation are not supported.
 - Automatic intermediate mode transitions and generic `call_service` calls are prohibited.
-- No live Home Assistant instance or physical HVAC hardware was actuated during verification; all tests use mocked HTTP transports and synthetic fixtures.
+- No live Home Assistant instance or physical HVAC equipment was actuated during verification; all tests use mocked HTTP transports and synthetic fixtures.
 
-## 8. Test Evidence
+## 8. Test Evidence & Validation Results
 
-- Dedicated test suite: `tests/test_homeassistant_climate_mode_actuation.py` (54 tests covering gates, allowlist validation, read-only planning, untrusted input rejection, digest/approval binding, post-approval config invalidation, stale-state blocking, already-satisfied skipping, single-shot dispatch, timeout uncertainty, verification failure modes, replay prevention, redacted ledger audit, and REST API isolation).
+- **Dedicated HVAC mode actuation suite** (`tests/test_homeassistant_climate_mode_actuation.py`): **74 passed, 0 failed, 0 skipped** in 9.27s (covers all 5 planner/actuation gates, allowlist validation, read-only planning, generic `/api/tools/executions` & direct `ToolExecutionEngine.submit()` & workflow-style metadata rejection, dedicated proposal snapshot/digest binding, stale `current_hvac_mode` & `hvac_modes` blocking, corrupted/null snapshot rejection, post-approval config invalidation, single-shot dispatch, timeout uncertainty, verification failure modes, replay prevention, redacted ledger audit, and REST API isolation).
+- **Home Assistant regression suites** (`test_homeassistant_climate_mode_actuation.py`, `test_homeassistant_climate_awareness.py`, `test_homeassistant_climate_actuation.py`, `test_homeassistant_api.py`, `test_homeassistant_capabilities.py`, `test_homeassistant_hardening.py`, `test_homeassistant_readiness.py`, `test_homeassistant_config.py`): **312 passed, 0 failed, 0 skipped** in 30.31s.
+- **Full backend test suite** (`python -m pytest -q`): **1399 passed, 5 skipped** in 388.53s (exit code `0`).
+- **Compile & diff checks**: `python -m compileall -q pico tests tools` (exit code `0`), `git diff --check` (exit code `0`).
+- **Ruff checks**:
+  - `tests/test_homeassistant_climate_mode_actuation.py`: `ruff check` passed (0 errors), `ruff format --check` passed.
+  - Modified legacy files vs base `34b4567313f25ed33c083d6083dcfd51cbff5288`: Base had 166 findings (`147 E501`, `10 F401`, `8 I001`, `1 F841`); HEAD has 159 findings (`140 E501`, `10 F401`, `8 I001`, `1 F841`) — 0 newly introduced findings.

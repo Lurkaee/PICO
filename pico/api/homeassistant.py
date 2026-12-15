@@ -15,7 +15,7 @@ from pico.api.operator import (
 )
 from pico.capabilities.registry import registry
 from pico.core.config import settings
-from pico.core.errors import AuthorizationError, EntityNotFoundError
+from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.db.session import get_db
 from pico.homeassistant.actuation import (
     HomeAssistantActuationService,
@@ -23,7 +23,10 @@ from pico.homeassistant.actuation import (
     HomeAssistantSwitchActuationService,
     validate_climate_mode_actuation_preconditions,
 )
-from pico.homeassistant.climate import HomeAssistantClimateService
+from pico.homeassistant.climate import (
+    HomeAssistantClimateService,
+    trusted_climate_mode_snapshot,
+)
 from pico.homeassistant.contracts import (
     ActuationReadinessReport,
     ClimateDualSetpointPlan,
@@ -746,18 +749,39 @@ async def propose_climate_mode_actuation(
         target_hvac_mode=payload.target_hvac_mode,
     )
 
+    if feasibility.readiness_status == "disabled":
+        raise AuthorizationError("; ".join(feasibility.reasons) or "Climate HVAC mode actuation is disabled.")
+
+    if feasibility.readiness_status not in ("ready", "already_satisfied"):
+        raise ValidationError(
+            "; ".join(feasibility.reasons)
+            or (
+                f"Climate entity '{payload.target_entity_id}' is not ready "
+                f"for mode actuation ({feasibility.readiness_status})."
+            )
+        )
+
+    if not feasibility.current_hvac_mode or not feasibility.hvac_modes:
+        raise ValidationError(
+            f"Trustworthy HVAC mode observation snapshot is unavailable for '{payload.target_entity_id}'."
+        )
+
     engine = ToolExecutionEngine(db, registry)
-    execution = engine.submit(
-        capability_id="homeassistant.allowlisted_climate_mode_actuate",
-        input_data={
-            "target_entity_id": payload.target_entity_id,
-            "target_hvac_mode": payload.target_hvac_mode,
-            "reason": payload.reason,
-            "expected_current_hvac_mode": feasibility.current_hvac_mode,
-            "expected_hvac_modes": feasibility.hvac_modes or None,
-        },
-        caller_permissions={"homeassistant:actuate", "admin:consequential"},
-    )
+    with trusted_climate_mode_snapshot(
+        entity_id=feasibility.entity_id,
+        target_hvac_mode=feasibility.requested_hvac_mode,
+        current_hvac_mode=feasibility.current_hvac_mode,
+        hvac_modes=feasibility.hvac_modes,
+    ):
+        execution = engine.submit(
+            capability_id="homeassistant.allowlisted_climate_mode_actuate",
+            input_data={
+                "target_entity_id": payload.target_entity_id,
+                "target_hvac_mode": payload.target_hvac_mode,
+                "reason": payload.reason,
+            },
+            caller_permissions={"homeassistant:actuate", "admin:consequential"},
+        )
     return ToolExecutionResponse.model_validate(execution)
 
 
@@ -771,7 +795,8 @@ def get_climate_mode_actuation_status(
     auth_ctx: AuthorizationContext = Depends(require_history_authorization),
     db: Session = Depends(get_db),
 ) -> ToolExecutionResponse:
-    """Inspect the execution record, human approval ticket, and independent verification outcome for an HVAC mode actuation."""
+    """Inspect the execution record, human approval ticket, and independent verification outcome
+    for an HVAC mode actuation."""
     repo = ToolExecutionRepository(db)
     execution = repo.get_by_id(execution_id)
     if not execution or execution.capability_id != "homeassistant.allowlisted_climate_mode_actuate":

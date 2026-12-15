@@ -456,7 +456,9 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})",
+                            "reason": (
+                                f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})"
+                            ),
                             "target_entity_id": target_entity,
                         },
                         data_classification=execution.data_classification,
@@ -473,7 +475,10 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": "Approval invalidated: Target entity missing or removed from climate allowlist at dispatch",
+                            "reason": (
+                                "Approval invalidated: Target entity missing or removed "
+                                "from climate allowlist at dispatch"
+                            ),
                             "target_entity_id": target_entity,
                         },
                         data_classification=execution.data_classification,
@@ -549,7 +554,9 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})",
+                            "reason": (
+                                f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})"
+                            ),
                             "target_entity_id": target_entity,
                         },
                         data_classification=execution.data_classification,
@@ -566,7 +573,10 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": "Approval invalidated: Target entity missing or removed from climate allowlist at dispatch",
+                            "reason": (
+                                "Approval invalidated: Target entity missing or removed "
+                                "from climate allowlist at dispatch"
+                            ),
                             "target_entity_id": target_entity,
                         },
                         data_classification=execution.data_classification,
@@ -609,7 +619,10 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": "Approval invalidated: Target HVAC mode no longer permitted by mode allowlist at dispatch",
+                            "reason": (
+                                "Approval invalidated: Target HVAC mode no longer permitted "
+                                "by mode allowlist at dispatch"
+                            ),
                             "target_entity_id": target_entity,
                             "target_hvac_mode": target_hvac_mode,
                         },
@@ -628,7 +641,9 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": "Approval invalidated: Climate mode allowlist configuration modified after approval",
+                            "reason": (
+                                "Approval invalidated: Climate mode allowlist configuration modified after approval"
+                            ),
                             "target_entity_id": target_entity,
                             "bound_mode_allowlist_digest": bound_mode_digest,
                             "current_mode_allowlist_digest": curr_mode_digest,

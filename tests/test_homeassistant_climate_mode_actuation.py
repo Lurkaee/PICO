@@ -22,6 +22,7 @@ from pico.homeassistant.actuation import (
 from pico.homeassistant.client import HomeAssistantClient
 from pico.homeassistant.climate import (
     HomeAssistantClimateService,
+    trusted_climate_mode_snapshot,
     validate_climate_mode_allowlist,
 )
 from pico.homeassistant.contracts import (
@@ -30,7 +31,7 @@ from pico.homeassistant.contracts import (
 from pico.main import app
 from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.tool_execution_repo import ToolExecutionRepository
-from pico.services.execution_engine import ToolExecutionEngine
+from pico.services.execution_engine import ToolExecutionEngine, compute_input_digest
 
 TEST_CLIMATE_A = "climate.living_room_thermostat"
 TEST_CLIMATE_B = "climate.bedroom_ac"
@@ -389,7 +390,7 @@ def test_input_schema_rejects_untrusted_caller_fields(untrusted_field: str, untr
 
 
 def test_prepare_input_rejects_tampered_digest_or_capability_metadata() -> None:
-    """prepare_input rejects caller-supplied mismatched digests or capability metadata."""
+    """prepare_input rejects caller-supplied server-bound fields regardless of value."""
     cap = HomeAssistantClimateModeActuationCapability()
     with pytest.raises(ValidationError, match="expected_mode_allowlist_digest"):
         cap.prepare_input(
@@ -407,22 +408,38 @@ def test_prepare_input_rejects_tampered_digest_or_capability_metadata() -> None:
                 "bound_capability_id": "homeassistant.other",
             }
         )
+    with pytest.raises(ValidationError, match="expected_current_hvac_mode"):
+        cap.prepare_input(
+            {
+                "target_entity_id": TEST_CLIMATE_A,
+                "target_hvac_mode": "cool",
+                "expected_current_hvac_mode": "heat",
+            }
+        )
 
 
 def test_proposal_remains_awaiting_approval_and_blocks_without_approval(db_session: Session) -> None:
-    """Submitting consequential mode actuation creates execution in awaiting_approval with zero mutations."""
+    """Submitting consequential mode actuation with server snapshot creates awaiting_approval execution."""
     engine = ToolExecutionEngine(db_session, registry)
-    execution = engine.submit(
-        capability_id="homeassistant.allowlisted_climate_mode_actuate",
-        input_data={
-            "target_entity_id": TEST_CLIMATE_A,
-            "target_hvac_mode": "cool",
-            "reason": "Switch to cooling",
-        },
-        caller_permissions={"homeassistant:actuate"},
-    )
+    with trusted_climate_mode_snapshot(
+        entity_id=TEST_CLIMATE_A,
+        target_hvac_mode="cool",
+        current_hvac_mode="heat",
+        hvac_modes=["heat", "cool", "off", "fan_only"],
+    ):
+        execution = engine.submit(
+            capability_id="homeassistant.allowlisted_climate_mode_actuate",
+            input_data={
+                "target_entity_id": TEST_CLIMATE_A,
+                "target_hvac_mode": "cool",
+                "reason": "Switch to cooling",
+            },
+            caller_permissions={"homeassistant:actuate"},
+        )
     assert execution.status == "awaiting_approval"
     assert execution.input_json["expected_mode_allowlist_digest"] is not None
+    assert execution.input_json["expected_current_hvac_mode"] == "heat"
+    assert execution.input_json["expected_hvac_modes"] == ["heat", "cool", "off", "fan_only"]
     assert execution.input_json["bound_capability_id"] == "homeassistant.allowlisted_climate_mode_actuate"
     assert execution.input_json["bound_capability_version"] == "1.0.0"
 
@@ -431,15 +448,21 @@ def test_proposal_remains_awaiting_approval_and_blocks_without_approval(db_sessi
 async def test_untrusted_caller_cannot_execute_without_permission(db_session: Session) -> None:
     """Caller lacking homeassistant:actuate permission is rejected."""
     engine = ToolExecutionEngine(db_session, registry)
-    with pytest.raises(AuthorizationError, match="homeassistant:actuate"):
-        engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={
-                "target_entity_id": TEST_CLIMATE_A,
-                "target_hvac_mode": "cool",
-            },
-            caller_permissions={"homeassistant:read"},
-        )
+    with trusted_climate_mode_snapshot(
+        entity_id=TEST_CLIMATE_A,
+        target_hvac_mode="cool",
+        current_hvac_mode="heat",
+        hvac_modes=["heat", "cool", "off", "fan_only"],
+    ):
+        with pytest.raises(AuthorizationError, match="homeassistant:actuate"):
+            engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={
+                    "target_entity_id": TEST_CLIMATE_A,
+                    "target_hvac_mode": "cool",
+                },
+                caller_permissions={"homeassistant:read"},
+            )
 
 
 @pytest.mark.anyio
@@ -459,11 +482,17 @@ async def test_tampered_digest_invalidates_approval(db_session: Session, monkeyp
         )
 
         engine = ToolExecutionEngine(db_session, registry)
-        execution = engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
-            caller_permissions={"homeassistant:actuate"},
-        )
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
         engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
         repo = ToolExecutionRepository(db_session)
@@ -497,11 +526,17 @@ async def test_changed_server_mode_allowlist_invalidates_approval(
         )
 
         engine = ToolExecutionEngine(db_session, registry)
-        execution = engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
-            caller_permissions={"homeassistant:actuate"},
-        )
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
         engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
         # Modify server mode allowlist after approval
@@ -541,15 +576,20 @@ async def test_stale_current_state_blocks_dispatch(db_session: Session, monkeypa
         )
 
         engine = ToolExecutionEngine(db_session, registry)
-        execution = engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={
-                "target_entity_id": TEST_CLIMATE_A,
-                "target_hvac_mode": "cool",
-                "expected_current_hvac_mode": "heat",
-            },
-            caller_permissions={"homeassistant:actuate"},
-        )
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={
+                    "target_entity_id": TEST_CLIMATE_A,
+                    "target_hvac_mode": "cool",
+                },
+                caller_permissions={"homeassistant:actuate"},
+            )
         engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
         result_exec = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
@@ -576,11 +616,17 @@ async def test_already_satisfied_skips_mutation_and_verifies(
         )
 
         engine = ToolExecutionEngine(db_session, registry)
-        execution = engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
-            caller_permissions={"homeassistant:actuate"},
-        )
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="cool",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
         engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
         completed = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
@@ -610,11 +656,17 @@ async def test_successful_dispatch_and_independent_verification_and_redacted_led
         )
 
         engine = ToolExecutionEngine(db_session, registry)
-        execution = engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
-            caller_permissions={"homeassistant:actuate"},
-        )
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
         engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
         completed = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
@@ -662,11 +714,17 @@ async def test_timeout_never_retries_and_reports_uncertain_outcome(
         )
 
         engine = ToolExecutionEngine(db_session, registry)
-        execution = engine.submit(
-            capability_id="homeassistant.allowlisted_climate_mode_actuate",
-            input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
-            caller_permissions={"homeassistant:actuate"},
-        )
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
         engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
         failed = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
@@ -702,11 +760,17 @@ async def test_verification_fails_on_mismatch_or_unavailable_state(
             )
 
             engine = ToolExecutionEngine(db_session, registry)
-            execution = engine.submit(
-                capability_id="homeassistant.allowlisted_climate_mode_actuate",
-                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
-                caller_permissions={"homeassistant:actuate"},
-            )
+            with trusted_climate_mode_snapshot(
+                entity_id=TEST_CLIMATE_A,
+                target_hvac_mode="cool",
+                current_hvac_mode="heat",
+                hvac_modes=["heat", "cool", "off", "fan_only"],
+            ):
+                execution = engine.submit(
+                    capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                    input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                    caller_permissions={"homeassistant:actuate"},
+                )
             engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
 
             failed = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
@@ -848,3 +912,283 @@ def test_api_mode_plan_propose_and_execution_isolation(monkeypatch: pytest.Monke
         headers={"X-Pico-Approval-Token": MOCK_APPROVAL_SECRET},
     )
     assert isolated_resp.status_code == 404
+
+
+# =====================================================================
+# 7. Trusted Snapshot Boundary & Adversarial Regression Tests
+# =====================================================================
+
+
+@pytest.mark.parametrize(
+    "forged_input",
+    [
+        {"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "expected_current_hvac_mode": "heat",
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "expected_hvac_modes": ["heat", "cool", "off"],
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "expected_current_hvac_mode": "heat",
+            "expected_hvac_modes": ["heat", "cool", "off"],
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "expected_current_hvac_mode": None,
+            "expected_hvac_modes": None,
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "trusted": True,
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "_trusted": True,
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "provenance": "server",
+        },
+    ],
+)
+def test_generic_tools_executions_api_cannot_submit_mode_actuation(
+    monkeypatch: pytest.MonkeyPatch, forged_input: dict[str, Any]
+) -> None:
+    """POST /api/tools/executions cannot omit, null, or forge observation snapshots."""
+    transport, state_box = make_mock_climate_mode_transport(initial_state="heat")
+    orig_init = HomeAssistantClient.__init__
+
+    def patched_init(self: HomeAssistantClient, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("http_client", httpx.AsyncClient(transport=transport))
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(HomeAssistantClient, "__init__", patched_init)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/tools/executions",
+        headers={"X-Pico-Approval-Token": MOCK_APPROVAL_SECRET},
+        json={
+            "capability_id": "homeassistant.allowlisted_climate_mode_actuate",
+            "input_data": forged_input,
+            "metadata": {"trusted": True, "provenance": "server"},
+        },
+    )
+    assert resp.status_code in (400, 422)
+    assert len(state_box["mutation_calls"]) == 0
+
+
+@pytest.mark.parametrize(
+    "bad_input",
+    [
+        {"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "expected_current_hvac_mode": "heat",
+            "expected_hvac_modes": ["heat", "cool", "off"],
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "expected_current_hvac_mode": None,
+            "expected_hvac_modes": None,
+        },
+        {
+            "target_entity_id": TEST_CLIMATE_A,
+            "target_hvac_mode": "cool",
+            "trusted": True,
+        },
+    ],
+)
+def test_direct_engine_submit_without_trusted_snapshot_fails_closed(
+    db_session: Session, bad_input: dict[str, Any]
+) -> None:
+    """Direct ToolExecutionEngine.submit() and workflow-style metadata cannot bypass snapshot binding."""
+    engine = ToolExecutionEngine(db_session, registry)
+    with pytest.raises(ValidationError):
+        engine.submit(
+            capability_id="homeassistant.allowlisted_climate_mode_actuate",
+            input_data=bad_input,
+            caller_permissions={"homeassistant:actuate"},
+            metadata={"trusted": True, "source": "workflow"},
+        )
+
+
+@pytest.mark.anyio
+async def test_dedicated_propose_binds_server_snapshot_into_digest_and_blocks_untrustworthy_states(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dedicated proposal route binds exact observed mode and hvac_modes into input_digest
+    and fails closed on untrustworthy states."""
+    transport, state_box = make_mock_climate_mode_transport(
+        initial_state="heat",
+        hvac_modes=["heat", "cool", "off", "fan_only"],
+    )
+    orig_init = HomeAssistantClient.__init__
+
+    def patched_init(self: HomeAssistantClient, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("http_client", httpx.AsyncClient(transport=transport))
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(HomeAssistantClient, "__init__", patched_init)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/homeassistant/climate/mode/propose",
+        headers={"X-Pico-Approval-Token": MOCK_APPROVAL_SECRET},
+        json={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+    )
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["status"] == "awaiting_approval"
+    assert data["input_data"]["expected_current_hvac_mode"] == "heat"
+    assert data["input_data"]["expected_hvac_modes"] == ["heat", "cool", "off", "fan_only"]
+    assert data["input_digest"] == compute_input_digest(data["input_data"])
+    assert len(state_box["mutation_calls"]) == 0
+
+    # Untrustworthy observations (unavailable, unknown, unsupported mode) fail closed on propose
+    for bad_state, bad_modes in [
+        ("unavailable", ["heat", "cool", "off"]),
+        ("unknown", ["heat", "cool", "off"]),
+        ("heat", ["heat", "off"]),
+    ]:
+        t_bad, box_bad = make_mock_climate_mode_transport(initial_state=bad_state, hvac_modes=bad_modes)
+
+        def patched_bad_init(
+            self: HomeAssistantClient, *args: Any, _t: httpx.MockTransport = t_bad, **kwargs: Any
+        ) -> None:
+            kwargs.setdefault("http_client", httpx.AsyncClient(transport=_t))
+            orig_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(HomeAssistantClient, "__init__", patched_bad_init)
+        bad_resp = client.post(
+            "/api/homeassistant/climate/mode/propose",
+            headers={"X-Pico-Approval-Token": MOCK_APPROVAL_SECRET},
+            json={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+        )
+        assert bad_resp.status_code in (400, 422)
+        assert len(box_bad["mutation_calls"]) == 0
+
+
+@pytest.mark.anyio
+async def test_stale_advertised_hvac_modes_blocks_dispatch(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If advertised hvac_modes changes after proposal creation, execution fails closed before mutation."""
+    transport, state_box = make_mock_climate_mode_transport(
+        initial_state="heat",
+        hvac_modes=["heat", "cool", "off"],
+    )
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        act_service = HomeAssistantClimateActuationService(
+            readonly_client=HomeAssistantClient(http_client=http_client),
+            http_client=http_client,
+        )
+        custom_cap = HomeAssistantClimateModeActuationCapability(service=act_service)
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_mode_actuate": custom_cap},
+        )
+
+        engine = ToolExecutionEngine(db_session, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+
+        result_exec = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
+        assert result_exec.status == "failed"
+        assert len(state_box["mutation_calls"]) == 0
+
+
+@pytest.mark.anyio
+async def test_corrupted_or_null_persisted_snapshot_fails_closed(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A null, missing, or malformed persisted snapshot in execution.input_json fails closed before dispatch."""
+    transport, state_box = make_mock_climate_mode_transport(initial_state="heat")
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        act_service = HomeAssistantClimateActuationService(
+            readonly_client=HomeAssistantClient(http_client=http_client),
+            http_client=http_client,
+        )
+        custom_cap = HomeAssistantClimateModeActuationCapability(service=act_service)
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_mode_actuate": custom_cap},
+        )
+
+        engine = ToolExecutionEngine(db_session, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        engine.approve(execution.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+
+        # Corrupt persisted snapshot to None (simulating bypass/tampering)
+        repo = ToolExecutionRepository(db_session)
+        rec = repo.get_by_id(execution.id)
+        assert rec is not None
+        rec.input_json = {**rec.input_json, "expected_current_hvac_mode": None}
+        db_session.commit()
+
+        with pytest.raises((AuthorizationError, ValidationError)):
+            await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
+        assert len(state_box["mutation_calls"]) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "gate_name",
+    [
+        "HOME_ASSISTANT_ENABLED",
+        "HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED",
+        "HOME_ASSISTANT_ACTUATION_ENABLED",
+        "HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED",
+        "HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED",
+    ],
+)
+async def test_mode_planner_enforces_every_required_parent_gate(
+    monkeypatch: pytest.MonkeyPatch, gate_name: str
+) -> None:
+    """assess_mode_feasibility returns disabled with explicit reason when any required gate is False."""
+    monkeypatch.setattr(settings, gate_name, False)
+    transport, state_box = make_mock_climate_mode_transport(initial_state="heat")
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        svc = HomeAssistantClimateService(readonly_client=HomeAssistantClient(http_client=http_client))
+        plan = await svc.assess_mode_feasibility(TEST_CLIMATE_A, "cool")
+        assert plan.readiness_status == "disabled"
+        assert plan.is_feasible is False
+        assert plan.is_mutation_needed is False
+        assert plan.is_mutation_performed is False
+        assert any(gate_name in reason for reason in plan.reasons)
+        assert len(state_box["mutation_calls"]) == 0

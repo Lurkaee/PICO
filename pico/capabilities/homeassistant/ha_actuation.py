@@ -23,9 +23,12 @@ from pico.homeassistant.actuation import (
 from pico.core.errors import ValidationError
 from pico.homeassistant.climate import (
     compute_climate_mode_allowlist_digest,
+    get_trusted_climate_mode_snapshot,
     validate_climate_allowlist,
     validate_climate_grid_origins,
     validate_climate_mode_allowlist,
+    validate_hvac_mode_value,
+    validate_observed_hvac_modes,
 )
 from pico.homeassistant.contracts import (
     ClimateActuationResult,
@@ -678,7 +681,10 @@ class HomeAssistantClimateActuationCapability(BaseCapability):
             dispatch_status=dispatch_status,
             verification_status="pending",
             verification_details={},
-            message=f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. Pending independent verification.",
+            message=(
+                f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. "
+                "Pending independent verification."
+            ),
             physical_device_connectivity_claimed=False,
         )
 
@@ -1015,7 +1021,10 @@ class HomeAssistantClimateDualSetpointActuationCapability(BaseCapability):
             dispatch_status=dispatch_status,
             verification_status="pending",
             verification_details={},
-            message=f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. Pending independent verification.",
+            message=(
+                f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. "
+                "Pending independent verification."
+            ),
             physical_device_connectivity_claimed=False,
         )
 
@@ -1105,24 +1114,21 @@ class HomeAssistantClimateModeActuationInput(BaseModel):
         default=None,
         description="Optional human-readable reason for HVAC mode actuation.",
     )
-    bound_capability_id: str | None = Field(
-        default=None,
+    bound_capability_id: str = Field(
         description="Server-bound capability ID for approval digest binding.",
     )
-    bound_capability_version: str | None = Field(
-        default=None,
+    bound_capability_version: str = Field(
         description="Server-bound capability version for approval digest binding.",
     )
-    expected_mode_allowlist_digest: str | None = Field(
-        default=None,
-        description="Trusted server-configured mode allowlist digest bound into the execution input and approval digest.",
+    expected_mode_allowlist_digest: str = Field(
+        description=(
+            "Trusted server-configured mode allowlist digest bound into the execution input and approval digest."
+        ),
     )
-    expected_current_hvac_mode: str | None = Field(
-        default=None,
+    expected_current_hvac_mode: str = Field(
         description="Server-observed current HVAC mode bound into the execution input and approval digest.",
     )
-    expected_hvac_modes: list[str] | None = Field(
-        default=None,
+    expected_hvac_modes: list[str] = Field(
         description="Server-observed advertised hvac_modes bound into the execution input and approval digest.",
     )
 
@@ -1145,6 +1151,9 @@ class HomeAssistantClimateModeActuationInput(BaseModel):
                 "approver",
                 "input_digest",
                 "digest",
+                "trusted",
+                "_trusted",
+                "provenance",
             }
             present = forbidden.intersection(data.keys())
             if present:
@@ -1155,10 +1164,33 @@ class HomeAssistantClimateModeActuationInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_preconditions(self) -> "HomeAssistantClimateModeActuationInput":
-        validate_climate_mode_actuation_preconditions(
+        _, clean_target = validate_climate_mode_actuation_preconditions(
             target_entity_id=self.target_entity_id,
             target_hvac_mode=self.target_hvac_mode,
         )
+        if self.bound_capability_id != "homeassistant.allowlisted_climate_mode_actuate":
+            raise ValidationError("Invalid bound_capability_id in mode actuation input.")
+        if self.bound_capability_version != "1.0.0":
+            raise ValidationError("Invalid bound_capability_version in mode actuation input.")
+        if not isinstance(self.expected_mode_allowlist_digest, str) or len(self.expected_mode_allowlist_digest) != 64:
+            raise ValidationError("Invalid expected_mode_allowlist_digest in mode actuation input.")
+        clean_current = validate_hvac_mode_value(
+            self.expected_current_hvac_mode,
+            field_name="expected_current_hvac_mode",
+        )
+        if clean_current.lower() in ("unavailable", "unreachable", "unknown"):
+            raise ValidationError(
+                f"expected_current_hvac_mode '{clean_current}' is not a trustworthy operating mode."
+            )
+        validated_modes = validate_observed_hvac_modes(self.expected_hvac_modes)
+        if clean_current not in validated_modes:
+            raise ValidationError(
+                f"expected_current_hvac_mode '{clean_current}' is not in expected_hvac_modes ({validated_modes})."
+            )
+        if clean_target not in validated_modes:
+            raise ValidationError(
+                f"target_hvac_mode '{clean_target}' is not in expected_hvac_modes ({validated_modes})."
+            )
         return self
 
 
@@ -1188,9 +1220,10 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
         version="1.0.0",
         name="Home Assistant Allowlisted Climate HVAC Mode Actuation",
         description=(
-            "Actuate an explicitly configured and allowlisted Home Assistant climate entity to a permitted HVAC operating mode "
-            "using climate.set_hvac_mode. Requires explicit human approval, strictly bounds target entity and mode to server configuration, "
-            "validates against freshly observed hvac_modes, and requires independent read-after-write state verification."
+            "Actuate an explicitly configured and allowlisted Home Assistant climate entity to a permitted HVAC "
+            "operating mode using climate.set_hvac_mode. Requires explicit human approval, strictly bounds target "
+            "entity and mode to server configuration, validates against freshly observed hvac_modes, and requires "
+            "independent read-after-write state verification."
         ),
         risk_tier=RiskTier.HIGH,
         required_permission="homeassistant:actuate",
@@ -1201,8 +1234,14 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
         max_retries=0,
         consequential=True,
         preconditions=[
-            "Home Assistant integration, physical actuation, climate awareness, climate actuation, and climate mode actuation are explicitly enabled",
-            "Target entity is explicitly present in HOME_ASSISTANT_CLIMATE_ALLOWLIST and HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST",
+            (
+                "Home Assistant integration, physical actuation, climate awareness, climate actuation, "
+                "and climate mode actuation are explicitly enabled"
+            ),
+            (
+                "Target entity is explicitly present in HOME_ASSISTANT_CLIMATE_ALLOWLIST "
+                "and HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST"
+            ),
             "Target HVAC mode is permitted by server-side mode allowlist and advertised in entity hvac_modes",
             "Human operator approval ticket is valid and matches input digest",
         ],
@@ -1223,52 +1262,69 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
         return HomeAssistantClimateActuationService()
 
     def prepare_input(self, input_data: dict[str, Any], db: Any = None) -> dict[str, Any]:
-        """Enrich and bind trusted server-side capability metadata and mode allowlist digest.
+        """Enrich and bind trusted server-side capability metadata, mode allowlist digest,
+        and authoritative server-observed HVAC mode snapshot.
 
-        Fails closed if caller attempts to forge, substitute, or tamper with server-bound fields.
+        Fails closed if caller attempts to supply, forge, omit, or null out server-bound fields,
+        or if invoked outside the dedicated server-side proposal path.
         """
         data = dict(input_data)
+
+        server_bound_fields = (
+            "expected_current_hvac_mode",
+            "expected_hvac_modes",
+            "expected_mode_allowlist_digest",
+            "bound_capability_id",
+            "bound_capability_version",
+        )
+        supplied_server_fields = [k for k in server_bound_fields if k in data]
+        if supplied_server_fields:
+            raise ValidationError(
+                f"Caller-supplied server-bound field(s) {supplied_server_fields} are forbidden. "
+                "Observation snapshots must come exclusively from authoritative server-side inspection."
+            )
+
         entity_id = data.get("target_entity_id")
-        if not entity_id or not isinstance(entity_id, str):
-            return data
+        target_mode = data.get("target_hvac_mode")
+        clean_id, clean_mode = validate_climate_mode_actuation_preconditions(
+            target_entity_id=entity_id,
+            target_hvac_mode=target_mode,
+        )
 
-        clean_id = entity_id.strip()
+        snapshot = get_trusted_climate_mode_snapshot()
+        if snapshot is None:
+            raise ValidationError(
+                "Authoritative server-side HVAC observation snapshot is required. "
+                "Use the dedicated climate mode proposal endpoint instead of generic or direct submission."
+            )
+        if snapshot.entity_id != clean_id or snapshot.target_hvac_mode != clean_mode:
+            raise ValidationError(
+                "Server-bound HVAC observation snapshot does not match target_entity_id or target_hvac_mode."
+            )
 
-        if "bound_capability_id" in data and data["bound_capability_id"] is not None:
-            if data["bound_capability_id"] != self.metadata.capability_id:
-                raise ValidationError("Caller-supplied bound_capability_id does not match capability metadata.")
-        if "bound_capability_version" in data and data["bound_capability_version"] is not None:
-            if data["bound_capability_version"] != self.metadata.version:
-                raise ValidationError("Caller-supplied bound_capability_version does not match capability metadata.")
+        climate_allowlist = validate_climate_allowlist()
+        mode_allowlist = validate_climate_mode_allowlist(allowlist=climate_allowlist)
+        if clean_id not in mode_allowlist:
+            raise ValidationError(
+                f"Target entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
+            )
+        allowlist_digest = compute_climate_mode_allowlist_digest(clean_id, mode_allowlist[clean_id])
 
         data["bound_capability_id"] = self.metadata.capability_id
         data["bound_capability_version"] = self.metadata.version
-
-        allowlist_digest: str | None = None
-        try:
-            climate_allowlist = validate_climate_allowlist()
-            mode_allowlist = validate_climate_mode_allowlist(allowlist=climate_allowlist)
-            if clean_id in mode_allowlist:
-                allowlist_digest = compute_climate_mode_allowlist_digest(clean_id, mode_allowlist[clean_id])
-        except Exception:
-            pass
-
-        if "expected_mode_allowlist_digest" in data and data["expected_mode_allowlist_digest"] is not None:
-            if data["expected_mode_allowlist_digest"] != allowlist_digest:
-                raise ValidationError(
-                    "Caller-supplied expected_mode_allowlist_digest does not match trusted server configuration."
-                )
-
         data["expected_mode_allowlist_digest"] = allowlist_digest
+        data["expected_current_hvac_mode"] = snapshot.current_hvac_mode
+        data["expected_hvac_modes"] = list(snapshot.hvac_modes)
         return data
 
     async def execute(
         self, input_data: dict[str, Any], context: ExecutionContext
     ) -> ExecutionResult:
-        target_entity_id = input_data.get("target_entity_id", "")
-        target_hvac_mode = input_data.get("target_hvac_mode", "")
-        expected_current_hvac_mode = input_data.get("expected_current_hvac_mode")
-        expected_hvac_modes = input_data.get("expected_hvac_modes")
+        validated_input = self.input_model.model_validate(input_data)
+        target_entity_id = validated_input.target_entity_id
+        target_hvac_mode = validated_input.target_hvac_mode
+        expected_current_hvac_mode = validated_input.expected_current_hvac_mode
+        expected_hvac_modes = validated_input.expected_hvac_modes
 
         service = self._get_service()
         validated_id, validated_mode = validate_climate_mode_actuation_preconditions(
@@ -1322,7 +1378,10 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
                 dispatch_status="already_satisfied",
                 verification_status="pending",
                 verification_details={},
-                message=f"Climate entity '{validated_id}' already in HVAC mode '{validated_mode}'. Pending independent verification.",
+                message=(
+                    f"Climate entity '{validated_id}' already in HVAC mode '{validated_mode}'. "
+                    "Pending independent verification."
+                ),
                 physical_device_connectivity_claimed=False,
             )
             return ExecutionResult(
@@ -1339,7 +1398,10 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
             dispatch_status=dispatch_status,
             verification_status="pending",
             verification_details={},
-            message=f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. Pending independent verification.",
+            message=(
+                f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. "
+                "Pending independent verification."
+            ),
             physical_device_connectivity_claimed=False,
         )
 
@@ -1394,7 +1456,10 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
                 output_data["message"] = (
                     f"Climate entity '{output_data['entity_id']}' verified in HVAC mode '{target_hvac_mode}'."
                     if ver_res.passed
-                    else f"Climate entity '{output_data['entity_id']}' HVAC mode actuation verification failed: {ver_res.reason}"
+                    else (
+                        f"Climate entity '{output_data['entity_id']}' HVAC mode actuation "
+                        f"verification failed: {ver_res.reason}"
+                    )
                 )
 
             if not ver_res.passed:
