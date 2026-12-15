@@ -1,8 +1,6 @@
 import asyncio
 import concurrent.futures
 import json
-import math
-import os
 import subprocess
 import sys
 import threading
@@ -26,6 +24,7 @@ from pico.capabilities.homeassistant.ha_actuation import (
 from pico.capabilities.registry import CapabilityRegistry, registry
 from pico.core.config import settings
 from pico.core.errors import AuthorizationError, ValidationError
+from pico.db.base import Base
 from pico.homeassistant.actuation import (
     HomeAssistantClimateActuationService,
     validate_climate_fan_mode_actuation_preconditions,
@@ -37,7 +36,6 @@ from pico.homeassistant.climate import (
     trusted_climate_fan_mode_snapshot,
     validate_climate_fan_mode_allowlist,
 )
-from pico.db.base import Base
 from pico.homeassistant.contracts import ClimateFanModePlan, HomeAssistantConnectionError
 from pico.homeassistant.sanitizer import sanitize_entity_attributes
 from pico.models.tool_execution import ToolExecution
@@ -1155,7 +1153,6 @@ def test_cross_process_entity_dispatch_lock_and_uncertain_hold(tmp_path: Path) -
         poolclass=NullPool,
     )
     Base.metadata.create_all(bind=engine)
-    SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     engine.dispose()
 
     worker_script = (
@@ -1168,7 +1165,8 @@ def test_cross_process_entity_dispatch_lock_and_uncertain_hold(tmp_path: Path) -
         "eng = create_engine(db_url, connect_args={'check_same_thread': False, 'timeout': 30.0}, poolclass=NullPool)\n"
         "S = sessionmaker(bind=eng, autocommit=False, autoflush=False)\n"
         "with S() as s:\n"
-        "    tok = HomeAssistantDispatchLockRepository(s).acquire_lock(entity_id=eid, execution_id=exid, lease_seconds=5.0)\n"
+        "    repo = HomeAssistantDispatchLockRepository(s)\n"
+        "    tok = repo.acquire_lock(entity_id=eid, execution_id=exid, lease_seconds=5.0)\n"
         "    print('ACQUIRED' if tok else 'BLOCKED', flush=True)\n"
         "    if tok:\n"
         "        time.sleep(0.5)\n"
@@ -1589,9 +1587,7 @@ async def test_stale_allowlist_digest_rejected_while_lock_held(
     """Changing the allowlist digest after approval is rejected while holding the lock, with zero POSTs."""
     transport, state_box = make_mock_climate_fan_mode_transport(initial_fan_mode="low")
     async with httpx.AsyncClient(transport=transport) as hc:
-        svc = HomeAssistantClimateActuationService(
-            readonly_client=HomeAssistantClient(http_client=hc), http_client=hc
-        )
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
         res = await svc.dispatch_fan_mode_actuation(
             target_entity_id=TEST_CLIMATE_A,
             target_fan_mode="high",
@@ -1620,9 +1616,7 @@ async def test_oversized_metadata_rejected_and_already_satisfied_timeout_within_
     too_many_modes[1] = "high"
     t_many, box_many = make_mock_climate_fan_mode_transport(initial_fan_mode="low", fan_modes=too_many_modes)
     async with httpx.AsyncClient(transport=t_many) as hc:
-        svc = HomeAssistantClimateActuationService(
-            readonly_client=HomeAssistantClient(http_client=hc), http_client=hc
-        )
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
         res_many = await svc.dispatch_fan_mode_actuation(
             target_entity_id=TEST_CLIMATE_A,
             target_fan_mode="high",
@@ -1637,9 +1631,7 @@ async def test_oversized_metadata_rejected_and_already_satisfied_timeout_within_
         fan_modes=["low", "high", "x" * 65],
     )
     async with httpx.AsyncClient(transport=t_long_cur) as hc:
-        svc = HomeAssistantClimateActuationService(
-            readonly_client=HomeAssistantClient(http_client=hc), http_client=hc
-        )
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
         res_cur = await svc.dispatch_fan_mode_actuation(
             target_entity_id=TEST_CLIMATE_A,
             target_fan_mode="high",

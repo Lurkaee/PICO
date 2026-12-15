@@ -1619,7 +1619,8 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
     Consequential action: Requires explicit human operator approval bound to SHA-256 digest.
     Risk Tier: HIGH.
     Retries: Strictly 0.
-    Target: Strictly an exact entity ID in HOME_ASSISTANT_CLIMATE_ALLOWLIST and HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST.
+    Target: Strictly an exact entity ID in HOME_ASSISTANT_CLIMATE_ALLOWLIST and
+    HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST.
     """
 
     metadata = CapabilityMetadata(

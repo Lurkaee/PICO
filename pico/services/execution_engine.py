@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 from sqlalchemy.orm import Session
 
-from pico.capabilities.base import BaseCapability, ExecutionContext
+from pico.capabilities.base import BaseCapability, ExecutionContext, VerificationResult
 from pico.capabilities.registry import CapabilityRegistry, registry as default_registry
 from pico.core.config import settings
 from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError

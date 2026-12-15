@@ -2484,7 +2484,10 @@ class HomeAssistantClimateActuationService:
                     "target_fan_mode": valid_mode,
                     "http_status": None,
                     "dispatch_status": "blocked_precondition",
-                    "reason": f"Target entity '{valid_entity_id}' is no longer in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST.",
+                    "reason": (
+                        f"Target entity '{valid_entity_id}' is no longer in "
+                        "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+                    ),
                     "reported_fan_mode": None,
                     "fan_modes": [],
                     "supported_features": None,
@@ -2816,11 +2819,21 @@ class HomeAssistantClimateActuationService:
             if poll_interval is not None
             else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
         )
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ValidationError(
                 f"Invalid verification max_timeout ({timeout!r}): must be a finite number > 0."
             )
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or interval <= 0:
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or interval <= 0
+        ):
             raise ValidationError(
                 f"Invalid verification poll_interval ({interval!r}): must be a finite number > 0."
             )

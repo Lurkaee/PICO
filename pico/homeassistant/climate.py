@@ -891,7 +891,8 @@ def validate_climate_fan_mode_allowlist(
 
     if not isinstance(parsed, dict) or not parsed:
         raise ValidationError(
-            "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST must be a non-empty JSON object mapping entity IDs to mode lists."
+            "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST must be a non-empty JSON object "
+            "mapping entity IDs to mode lists."
         )
 
     if allowlist is None:
