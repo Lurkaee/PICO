@@ -182,21 +182,14 @@ def check_etw_provider_available(provider_name: str) -> tuple[bool, str | None]:
 
 
 def _build_owner_etw_commands() -> list[str]:
-    """Return the validated Administrator PowerShell ETW + benchmark commands."""
+    """Return the validated Administrator PowerShell atomic ETW + benchmark command."""
     return [
-        "New-Item -ItemType Directory -Path C:\\Temp\\pico-step-b-audit -Force | Out-Null",
-        'logman create trace pico_step_b_etw -ow -o C:\\Temp\\pico-step-b-audit\\pico_step_b.etl -p "Microsoft-Windows-Kernel-File" 0x1290 -nb 16 16 -bs 1024 -ets',
-        'logman update trace pico_step_b_etw -p "Microsoft-Windows-DNS-Client" 0xffffffffffffffff -ets',
-        'logman update trace pico_step_b_etw -p "Microsoft-Windows-TCPIP" 0xffffffffffffffff -ets',
         (
-            "python tools/bench/voice_bench.py "
-            "--manifest-path <LOCAL_MANIFEST_JSON> "
-            "--option-b-corpus-dir <LOCAL_CORPUS_DIR> "
-            "--output-json <LOCAL_OUTPUT_DIR>\\voice_bench_results.json "
-            "--output-md <LOCAL_OUTPUT_DIR>\\voice_bench_results.md"
+            "powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/run_step_b_etw_audit.ps1 "
+            "-ManifestPath <LOCAL_MANIFEST_JSON> "
+            "-OptionBCorpusDir <LOCAL_CORPUS_DIR> "
+            "-OutputDir <LOCAL_OUTPUT_DIR>"
         ),
-        "logman stop pico_step_b_etw -ets",
-        "tracerpt C:\\Temp\\pico-step-b-audit\\pico_step_b.etl -o C:\\Temp\\pico-step-b-audit\\pico_step_b_events.xml -of XML",
     ]
 
 

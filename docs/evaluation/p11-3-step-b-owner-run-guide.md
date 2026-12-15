@@ -28,35 +28,41 @@ Create a local staged manifest (`<LOCAL_MANIFEST_JSON>`, kept outside Git) copie
 
 ## 3. Start Ollama Manually & Confirm Single-Model `qwen3.5:2b` Residency (`GATE-VOICE-04`)
 
+Ollama defaults to unloading idle models after 5 minutes, and setting `$env:OLLAMA_KEEP_ALIVE` in a client shell does **not** alter an already-running daemon's environment. Follow the case matching your host:
+
 1. Check whether Ollama is already running and whether any other models (such as an embedding model) are currently resident:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:11434/api/ps | ConvertTo-Json -Depth 4
    ```
-   If the daemon is unreachable, start `ollama serve` in a terminal with an explicit keep-alive (`$env:OLLAMA_KEEP_ALIVE = "30m"`; Ollama defaults to unloading idle models after 5 minutes).
-   If any other model is resident, unload it first (`ollama stop <other_model>`) to preserve single-model residency.
-2. Check whether the `qwen3.5:2b` artifact is already installed locally:
+   - **If any other model is resident**, unload it first (`ollama stop <other_model>`) to preserve single-model residency.
+2. Check whether `qwen3.5:2b` is already installed locally:
    ```powershell
    ollama list
    ```
-3. **If `qwen3.5:2b` is missing, stop and obtain explicit owner authorization before downloading.** Do not pull models automatically.
-4. If `qwen3.5:2b` is already installed, open a **separate foreground terminal**, set keep-alive long enough for the benchmark, and run:
-   ```powershell
-   $env:OLLAMA_KEEP_ALIVE = "30m"
-   ollama run qwen3.5:2b
-   ```
-5. **Keep that interactive session alive** during the qualification benchmark, then unload the model afterward (`ollama stop qwen3.5:2b`).
-6. Confirm genuine single-model GPU residency (`qwen3.5:2b` only, `size_vram > 0`, and non-empty `digest`) via `/api/ps`:
+   - **If `qwen3.5:2b` is missing, stop and obtain explicit owner authorization before downloading.** Do not pull models automatically.
+3. Load `qwen3.5:2b` with explicit keep-alive:
+   - **Case A — Daemon NOT running:** Set `$env:OLLAMA_KEEP_ALIVE = "30m"` in the **server terminal** before running `ollama serve`, then load `qwen3.5:2b` via API or `ollama run qwen3.5:2b --keepalive 30m`.
+   - **Case B — Daemon ALREADY running:** Preload/pin the already-installed `qwen3.5:2b` via Ollama's documented `/api/generate` `keep_alive` parameter (or `ollama run qwen3.5:2b --keepalive 30m` in a separate foreground terminal):
+     ```powershell
+     Invoke-RestMethod -Method Post -Uri http://127.0.0.1:11434/api/generate -ContentType "application/json" -Body '{"model":"qwen3.5:2b","prompt":"","keep_alive":"30m"}'
+     ```
+4. Confirm genuine single-model GPU residency (`qwen3.5:2b` only, `size_vram > 0`, and non-empty `digest`) via `/api/ps`:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:11434/api/ps | ConvertTo-Json -Depth 4
    ```
+5. After the qualification benchmark finishes, unload the model (`ollama stop qwen3.5:2b`).
 
 ---
 
-## 4. Verify Benchmark Runtime Artifacts & Run Read-Only Preflight
+## 4. Verify Whisper Shim Prerequisites & Run Read-Only Preflight
 
-In addition to `<LOCAL_CORPUS_DIR>`, `tools/bench/voice_bench.py` requires the staged Whisper artifacts and baseline corpus (`--model` `ggml-base.en-q8_0.bin`, `--runtime-dir` containing `pico_whisper_shim.dll` and `whisper.dll` in `%LOCALAPPDATA%\PICO\runtime\bin` by default, and `--corpus-dir` containing baseline WAVs in `%LOCALAPPDATA%\PICO\corpus` by default; see `tools/packaging/stage_windows_bundle.py`). If `--corpus-dir` is empty, `voice_bench.py` exits before writing reports.
+Before running `tools/bench/voice_bench.py`, confirm all three local runtime/corpus prerequisites are staged (missing any of these is a **blocker**—`voice_bench.py` will fail or exit before writing reports):
 
-Run the read-only preflight check, passing your local manifest and corpus directory explicitly:
+- **Whisper Native Shim & DLLs (`--runtime-dir`)**: Built and staged into `%LOCALAPPDATA%\PICO\runtime\bin\` (`ggml-base.dll`, `ggml-cpu.dll`, `ggml.dll`, `whisper.dll`, `pico_whisper_shim.dll`) following [tools/whisper_shim/README.md](../../tools/whisper_shim/README.md) (`.\tools\whisper_shim\build_shim.ps1`).
+- **Whisper Model Weights (`--model`)**: `%LOCALAPPDATA%\PICO\models\whisper\ggml-base.en-q8_0.bin`.
+- **Baseline Qualification WAV Corpus (`--corpus-dir`)**: `%LOCALAPPDATA%\PICO\corpus` (must remain **separate** from your Option B human speech directory `--option-b-corpus-dir`).
+
+Run the read-only preflight check, passing your local manifest and Option B corpus directory explicitly:
 
 ```powershell
 python tools/bench/p11_3_step_b_preflight.py `
@@ -69,49 +75,26 @@ Verify `GATE-VOICE-02`, `GATE-VOICE-04`, and `GATE-VOICE-05` report `READY_TO_RU
 
 ---
 
-## 5. Open Administrator PowerShell & Run Concurrent Benchmark + ETW Audits
+## 5. Open Administrator PowerShell & Run Atomic ETW + Benchmark Script
 
-Right-click **PowerShell** -> **Run as Administrator**, navigate to your PICO checkout, and run the validated ETW trace alongside `voice_bench.py` using the canonical audit directory `C:\Temp\pico-step-b-audit` (checking `$LASTEXITCODE` after every native command so incomplete traces are rejected immediately):
+Right-click **PowerShell** -> **Run as Administrator**, navigate to your PICO checkout, and invoke the atomic audit script `tools/bench/run_step_b_etw_audit.ps1`:
 
 ```powershell
-$ErrorActionPreference = "Stop"
-
-# 1. Ensure the canonical local audit directory exists outside Git
-New-Item -ItemType Directory -Path C:\Temp\pico-step-b-audit -Force | Out-Null
-
-# 2. Start ETW traces using verified Windows providers:
-#    - Microsoft-Windows-Kernel-File {EDD08927-9CC4-4E65-B970-C2560FB5C289} (0x1290 = FILENAME | CREATE | WRITE | CREATE_NEW_FILE)
-#    - Microsoft-Windows-DNS-Client  {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
-#    - Microsoft-Windows-TCPIP       {2F07E2EE-15DB-40F1-90EF-9D7BA282188A}
-logman create trace pico_step_b_etw -ow -o C:\Temp\pico-step-b-audit\pico_step_b.etl -p "Microsoft-Windows-Kernel-File" 0x1290 -nb 16 16 -bs 1024 -ets
-if ($LASTEXITCODE -ne 0) { throw "Failed creating ETW trace (exit $LASTEXITCODE)" }
-logman update trace pico_step_b_etw -p "Microsoft-Windows-DNS-Client" 0xffffffffffffffff -ets
-if ($LASTEXITCODE -ne 0) { logman stop pico_step_b_etw -ets; throw "Failed enabling DNS-Client ETW provider (exit $LASTEXITCODE)" }
-logman update trace pico_step_b_etw -p "Microsoft-Windows-TCPIP" 0xffffffffffffffff -ets
-if ($LASTEXITCODE -ne 0) { logman stop pico_step_b_etw -ets; throw "Failed enabling TCPIP ETW provider (exit $LASTEXITCODE)" }
-
-# 3. Execute the Option B + concurrent hardware benchmark with explicit local paths
-python tools/bench/voice_bench.py `
-  --manifest-path <LOCAL_MANIFEST_JSON> `
-  --option-b-corpus-dir <LOCAL_CORPUS_DIR> `
-  --output-json <LOCAL_OUTPUT_DIR>\voice_bench_results.json `
-  --output-md <LOCAL_OUTPUT_DIR>\voice_bench_results.md
-if ($LASTEXITCODE -ne 0) { logman stop pico_step_b_etw -ets; throw "voice_bench.py failed (exit $LASTEXITCODE)" }
-
-# 4. Stop ETW trace and export XML for inspection
-logman stop pico_step_b_etw -ets
-if ($LASTEXITCODE -ne 0) { throw "Failed stopping ETW trace (exit $LASTEXITCODE)" }
-tracerpt C:\Temp\pico-step-b-audit\pico_step_b.etl -o C:\Temp\pico-step-b-audit\pico_step_b_events.xml -of XML
-if ($LASTEXITCODE -ne 0) { throw "tracerpt export failed (exit $LASTEXITCODE)" }
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/run_step_b_etw_audit.ps1 `
+  -ManifestPath <LOCAL_MANIFEST_JSON> `
+  -OptionBCorpusDir <LOCAL_CORPUS_DIR> `
+  -OutputDir <LOCAL_OUTPUT_DIR>
 ```
 
-*(Keep benchmark outputs in `<LOCAL_OUTPUT_DIR>` outside the Git repository by default. Verify `GATE-VOICE-05` thresholds: Peak Working Set `< 450 MiB` and Minimum Available System RAM `> 1536 MiB`, preserving the historical `2026-11-18` `863.1 MB` failure in the ledger.)*
+`run_step_b_etw_audit.ps1` creates a fresh, uniquely named subdirectory under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>`, enables `Microsoft-Windows-Kernel-File` (`0x1290`), `Microsoft-Windows-DNS-Client`, and `Microsoft-Windows-TCPIP`, executes `voice_bench.py`, stops the trace safely in `finally` on any error, and exports XML via `tracerpt` **only** when every preceding step succeeds.
+
+*(Do **not** inspect or accept zero-event evidence if provider setup, `voice_bench.py`, `logman stop`, or `tracerpt` fails. Keep benchmark outputs in `<LOCAL_OUTPUT_DIR>` outside Git. Verify `GATE-VOICE-05` thresholds: Peak Working Set `< 450 MiB` and Minimum Available System RAM `> 1536 MiB`, preserving the historical `2026-11-18` `863.1 MB` failure.)*
 
 ---
 
 ## 6. Collect Evidence & Keep Private Artifacts Out of Git
 
-- Inspect `C:\Temp\pico-step-b-audit\pico_step_b_events.xml` for the benchmark/Whisper PID tree:
+- Inspect the run-specific `pico_step_b_events.xml` under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>\` for the benchmark/Whisper PID tree:
   - **`GATE-VOICE-06`**: Confirm **0** new raw-audio disk writes by the benchmark or Whisper runtime.
   - **`GATE-VOICE-07`**: Loopback HTTP polling from `voice_bench.py` to `127.0.0.1:11434` (`/api/ps` residency checks) is expected and permitted; confirm **0** non-loopback/external TCP or UDP connection attempts and **0** DNS queries across the benchmark and Whisper process tree.
 - After reviewing `<LOCAL_OUTPUT_DIR>\voice_bench_results.md`, copy only sanitized qualification results, timestamps, digests, and gate outcomes into `docs/evaluation/voice-qualification-results.md` and `docs/evaluation/p11-3-stage2-step-b-qualification.md`.

@@ -353,26 +353,161 @@ def test_gate_05_blocks_when_gate_04_resident_but_digest_missing(monkeypatch: py
 def test_etw_commands_and_owner_guide_consistency() -> None:
     cmds = preflight._build_owner_etw_commands()
     joined = "\n".join(cmds)
-    assert r"New-Item -ItemType Directory -Path C:\Temp\pico-step-b-audit" in joined
-    assert r"C:\Temp\pico-step-b-audit\pico_step_b.etl" in joined
-    assert r"C:\Temp\pico-step-b-audit\pico_step_b_events.xml" in joined
-    assert "--manifest-path <LOCAL_MANIFEST_JSON>" in joined
-    assert "--output-json <LOCAL_OUTPUT_DIR>\\voice_bench_results.json" in joined
-    assert "--output-md <LOCAL_OUTPUT_DIR>\\voice_bench_results.md" in joined
+    assert "tools/bench/run_step_b_etw_audit.ps1" in joined
+    assert "-ManifestPath <LOCAL_MANIFEST_JSON>" in joined
+    assert "-OptionBCorpusDir <LOCAL_CORPUS_DIR>" in joined
+    assert "-OutputDir <LOCAL_OUTPUT_DIR>" in joined
 
     guide_path = preflight.REPO_ROOT / "docs" / "evaluation" / "p11-3-step-b-owner-run-guide.md"
     guide_text = guide_path.read_text(encoding="utf-8")
-    assert r"C:\Temp\pico-step-b-audit\pico_step_b.etl" in guide_text
-    assert r"C:\Temp\pico-step-b-audit\pico_step_b_events.xml" in guide_text
+    assert "tools/bench/run_step_b_etw_audit.ps1" in guide_text
+    assert r"C:\Temp\pico-step-b-audit" in guide_text
     assert "pico_step_b-audit" not in guide_text
+    assert "stage_windows_bundle.py" not in guide_text
+    assert "tools/whisper_shim/README.md" in guide_text
+    assert r"%LOCALAPPDATA%\PICO\models\whisper\ggml-base.en-q8_0.bin" in guide_text
     assert "ollama list" in guide_text
-    assert "ollama run qwen3.5:2b" in guide_text
-    assert "--manifest <LOCAL_MANIFEST_JSON>" in guide_text
-    assert "--manifest-path <LOCAL_MANIFEST_JSON>" in guide_text
-    assert "OLLAMA_KEEP_ALIVE" in guide_text
+    assert "/api/generate" in guide_text
+    assert "keep_alive" in guide_text
     assert "ollama stop" in guide_text
-    assert "LASTEXITCODE" in guide_text
+    assert "--manifest <LOCAL_MANIFEST_JSON>" in guide_text
     assert "127.0.0.1:11434" in guide_text
+
+
+def test_run_step_b_etw_audit_ps1_aborts_and_stops_trace_on_provider_failure(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    script_path = preflight.REPO_ROOT / "tools" / "bench" / "run_step_b_etw_audit.ps1"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    call_log = tmp_path / "calls.log"
+    audit_root = tmp_path / "audit_root"
+    out_dir = tmp_path / "out"
+
+    (bin_dir / "logman.cmd").write_text(
+        "@echo off\n"
+        f"echo logman %*>> \"{call_log}\"\n"
+        "echo %* | findstr /C:\"Microsoft-Windows-DNS-Client\" >nul\n"
+        "if not errorlevel 1 exit /b 5\n"
+        "exit /b 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "tracerpt.cmd").write_text(
+        "@echo off\n"
+        f"echo tracerpt %*>> \"{call_log}\"\n"
+        "exit /b 0\n",
+        encoding="utf-8",
+    )
+    fake_py = bin_dir / "fake_python.cmd"
+    fake_py.write_text(
+        "@echo off\n"
+        f"echo python %*>> \"{call_log}\"\n"
+        "exit /b 0\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir};{env.get('PATH', '')}"
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+            "-ManifestPath",
+            str(tmp_path / "m.json"),
+            "-OptionBCorpusDir",
+            str(tmp_path / "corpus"),
+            "-OutputDir",
+            str(out_dir),
+            "-AuditRoot",
+            str(audit_root),
+            "-PythonExe",
+            str(fake_py),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    log_text = call_log.read_text(encoding="utf-8")
+    assert "logman create trace pico_step_b_etw" in log_text
+    assert "logman stop pico_step_b_etw -ets" in log_text
+    assert "voice_bench.py" not in log_text
+    assert "tracerpt" not in log_text
+    assert not list(audit_root.rglob("*.xml"))
+
+
+def test_run_step_b_etw_audit_ps1_creates_unique_run_dir_and_exports_on_success(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    script_path = preflight.REPO_ROOT / "tools" / "bench" / "run_step_b_etw_audit.ps1"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    call_log = tmp_path / "calls.log"
+    audit_root = tmp_path / "audit_root"
+    out_dir = tmp_path / "out"
+
+    (bin_dir / "logman.cmd").write_text(
+        "@echo off\n"
+        f"echo logman %*>> \"{call_log}\"\n"
+        "exit /b 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "tracerpt.cmd").write_text(
+        "@echo off\n"
+        f"echo tracerpt %*>> \"{call_log}\"\n"
+        "exit /b 0\n",
+        encoding="utf-8",
+    )
+    fake_py = bin_dir / "fake_python.cmd"
+    fake_py.write_text(
+        "@echo off\n"
+        f"echo python %*>> \"{call_log}\"\n"
+        "exit /b 0\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir};{env.get('PATH', '')}"
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+            "-ManifestPath",
+            str(tmp_path / "m.json"),
+            "-OptionBCorpusDir",
+            str(tmp_path / "corpus"),
+            "-OutputDir",
+            str(out_dir),
+            "-AuditRoot",
+            str(audit_root),
+            "-PythonExe",
+            str(fake_py),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    log_text = call_log.read_text(encoding="utf-8")
+    assert "--manifest-path" in log_text
+    assert "--option-b-corpus-dir" in log_text
+    assert "--output-json" in log_text
+    assert "--output-md" in log_text
+    assert "tracerpt" in log_text
+    run_dirs = [p for p in audit_root.iterdir() if p.is_dir() and p.name.startswith("run_")]
+    assert len(run_dirs) == 1
 
 
 def test_gate_02_overflow_duration_handled_as_blocked(tmp_path: Path) -> None:
