@@ -2239,7 +2239,7 @@ async def test_invalidation_winner_prevents_subsequent_claim_and_dispatch(
             assert claimed is None
 
         with SessionLocalTest() as s3:
-            with pytest.raises(AuthorizationError):
+            with pytest.raises(ValidationError, match="status 'failed'"):
                 await ToolExecutionEngine(s3, registry).execute(exec_id, caller_permissions={"homeassistant:actuate"})
 
         assert len(box_mock["mutation_calls"]) == 0
