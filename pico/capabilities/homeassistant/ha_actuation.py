@@ -1339,6 +1339,7 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
                 execution_id=context.execution_id,
                 expected_current_hvac_mode=expected_current_hvac_mode,
                 expected_hvac_modes=expected_hvac_modes,
+                execution_deadline=context.deadline_monotonic,
             )
         except Exception as exc:
             return ExecutionResult(

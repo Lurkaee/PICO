@@ -1930,6 +1930,7 @@ class HomeAssistantClimateActuationService:
         expected_current_hvac_mode: str | None = None,
         expected_hvac_modes: list[str] | None = None,
         skip_if_already_in_state: bool = True,
+        execution_deadline: float | None = None,
     ) -> dict[str, Any]:
         """Dispatch at most one authenticated mutation request to Home Assistant climate.set_hvac_mode.
 
@@ -1945,12 +1946,48 @@ class HomeAssistantClimateActuationService:
             target_hvac_mode=target_hvac_mode,
         )
 
+        min_settle = 0.05
         # Fresh pre-dispatch authoritative feasibility inspection
         try:
-            plan = await self._climate_service.assess_mode_feasibility(
-                target_entity_id=valid_entity_id,
-                target_hvac_mode=valid_mode,
-            )
+            if execution_deadline is not None:
+                remaining_preflight = execution_deadline - asyncio.get_running_loop().time()
+                if remaining_preflight <= min_settle:
+                    return {
+                        "dispatched": False,
+                        "service": "climate.set_hvac_mode",
+                        "entity_id": valid_entity_id,
+                        "target_hvac_mode": valid_mode,
+                        "http_status": None,
+                        "dispatch_status": "blocked_precondition",
+                        "reason": "Insufficient remaining execution budget before preflight inspection.",
+                        "reported_hvac_mode": None,
+                        "hvac_modes": [],
+                    }
+                plan = await asyncio.wait_for(
+                    self._climate_service.assess_mode_feasibility(
+                        target_entity_id=valid_entity_id,
+                        target_hvac_mode=valid_mode,
+                    ),
+                    timeout=remaining_preflight,
+                )
+            else:
+                plan = await self._climate_service.assess_mode_feasibility(
+                    target_entity_id=valid_entity_id,
+                    target_hvac_mode=valid_mode,
+                )
+        except asyncio.TimeoutError:
+            logger.warning("Pre-dispatch mode feasibility check timed out for '%s'", valid_entity_id)
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "blocked_precondition",
+                "reason": f"Pre-dispatch mode feasibility assessment timed out for '{valid_entity_id}' before dispatch.",
+                "reported_hvac_mode": None,
+                "hvac_modes": [],
+            }
         except Exception as exc:
             logger.warning("Pre-dispatch check failed for climate mode entity '%s': %s", valid_entity_id, exc)
             return {
@@ -2007,7 +2044,7 @@ class HomeAssistantClimateActuationService:
                 "hvac_modes": plan.hvac_modes,
             }
 
-        if expected_hvac_modes is not None and plan.hvac_modes != expected_hvac_modes:
+        if expected_hvac_modes is not None and set(plan.hvac_modes) != set(expected_hvac_modes):
             reason = (
                 f"Stale metadata detected before dispatch for '{valid_entity_id}': "
                 f"advertised hvac_modes changed from {expected_hvac_modes} to {plan.hvac_modes}."
@@ -2043,7 +2080,32 @@ class HomeAssistantClimateActuationService:
                 "hvac_modes": plan.hvac_modes,
             }
 
+        if execution_deadline is not None:
+            remaining_post = execution_deadline - asyncio.get_running_loop().time()
+            settle_margin = min(0.5, max(min_settle, remaining_post * 0.15))
+            max_post_budget = remaining_post - settle_margin
+            if max_post_budget <= 0.01:
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_hvac_mode",
+                    "entity_id": valid_entity_id,
+                    "target_hvac_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": "Insufficient remaining execution budget for dispatch.",
+                    "reported_hvac_mode": plan.current_hvac_mode,
+                    "hvac_modes": plan.hvac_modes,
+                }
+            post_timeout = min(self._timeout, max_post_budget)
+        else:
+            post_timeout = self._timeout
+
+        # Atomic replay check-and-add with no intervening await before POST
         if execution_id:
+            if execution_id in self._dispatched_executions:
+                raise AuthorizationError(
+                    f"Execution '{execution_id}' has already been dispatched. Replay is strictly prohibited."
+                )
             self._dispatched_executions.add(execution_id)
 
         url = f"{self._base_url}/api/services/climate/set_hvac_mode"
@@ -2053,13 +2115,23 @@ class HomeAssistantClimateActuationService:
             "hvac_mode": valid_mode,
         }
 
-        client = await self._get_http_client()
+        owns_client = self._http_client is None
+        client = (
+            self._http_client
+            if self._http_client is not None
+            else httpx.AsyncClient(timeout=post_timeout, follow_redirects=False)
+        )
         try:
-            resp = await client.post(url, headers=headers, json=payload, timeout=self._timeout)
+            resp = await asyncio.wait_for(
+                client.post(url, headers=headers, json=payload, timeout=post_timeout),
+                timeout=post_timeout,
+            )
             if resp.status_code in (401, 403):
                 raise AuthorizationError("Home Assistant rejected climate mode actuation credentials (401/403).")
-            if resp.status_code >= 400:
-                raise ConnectionError(f"Home Assistant returned HTTP error on service dispatch: {resp.status_code}")
+            if not (200 <= resp.status_code < 300):
+                raise ConnectionError(
+                    f"Home Assistant returned unexpected HTTP status on service dispatch: {resp.status_code}"
+                )
 
             return {
                 "dispatched": True,
@@ -2071,10 +2143,10 @@ class HomeAssistantClimateActuationService:
                 "reported_hvac_mode": plan.current_hvac_mode,
                 "hvac_modes": plan.hvac_modes,
             }
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, asyncio.TimeoutError):
             logger.warning(
                 "Climate mode actuation dispatch timed out after %ss for %s",
-                self._timeout,
+                post_timeout,
                 valid_entity_id,
             )
             return {
@@ -2090,6 +2162,9 @@ class HomeAssistantClimateActuationService:
         except httpx.RequestError as exc:
             logger.error("Climate mode actuation dispatch failed: %s", type(exc).__name__)
             raise ConnectionError(f"Climate mode actuation dispatch failed: {type(exc).__name__}")
+        finally:
+            if owns_client:
+                await client.aclose()
 
     async def verify_mode_state(
         self,
@@ -2114,14 +2189,25 @@ class HomeAssistantClimateActuationService:
             else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
         )
 
-        start_time = asyncio.get_event_loop().time()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         last_mode: Any = "unknown"
         attempts = 0
 
         while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+
             attempts += 1
             try:
-                raw = await self._readonly_client.get_state(valid_entity_id)
+                raw = await asyncio.wait_for(
+                    self._readonly_client.get_state(valid_entity_id),
+                    timeout=remaining,
+                )
+                if loop.time() > deadline:
+                    last_mode = "deadline_exceeded"
+                    break
                 if not isinstance(raw, dict):
                     last_mode = "invalid_response"
                 elif raw.get("entity_id") != valid_entity_id:
@@ -2153,14 +2239,17 @@ class HomeAssistantClimateActuationService:
                                     )
                             except ValidationError as exc:
                                 last_mode = f"metadata_invalid:{exc}"
+            except asyncio.TimeoutError:
+                last_mode = "verification_timeout"
+                break
             except Exception as exc:
                 last_mode = f"read_error:{type(exc).__name__}"
 
-            elapsed = asyncio.get_event_loop().time() - start_time
-            if elapsed >= timeout:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 break
 
-            await asyncio.sleep(min(interval, max(0.05, timeout - elapsed)))
+            await asyncio.sleep(min(interval, remaining))
 
         return VerificationResult(
             passed=False,

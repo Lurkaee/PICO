@@ -11,6 +11,11 @@ from pico.schemas.workflow import StepDefinition, WorkflowCreate
 MAX_STEPS_LIMIT = 50
 MAX_GRAPH_DEPTH_LIMIT = 20
 MAX_INPUT_TEMPLATE_BYTES = 65536
+DEDICATED_ONLY_WORKFLOW_EXCLUDED_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        "homeassistant.allowlisted_climate_mode_actuate",
+    }
+)
 
 
 def extract_output_references(obj: Any) -> list[tuple[str, str]]:
@@ -137,6 +142,11 @@ def validate_workflow_graph(
     # 5. Capability Resolution & Input Verification
     for step in steps:
         cap_id = step.capability_id.strip()
+        if cap_id in DEDICATED_ONLY_WORKFLOW_EXCLUDED_CAPABILITIES:
+            raise ValidationError(
+                f"Step '{step.step_key}' references dedicated-only capability '{cap_id}', "
+                "which is excluded from workflow execution and must be invoked via its dedicated proposal API."
+            )
         if not reg.has(cap_id):
             raise ValidationError(
                 f"Step '{step.step_key}' references unknown or unregistered capability '{cap_id}'."
