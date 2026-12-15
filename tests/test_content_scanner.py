@@ -621,6 +621,15 @@ def test_oversized_content_returns_indeterminate_and_never_public() -> None:
         ("in_mobile", "Call +91 98765 43210"),
         ("oversized", "clean text " * 100_000),
     ],
+    ids=[
+        "example_substr_token",
+        "sample_substr_token",
+        "redacted_substr_token",
+        "in_aadhaar",
+        "in_pan",
+        "in_mobile",
+        "oversized-content",
+    ],
 )
 async def test_cloud_provider_blocks_all_hardened_cases_without_leaking_raw_values(
     label: str,
