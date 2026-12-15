@@ -5,8 +5,10 @@ from typing import Any
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
+from pico.models.event_ledger import LedgerEvent
 from pico.models.tool_execution import ToolExecution
 from pico.repositories.base import BaseRepository
+from pico.repositories.event_ledger_repo import redact_payload
 
 
 def utc_now() -> datetime:
@@ -180,6 +182,115 @@ class ToolExecutionRepository(BaseRepository[ToolExecution]):
         self.db.expire_all()
         item = self.get_by_id(execution_id)
         return item
+
+    def invalidate_queued_approval_atomically(
+        self,
+        *,
+        execution_id: str,
+        expected_digest: str,
+        expected_approval_digest: str | None,
+        reason: str,
+        correlation_id: str | None = None,
+        task_id: str | None = None,
+        capability_id: str | None = None,
+        capability_version: str | None = None,
+        data_classification: str = "INTERNAL",
+        metadata_json: dict[str, Any] | None = None,
+        ledger_payload: dict[str, Any] | None = None,
+        is_consequential: bool = True,
+        expected_statuses: tuple[str, ...] = ("queued", "retry_scheduled"),
+    ) -> ToolExecution | None:
+        """Conditionally invalidate a queued approval and record authorization_denied in one transaction.
+
+        Returns the updated ToolExecution if the conditional transition succeeded, or None if a
+        competing execution already claimed/transitioned the row. Rolls back both state and
+        ledger changes on any error.
+        """
+        now = utc_now()
+        updated_metadata = dict(metadata_json or {})
+        updated_metadata["approval_invalidated"] = True
+        updated_metadata["approval_invalidated_at"] = now.isoformat()
+        updated_metadata["approval_invalidation_reason"] = reason
+
+        stmt = (
+            update(ToolExecution)
+            .where(
+                ToolExecution.id == execution_id,
+                ToolExecution.status.in_(expected_statuses),
+                ToolExecution.input_digest == expected_digest,
+            )
+        )
+        if expected_approval_digest is not None:
+            stmt = stmt.where(ToolExecution.approval_input_digest == expected_approval_digest)
+        if is_consequential:
+            stmt = stmt.where(
+                or_(
+                    ToolExecution.metadata_json.is_(None),
+                    ~ToolExecution.metadata_json.contains("dispatch_consumed"),
+                )
+            )
+        stmt = stmt.values(
+            status="failed",
+            error_message=reason,
+            completed_at=now,
+            updated_at=now,
+            metadata_json=updated_metadata,
+        )
+
+        try:
+            result = self.db.execute(stmt)
+            if result.rowcount == 1:
+                safe_payload = redact_payload(ledger_payload) if ledger_payload else None
+                event = LedgerEvent(
+                    id=f"evt_{uuid.uuid4().hex[:12]}",
+                    execution_id=execution_id,
+                    task_id=task_id,
+                    correlation_id=correlation_id,
+                    event_type="authorization_denied",
+                    capability_id=capability_id,
+                    capability_version=capability_version,
+                    payload_json=safe_payload,
+                    data_classification=data_classification,
+                    occurred_at=now,
+                    created_at=now,
+                )
+                self.db.add(event)
+                self.db.flush()
+                self.db.commit()
+                self.db.expire_all()
+                return self.get_by_id(execution_id)
+
+            self.db.rollback()
+            audit_payload = redact_payload(
+                {
+                    "reason": (
+                        f"Policy rejection did not invalidate execution '{execution_id}' "
+                        "because it was already claimed or transitioned."
+                    ),
+                    "policy_reason": reason,
+                    "approval_invalidated": False,
+                }
+            )
+            audit_event = LedgerEvent(
+                id=f"evt_{uuid.uuid4().hex[:12]}",
+                execution_id=execution_id,
+                task_id=task_id,
+                correlation_id=correlation_id,
+                event_type="authorization_denied",
+                capability_id=capability_id,
+                capability_version=capability_version,
+                payload_json=audit_payload,
+                data_classification=data_classification,
+                occurred_at=now,
+                created_at=now,
+            )
+            self.db.add(audit_event)
+            self.db.flush()
+            self.db.commit()
+            return None
+        except Exception:
+            self.db.rollback()
+            raise
 
     def record_approval(
         self,

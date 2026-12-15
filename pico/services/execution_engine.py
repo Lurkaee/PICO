@@ -551,6 +551,7 @@ class ToolExecutionEngine:
                 except Exception as exc:
                     self._invalidate_approval_for_policy_rejection(
                         execution=execution,
+                        expected_digest=recomputed_digest,
                         reason=f"Approval invalidated: Climate allowlist is invalid or unconfigured at dispatch: {exc}",
                         correlation_id=correlation_id,
                         extra_payload={"target_entity_id": target_entity},
@@ -559,6 +560,7 @@ class ToolExecutionEngine:
                 if target_entity not in current_allowlist:
                     self._invalidate_approval_for_policy_rejection(
                         execution=execution,
+                        expected_digest=recomputed_digest,
                         reason=f"Approval invalidated: Target climate entity '{target_entity}' is not allowlisted at dispatch.",
                         correlation_id=correlation_id,
                         extra_payload={"target_entity_id": target_entity},
@@ -576,6 +578,7 @@ class ToolExecutionEngine:
                 except Exception as exc:
                     self._invalidate_approval_for_policy_rejection(
                         execution=execution,
+                        expected_digest=recomputed_digest,
                         reason=f"Approval invalidated: Climate mode allowlist configuration is invalid at dispatch: {exc}",
                         correlation_id=correlation_id,
                         extra_payload={"target_entity_id": target_entity},
@@ -584,6 +587,7 @@ class ToolExecutionEngine:
                 if permitted_modes is None or target_hvac_mode not in permitted_modes:
                     self._invalidate_approval_for_policy_rejection(
                         execution=execution,
+                        expected_digest=recomputed_digest,
                         reason=(
                             f"Approval invalidated: Target HVAC mode '{target_hvac_mode}' for entity '{target_entity}' "
                             "is no longer permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
@@ -598,6 +602,7 @@ class ToolExecutionEngine:
                 if curr_mode_digest != bound_mode_digest:
                     self._invalidate_approval_for_policy_rejection(
                         execution=execution,
+                        expected_digest=recomputed_digest,
                         reason=(
                             f"Approval invalidated: Climate mode allowlist configuration for entity '{target_entity}' "
                             "was modified after approval was granted."
@@ -1058,33 +1063,28 @@ class ToolExecutionEngine:
         self,
         *,
         execution: ToolExecution,
+        expected_digest: str,
         reason: str,
         correlation_id: str | None,
         extra_payload: dict[str, Any] | None = None,
     ) -> None:
-        """Atomically invalidate a queued approval ticket on execution-boundary policy rejection."""
+        """Atomically invalidate a queued approval ticket and log authorization_denied in one DB transaction."""
         payload: dict[str, Any] = {"reason": reason}
         if extra_payload:
             payload.update(extra_payload)
-        self.ledger_repo.append(
-            event_type="authorization_denied",
+        self.exec_repo.invalidate_queued_approval_atomically(
             execution_id=execution.id,
-            task_id=execution.task_id,
+            expected_digest=expected_digest,
+            expected_approval_digest=execution.approval_input_digest,
+            reason=reason,
             correlation_id=correlation_id,
+            task_id=execution.task_id,
             capability_id=execution.capability_id,
-            payload_json=payload,
+            capability_version=execution.capability_version,
             data_classification=execution.data_classification,
-        )
-        self.exec_repo.update_status(
-            execution.id,
-            status="failed",
-            error_message=reason,
-            metadata_json={
-                **(execution.metadata_json or {}),
-                "approval_invalidated": True,
-                "approval_invalidated_at": utc_now().isoformat(),
-                "approval_invalidation_reason": reason,
-            },
+            metadata_json=execution.metadata_json,
+            ledger_payload=payload,
+            is_consequential=True,
         )
         raise AuthorizationError(reason)
 

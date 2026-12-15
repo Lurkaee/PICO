@@ -1907,3 +1907,339 @@ async def test_execution_deadline_and_dispatch_timeout_race_boundaries(
         with pytest.raises(AuthorizationError, match="already been dispatched"):
             await svc5.dispatch_mode_actuation(TEST_CLIMATE_A, "cool", execution_id="exec_cancel_nodup")
         assert len(cancel_posts) == 1
+
+
+# =====================================================================
+# 9. Transactional Approval Invalidation & Claim-Race Regressions
+# =====================================================================
+
+
+@pytest.mark.anyio
+async def test_atomic_successful_invalidation_persists_state_and_ledger_together(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mode allowlist policy rejection atomically transitions queued execution to failed
+    and logs authorization_denied."""
+    transport, state_box = make_mock_climate_mode_transport(initial_state="heat")
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        act_service = HomeAssistantClimateActuationService(
+            readonly_client=HomeAssistantClient(http_client=http_client),
+            http_client=http_client,
+        )
+        custom_cap = HomeAssistantClimateModeActuationCapability(service=act_service)
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_mode_actuate": custom_cap},
+        )
+        engine = ToolExecutionEngine(db_session, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            ex = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+
+        # Mutate allowlist so target mode is no longer permitted
+        monkeypatch.setattr(
+            settings,
+            "HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST",
+            json.dumps({TEST_CLIMATE_A: ["heat", "off"]}),
+        )
+        with pytest.raises(AuthorizationError, match="no longer permitted"):
+            await engine.execute(ex.id, caller_permissions={"homeassistant:actuate"})
+
+        db_session.expire_all()
+        rec = ToolExecutionRepository(db_session).get_by_id(ex.id)
+        assert rec is not None
+        assert rec.status == "failed"
+        assert rec.completed_at is not None
+        assert rec.error_message is not None
+        assert "no longer permitted" in rec.error_message
+        assert (rec.metadata_json or {}).get("approval_invalidated") is True
+        assert (rec.metadata_json or {}).get("approval_invalidated_at") is not None
+        assert (rec.metadata_json or {}).get("approval_invalidation_reason") == rec.error_message
+
+        events = EventLedgerRepository(db_session).list_events(execution_id=ex.id, event_type="authorization_denied")
+        assert len(events) == 1
+        assert len(state_box["mutation_calls"]) == 0
+
+
+def test_invalidation_transaction_rolls_back_on_ledger_failure(
+    test_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure before commit rolls back both the execution invalidation and the ledger event."""
+    SessionLocalTest = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+    with SessionLocalTest() as session:
+        engine = ToolExecutionEngine(session, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            ex = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        approved = engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+        assert approved.status == "queued"
+        exec_id = approved.id
+        digest = approved.input_digest
+        app_digest = approved.approval_input_digest
+
+    with SessionLocalTest() as fail_session:
+        repo = ToolExecutionRepository(fail_session)
+
+        def fail_flush(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("Simulated ledger flush failure before commit")
+
+        monkeypatch.setattr(fail_session, "flush", fail_flush)
+        with pytest.raises(RuntimeError, match="Simulated ledger flush failure"):
+            repo.invalidate_queued_approval_atomically(
+                execution_id=exec_id,
+                expected_digest=digest,
+                expected_approval_digest=app_digest,
+                reason="Simulated policy rejection",
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                ledger_payload={"reason": "Simulated policy rejection"},
+            )
+
+    with SessionLocalTest() as verify_session:
+        rec = ToolExecutionRepository(verify_session).get_by_id(exec_id)
+        assert rec is not None
+        assert rec.status == "queued"
+        assert rec.completed_at is None
+        assert not (rec.metadata_json or {}).get("approval_invalidated")
+        denied = EventLedgerRepository(verify_session).list_events(
+            execution_id=exec_id, event_type="authorization_denied"
+        )
+        assert len(denied) == 0
+
+
+@pytest.mark.anyio
+async def test_claim_versus_invalidation_race_across_separate_sessions(
+    test_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent claim_for_execution() vs invalidate_queued_approval_atomically() allows at most one winner."""
+    import concurrent.futures
+    import threading
+
+    SessionLocalTest = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+    with SessionLocalTest() as setup_session:
+        engine = ToolExecutionEngine(setup_session, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            ex = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        approved = engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+        exec_id = approved.id
+        digest = approved.input_digest
+        app_digest = approved.approval_input_digest
+        input_snap = dict(approved.input_json)
+
+    race_barrier = threading.Barrier(2)
+
+    def run_claim() -> ToolExecution | None:
+        with SessionLocalTest() as s1:
+            repo1 = ToolExecutionRepository(s1)
+            race_barrier.wait(timeout=5.0)
+            return repo1.claim_for_execution(
+                execution_id=exec_id,
+                expected_digest=digest,
+                expected_input=input_snap,
+                expected_approval_digest=app_digest,
+                is_consequential=True,
+                metadata_json={"dispatch_consumed": True},
+            )
+
+    def run_invalidation() -> ToolExecution | None:
+        with SessionLocalTest() as s2:
+            repo2 = ToolExecutionRepository(s2)
+            race_barrier.wait(timeout=5.0)
+            return repo2.invalidate_queued_approval_atomically(
+                execution_id=exec_id,
+                expected_digest=digest,
+                expected_approval_digest=app_digest,
+                reason="Concurrent policy invalidation",
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                ledger_payload={"reason": "Concurrent policy invalidation"},
+            )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_claim = pool.submit(run_claim)
+        f_inv = pool.submit(run_invalidation)
+        claimed_res = f_claim.result(timeout=10.0)
+        inv_res = f_inv.result(timeout=10.0)
+
+    # Exactly one conditional transition must win
+    assert (claimed_res is not None) ^ (inv_res is not None)
+
+    with SessionLocalTest() as check_session:
+        final_rec = ToolExecutionRepository(check_session).get_by_id(exec_id)
+        assert final_rec is not None
+        if claimed_res is not None:
+            assert final_rec.status == "running"
+            assert not (final_rec.metadata_json or {}).get("approval_invalidated")
+            events = EventLedgerRepository(check_session).list_events(
+                execution_id=exec_id, event_type="authorization_denied"
+            )
+            assert any((e.payload_json or {}).get("approval_invalidated") is False for e in events)
+        else:
+            assert final_rec.status == "failed"
+            assert (final_rec.metadata_json or {}).get("approval_invalidated") is True
+
+    # Even if a claim won before allowlist removal, fresh pre-dispatch mode check still blocks mutation
+    monkeypatch.setattr(
+        settings,
+        "HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST",
+        json.dumps({TEST_CLIMATE_A: ["heat", "off"]}),
+    )
+    t_block, box_block = make_mock_climate_mode_transport(initial_state="heat")
+    async with httpx.AsyncClient(transport=t_block) as hc_block:
+        svc_block = HomeAssistantClimateActuationService(
+            readonly_client=HomeAssistantClient(http_client=hc_block),
+            http_client=hc_block,
+        )
+        with pytest.raises(ValidationError, match="not permitted"):
+            await svc_block.dispatch_mode_actuation(TEST_CLIMATE_A, "cool", execution_id="exec_post_claim_block")
+        assert len(box_block["mutation_calls"]) == 0
+
+
+def test_claim_winner_cannot_be_overwritten_by_invalidation(test_engine: Engine) -> None:
+    """When claim_for_execution wins first, invalidate_queued_approval_atomically cannot overwrite running state."""
+    SessionLocalTest = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+    with SessionLocalTest() as s_setup:
+        engine = ToolExecutionEngine(s_setup, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            ex = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        approved = engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+        exec_id = approved.id
+        digest = approved.input_digest
+        app_digest = approved.approval_input_digest
+        input_snap = dict(approved.input_json)
+
+    with SessionLocalTest() as s1:
+        claimed = ToolExecutionRepository(s1).claim_for_execution(
+            execution_id=exec_id,
+            expected_digest=digest,
+            expected_input=input_snap,
+            expected_approval_digest=app_digest,
+            is_consequential=True,
+            metadata_json={"dispatch_consumed": True},
+        )
+        assert claimed is not None
+        assert claimed.status == "running"
+
+    with SessionLocalTest() as s2:
+        inv_res = ToolExecutionRepository(s2).invalidate_queued_approval_atomically(
+            execution_id=exec_id,
+            expected_digest=digest,
+            expected_approval_digest=app_digest,
+            reason="Late policy invalidation after claim",
+            capability_id="homeassistant.allowlisted_climate_mode_actuate",
+            ledger_payload={"reason": "Late policy invalidation after claim"},
+        )
+        assert inv_res is None
+
+    with SessionLocalTest() as s_check:
+        final_rec = ToolExecutionRepository(s_check).get_by_id(exec_id)
+        assert final_rec is not None
+        assert final_rec.status == "running"
+        assert (final_rec.metadata_json or {}).get("dispatch_consumed") is True
+        assert not (final_rec.metadata_json or {}).get("approval_invalidated")
+        events = EventLedgerRepository(s_check).list_events(execution_id=exec_id, event_type="authorization_denied")
+        assert any((e.payload_json or {}).get("approval_invalidated") is False for e in events)
+
+
+@pytest.mark.anyio
+async def test_invalidation_winner_prevents_subsequent_claim_and_dispatch(
+    test_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When invalidate_queued_approval_atomically wins first, subsequent claim and execute() are blocked."""
+    SessionLocalTest = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+    t_mock, box_mock = make_mock_climate_mode_transport(initial_state="heat")
+    async with httpx.AsyncClient(transport=t_mock) as hc_mock:
+        custom_cap = HomeAssistantClimateModeActuationCapability(
+            service=HomeAssistantClimateActuationService(
+                readonly_client=HomeAssistantClient(http_client=hc_mock),
+                http_client=hc_mock,
+            )
+        )
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_mode_actuate": custom_cap},
+        )
+
+        with SessionLocalTest() as s_setup:
+            engine = ToolExecutionEngine(s_setup, registry)
+            with trusted_climate_mode_snapshot(
+                entity_id=TEST_CLIMATE_A,
+                target_hvac_mode="cool",
+                current_hvac_mode="heat",
+                hvac_modes=["heat", "cool", "off", "fan_only"],
+            ):
+                ex = engine.submit(
+                    capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                    input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                    caller_permissions={"homeassistant:actuate"},
+                )
+            approved = engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+            exec_id = approved.id
+            digest = approved.input_digest
+            app_digest = approved.approval_input_digest
+            input_snap = dict(approved.input_json)
+
+        with SessionLocalTest() as s1:
+            inv_res = ToolExecutionRepository(s1).invalidate_queued_approval_atomically(
+                execution_id=exec_id,
+                expected_digest=digest,
+                expected_approval_digest=app_digest,
+                reason="Policy invalidation won race",
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                ledger_payload={"reason": "Policy invalidation won race"},
+            )
+            assert inv_res is not None
+            assert inv_res.status == "failed"
+            assert (inv_res.metadata_json or {}).get("approval_invalidated") is True
+
+        with SessionLocalTest() as s2:
+            claimed = ToolExecutionRepository(s2).claim_for_execution(
+                execution_id=exec_id,
+                expected_digest=digest,
+                expected_input=input_snap,
+                expected_approval_digest=app_digest,
+                is_consequential=True,
+                metadata_json={"dispatch_consumed": True},
+            )
+            assert claimed is None
+
+        with SessionLocalTest() as s3:
+            with pytest.raises(AuthorizationError):
+                await ToolExecutionEngine(s3, registry).execute(exec_id, caller_permissions={"homeassistant:actuate"})
+
+        assert len(box_mock["mutation_calls"]) == 0
