@@ -1,6 +1,7 @@
 from pico.capabilities.homeassistant.ha_actuation import (
     HomeAssistantClimateActuationCapability,
     HomeAssistantClimateDualSetpointActuationCapability,
+    HomeAssistantClimateModeActuationCapability,
     HomeAssistantSwitchActuationCapability,
     HomeAssistantTestLightActuationCapability,
 )
@@ -28,4 +29,5 @@ __all__ = [
     "HomeAssistantClimateReadinessCapability",
     "HomeAssistantClimateActuationCapability",
     "HomeAssistantClimateDualSetpointActuationCapability",
+    "HomeAssistantClimateModeActuationCapability",
 ]

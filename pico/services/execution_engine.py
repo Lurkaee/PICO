@@ -527,6 +527,119 @@ class ToolExecutionEngine:
                         f"was modified after approval was granted (bound: {bound_origin}:{bound_origin_unit}, current: {curr_origin}:{curr_origin_unit})."
                     )
 
+            elif execution.capability_id == "homeassistant.allowlisted_climate_mode_actuate":
+                from pico.homeassistant.climate import (
+                    compute_climate_mode_allowlist_digest,
+                    validate_climate_allowlist,
+                    validate_climate_mode_allowlist,
+                )
+
+                target_entity = validated_input_snapshot.get("target_entity_id", "")
+                target_hvac_mode = validated_input_snapshot.get("target_hvac_mode", "")
+                bound_mode_digest = validated_input_snapshot.get("expected_mode_allowlist_digest")
+
+                # 1. Re-verify target entity remains in climate allowlist
+                try:
+                    current_allowlist = validate_climate_allowlist()
+                except Exception as exc:
+                    self.ledger_repo.append(
+                        event_type="authorization_denied",
+                        execution_id=execution.id,
+                        task_id=execution.task_id,
+                        correlation_id=correlation_id,
+                        capability_id=execution.capability_id,
+                        payload_json={
+                            "reason": f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})",
+                            "target_entity_id": target_entity,
+                        },
+                        data_classification=execution.data_classification,
+                    )
+                    raise AuthorizationError(
+                        f"Approval invalidated: Climate allowlist is invalid or unconfigured at dispatch: {exc}"
+                    )
+
+                if target_entity not in current_allowlist:
+                    self.ledger_repo.append(
+                        event_type="authorization_denied",
+                        execution_id=execution.id,
+                        task_id=execution.task_id,
+                        correlation_id=correlation_id,
+                        capability_id=execution.capability_id,
+                        payload_json={
+                            "reason": "Approval invalidated: Target entity missing or removed from climate allowlist at dispatch",
+                            "target_entity_id": target_entity,
+                        },
+                        data_classification=execution.data_classification,
+                    )
+                    raise AuthorizationError(
+                        f"Approval invalidated: Target climate entity '{target_entity}' is not allowlisted at dispatch."
+                    )
+
+                # 2. Re-verify server-side mode allowlist and digest binding
+                try:
+                    current_mode_allowlist = validate_climate_mode_allowlist(allowlist=current_allowlist)
+                    permitted_modes = current_mode_allowlist.get(target_entity)
+                    curr_mode_digest = (
+                        compute_climate_mode_allowlist_digest(target_entity, permitted_modes)
+                        if permitted_modes is not None
+                        else None
+                    )
+                except Exception as exc:
+                    self.ledger_repo.append(
+                        event_type="authorization_denied",
+                        execution_id=execution.id,
+                        task_id=execution.task_id,
+                        correlation_id=correlation_id,
+                        capability_id=execution.capability_id,
+                        payload_json={
+                            "reason": f"Approval invalidated: Climate mode allowlist invalid at dispatch ({exc})",
+                            "target_entity_id": target_entity,
+                        },
+                        data_classification=execution.data_classification,
+                    )
+                    raise AuthorizationError(
+                        f"Approval invalidated: Climate mode allowlist configuration is invalid at dispatch: {exc}"
+                    )
+
+                if permitted_modes is None or target_hvac_mode not in permitted_modes:
+                    self.ledger_repo.append(
+                        event_type="authorization_denied",
+                        execution_id=execution.id,
+                        task_id=execution.task_id,
+                        correlation_id=correlation_id,
+                        capability_id=execution.capability_id,
+                        payload_json={
+                            "reason": "Approval invalidated: Target HVAC mode no longer permitted by mode allowlist at dispatch",
+                            "target_entity_id": target_entity,
+                            "target_hvac_mode": target_hvac_mode,
+                        },
+                        data_classification=execution.data_classification,
+                    )
+                    raise AuthorizationError(
+                        f"Approval invalidated: Target HVAC mode '{target_hvac_mode}' for entity '{target_entity}' "
+                        "is no longer permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
+                    )
+
+                if curr_mode_digest != bound_mode_digest:
+                    self.ledger_repo.append(
+                        event_type="authorization_denied",
+                        execution_id=execution.id,
+                        task_id=execution.task_id,
+                        correlation_id=correlation_id,
+                        capability_id=execution.capability_id,
+                        payload_json={
+                            "reason": "Approval invalidated: Climate mode allowlist configuration modified after approval",
+                            "target_entity_id": target_entity,
+                            "bound_mode_allowlist_digest": bound_mode_digest,
+                            "current_mode_allowlist_digest": curr_mode_digest,
+                        },
+                        data_classification=execution.data_classification,
+                    )
+                    raise AuthorizationError(
+                        f"Approval invalidated: Climate mode allowlist configuration for entity '{target_entity}' "
+                        "was modified after approval was granted."
+                    )
+
             # Filesystem staged diff verification at execution boundary
             elif execution.capability_id == "filesystem.apply_staged_diff":
                 from pico.filesystem.adapter import get_filesystem_adapter
