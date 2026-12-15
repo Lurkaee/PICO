@@ -46,25 +46,33 @@ function Get-UniqueSummaryCounter {
         [Parameter(Mandatory = $true)]
         [string]$Text,
         [Parameter(Mandatory = $true)]
-        [string]$Pattern,
+        [string]$LabelPattern,
         [Parameter(Mandatory = $true)]
         [string]$Label,
         [Parameter(Mandatory = $false)]
         [bool]$Required = $true
     )
-    $counterMatches = [regex]::Matches($Text, $Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::Multiline)
-    if ($counterMatches.Count -eq 0) {
+    $labelRegex = [regex]::new($LabelPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $labelledMatches = @()
+    foreach ($rawLine in ($Text -split "\r?\n")) {
+        $line = $rawLine.TrimEnd("`r")
+        $m = $labelRegex.Match($line)
+        if ($m.Success) {
+            $labelledMatches += $m
+        }
+    }
+    if ($labelledMatches.Count -eq 0) {
         if ($Required) {
             throw "Trace integrity validation failed: missing '$Label' counter in tracerpt summary."
         }
         return $null
     }
-    if ($counterMatches.Count -gt 1) {
-        throw "Trace integrity validation failed: ambiguous duplicate '$Label' counters ($($counterMatches.Count)) in tracerpt summary."
+    if ($labelledMatches.Count -gt 1) {
+        throw "Trace integrity validation failed: ambiguous duplicate '$Label' counters ($($labelledMatches.Count)) in tracerpt summary."
     }
-    $rawVal = $counterMatches[0].Groups[1].Value.Trim()
+    $rawVal = $labelledMatches[0].Groups[1].Value.Trim()
     [int64]$parsed = 0
-    if (-not [int64]::TryParse($rawVal, [ref]$parsed) -or $parsed -lt 0) {
+    if ($rawVal -notmatch '^\d+$' -or -not [int64]::TryParse($rawVal, [ref]$parsed) -or $parsed -lt 0) {
         throw "Trace integrity validation failed: malformed '$Label' value '$rawVal' in tracerpt summary."
     }
     return $parsed
@@ -163,13 +171,13 @@ try {
 
     $summaryEventsLost = Get-UniqueSummaryCounter `
         -Text $summaryText `
-        -Pattern '^[ \t]*(?:Total[ \t]+)?Events[ \t]+Lost[ \t]*[:=]?[ \t]*(\S+)[ \t]*\r*$' `
+        -LabelPattern '^[ \t]*(?:Total[ \t]+)?Events[ \t]+Lost(?:(?=[ \t:=]|$)(?:[ \t]*[:=])?[ \t]*(.*))$' `
         -Label "Events Lost" `
         -Required $true
 
     $summaryBuffersLost = Get-UniqueSummaryCounter `
         -Text $summaryText `
-        -Pattern '^[ \t]*(?:Total[ \t]+)?Buffers[ \t]+Lost[ \t]*[:=]?[ \t]*(\S+)[ \t]*\r*$' `
+        -LabelPattern '^[ \t]*(?:Total[ \t]+)?Buffers[ \t]+Lost(?:(?=[ \t:=]|$)(?:[ \t]*[:=])?[ \t]*(.*))$' `
         -Label "Buffers Lost" `
         -Required $false
 

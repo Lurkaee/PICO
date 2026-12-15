@@ -737,6 +737,50 @@ def test_run_step_b_etw_audit_ps1_reports_cleanup_failure_after_benchmark_failur
     assert "tracerpt" not in call_log.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "bad_summary",
+    [
+        "Total Events  Lost      0\r\nTotal Events  Lost      abc\r\n",
+        "Total Events  Lost      0\r\nTotal Events  Lost      0 malformed-extra\r\n",
+        "Total Events  Lost      0\r\nTotal Events  Lost\r\n",
+        "Total Events  Lost      0\r\nTotal Buffers Lost      2 malformed-extra\r\n",
+        "Total Events  Lost      0\r\nTotal Buffers Lost      0\r\nTotal Buffers Lost      0 extra\r\n",
+        "Total Events  Lost      0 extra\r\nTotal Buffers Lost      abc\r\n",
+    ],
+    ids=[
+        "valid-events-then-malformed-dup",
+        "valid-events-then-trailing-tokens-dup",
+        "valid-events-then-empty-dup",
+        "malformed-optional-buffers-lost",
+        "valid-buffers-then-malformed-dup",
+        "multiple-malformed-counters",
+    ],
+)
+def test_run_step_b_etw_audit_ps1_rejects_malformed_or_duplicate_summary_lines(
+    tmp_path: Path, bad_summary: str
+) -> None:
+    proc, _, _ = _run_etw_audit_ps1(tmp_path, summary_text=bad_summary)
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "EVENTS_LOST:" not in proc.stdout
+    assert "BUFFERS_LOST:" not in proc.stdout
+    assert "trace integrity validation failed" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_allows_absent_summary_buffers_lost_with_valid_xml_header(
+    tmp_path: Path,
+) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        summary_text="Total Buffers Processed 8\r\nTotal Events  Processed 16\r\nTotal Events  Lost      0\r\n",
+        xml_text=_build_etw_xml(events_lost_values=("       0",), buffers_lost_values=("       0",)),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "EVENTS_LOST: 0" in proc.stdout
+    assert "BUFFERS_LOST: 0" in proc.stdout
+    assert "AUDIT_COMPLETE:" in proc.stdout
+
+
 def test_gate_02_overflow_duration_handled_as_blocked(tmp_path: Path) -> None:
     manifest_path, corpus_dir = _build_valid_corpus(tmp_path)
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
