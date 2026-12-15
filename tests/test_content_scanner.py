@@ -482,3 +482,175 @@ def test_extensible_custom_recognizer_without_modifying_router() -> None:
     )
     assert decision.provider != "cloud"
     assert decision.cloud_approved is False
+
+
+# ---------------------------------------------------------------------------
+# 15. PR #141 Security Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_verhoeff_aadhaar(prefix11: str = "23456789012") -> str:
+    """Compute a synthetic 12-digit Verhoeff-valid Aadhaar-shaped number."""
+    from pico.core.content_scanner import _VERHOEFF_D, _VERHOEFF_P
+
+    inv = (0, 4, 3, 2, 1, 5, 6, 7, 8, 9)
+    c = 0
+    for idx, ch in enumerate(reversed(prefix11)):
+        c = _VERHOEFF_D[c][_VERHOEFF_P[(idx + 1) % 8][ord(ch) - 48]]
+    check = inv[c]
+    return prefix11 + str(check)
+
+
+@pytest.mark.parametrize(
+    ("label", "payload"),
+    [
+        ("github_example_substr", "ghp_AbCdEf12example34567890XyZ"),
+        ("openai_sample_substr", "sk-proj-sampleToken999999999999abcd"),
+        ("bearer_redacted_substr", "Authorization: Bearer syn_redacted_token_1234567890"),
+        ("contextual_dummy_substr", "client_secret = 'syn_dummy_secret_value_987654'"),
+        ("aws_non_canonical_example", "AKIA987654321EXAMPLE"),
+    ],
+)
+def test_genuine_tokens_containing_placeholder_substrings_become_secret(label: str, payload: str) -> None:
+    scanner = ContentScanner()
+    res = scanner.scan(payload, caller_classification="PUBLIC")
+    assert res.effective_classification == "SECRET", f"Bypassed on {label}: {res.rule_ids}"
+    assert res.detected_classification == "SECRET"
+    assert res.upgraded is True
+
+
+def test_long_jwt_across_chunk_boundary_is_secret() -> None:
+    scanner = ContentScanner()
+    chunk_boundary = scanner.chunk_size
+    # Longest supported JWT: header (eyJ + 512), payload (eyJ + 512), signature (512) = 1544 chars
+    seg = "A1b2C3d4" * 64
+    longest_jwt = f"eyJ{seg}.eyJ{seg}.{seg}"
+    assert len(longest_jwt) == 1544
+
+    # Place the JWT squarely across the chunk boundary
+    pad_left = "x " * ((chunk_boundary - 700) // 2)
+    text = f"{pad_left}{longest_jwt} trailing clean text"
+    res = scanner.scan(text, caller_classification="PUBLIC")
+    assert res.effective_classification == "SECRET"
+    assert "SECRET_JWT_TOKEN" in res.rule_ids
+
+
+@pytest.mark.parametrize(
+    ("kind", "token"),
+    [
+        ("aws", "AKIA9876543210SYNTH1"),
+        ("bearer", "Authorization: Bearer " + ("B1c2D3e4" * 50)),
+    ],
+)
+def test_aws_and_bearer_across_chunk_boundary_are_secret(kind: str, token: str) -> None:
+    scanner = ContentScanner()
+    boundary = scanner.chunk_size
+    pad_left = "a" * (boundary - len(token) // 2 - 1) + " "
+    text = f"{pad_left}{token} end"
+    res = scanner.scan(text, caller_classification="PUBLIC")
+    assert res.effective_classification == "SECRET", f"Missed {kind} across boundary"
+
+
+def test_aadhaar_verhoeff_validation_and_invalid_checksum_rejection() -> None:
+    scanner = ContentScanner()
+    valid_digits = _make_synthetic_verhoeff_aadhaar("23456789012")
+    grouped = f"{valid_digits[:4]} {valid_digits[4:8]} {valid_digits[8:]}"
+
+    res_grouped = scanner.scan(f"My ID is {grouped}", caller_classification="PUBLIC")
+    assert res_grouped.effective_classification == "SENSITIVE"
+    assert "PII_IN_AADHAAR" in res_grouped.rule_ids
+
+    res_ctx = scanner.scan(f"Aadhaar: {valid_digits}", caller_classification="PUBLIC")
+    assert res_ctx.effective_classification == "SENSITIVE"
+    assert "PII_IN_AADHAAR" in res_ctx.rule_ids
+
+    # Flip last digit -> invalid Verhoeff checksum must be rejected
+    bad_last = str((int(valid_digits[-1]) + 1) % 10)
+    invalid_grouped = f"{valid_digits[:4]} {valid_digits[4:8]} {valid_digits[8:11]}{bad_last}"
+    res_invalid = scanner.scan(f"My ID is {invalid_grouped}", caller_classification="PUBLIC")
+    assert res_invalid.effective_classification == "PUBLIC"
+
+
+def test_pan_contextual_recognition_and_non_contextual_exclusion() -> None:
+    scanner = ContentScanner()
+    res_ctx = scanner.scan("My PAN card is ABCPE1234F for tax filing.", caller_classification="PUBLIC")
+    assert res_ctx.effective_classification == "SENSITIVE"
+    assert "PII_IN_PAN" in res_ctx.rule_ids
+
+    # Random 10-char code without PAN context should not false-positive
+    res_no_ctx = scanner.scan("Build artifact tag ABCPE1234F published.", caller_classification="PUBLIC")
+    assert res_no_ctx.effective_classification == "PUBLIC"
+
+
+def test_indian_mobile_detection_without_arbitrary_ten_digit_false_positives() -> None:
+    scanner = ContentScanner()
+    res_intl = scanner.scan("Reach me at +91 98765 43210", caller_classification="PUBLIC")
+    assert res_intl.effective_classification == "SENSITIVE"
+    assert "PII_IN_MOBILE" in res_intl.rule_ids
+
+    res_labelled = scanner.scan("Mobile: 9876543210", caller_classification="PUBLIC")
+    assert res_labelled.effective_classification == "SENSITIVE"
+    assert "PII_IN_MOBILE" in res_labelled.rule_ids
+
+    # Bare unlabelled 10-digit number must NOT be flagged
+    res_bare = scanner.scan("Order reference 9876543210 is ready.", caller_classification="PUBLIC")
+    assert res_bare.effective_classification == "PUBLIC"
+
+
+def test_oversized_content_returns_indeterminate_and_never_public() -> None:
+    scanner = ContentScanner(chunk_size=4096, max_input_chars=8192)
+    oversized = "clean public word " * 600  # > 8192 chars
+    assert len(oversized) > 8192
+
+    res = scanner.scan(oversized, caller_classification="PUBLIC")
+    assert res.indeterminate is True
+    assert res.effective_classification != "PUBLIC"
+    assert res.effective_classification == "SENSITIVE"
+    assert "SCANNER_INPUT_SIZE_EXCEEDED" in res.rule_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("label", "content"),
+    [
+        ("example_substr_token", "ghp_AbCdEf12example34567890XyZ"),
+        ("sample_substr_token", "sk-proj-sampleToken999999999999abcd"),
+        ("redacted_substr_token", "Authorization: Bearer syn_redacted_token_1234567890"),
+        ("in_aadhaar", f"Aadhaar: {_make_synthetic_verhoeff_aadhaar('23456789012')}"),
+        ("in_pan", "PAN: ABCPE1234F"),
+        ("in_mobile", "Call +91 98765 43210"),
+        ("oversized", "clean text " * 100_000),
+    ],
+)
+async def test_cloud_provider_blocks_all_hardened_cases_without_leaking_raw_values(
+    label: str,
+    content: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured_events: list[dict] = []
+    called_network = False
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called_network
+        called_network = True
+        return httpx.Response(status_code=200)
+
+    caplog.set_level(logging.WARNING)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+        provider = CloudProvider(
+            api_key="sk-cloud-test-key",
+            enabled=True,
+            http_client=client,
+            security_event_sink=captured_events.append,
+        )
+        with pytest.raises(ProviderConfigurationError):
+            async for _ in provider.stream_chat(
+                [ChatMessage(role="user", content=content, data_classification="PUBLIC")]
+            ):
+                pass
+
+    assert called_network is False, f"Network called for {label}"
+    assert len(captured_events) == 1
+    if label != "oversized":
+        assert content not in str(captured_events)
+        assert content not in caplog.text
