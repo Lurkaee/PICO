@@ -18,7 +18,7 @@ Milestone **P7.4.2.6** adds explicitly allowlisted, approval-gated Home Assistan
 | --- | --- | --- |
 | `HOME_ASSISTANT_CLIMATE_FAN_MODE_ACTUATION_ENABLED` | `False` | Dedicated feature gate for climate fan-mode actuation. |
 | `HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST` | `"{}"` | Strict JSON object mapping exact `climate.*` entity IDs to non-empty lists of permitted fan-mode strings. |
-| Feature flag | `ClimateEntityFeature.FAN_MODE = 8` | Parsed strictly as non-boolean integer bitmask (`parse_supported_features`). |
+| Feature flag | `ClimateEntityFeature.FAN_MODE = 8` | Parsed strictly as non-boolean integer bitmask (`validate_fan_mode_supported_features`). |
 | State attributes | `fan_mode`, `fan_modes` | Authoritative current mode and integration-defined supported modes (no hardcoded universal list). |
 | Service & payload | `POST /api/services/climate/set_fan_mode` | Exact JSON body `{"entity_id": "<entity>", "fan_mode": "<mode>"}`. |
 
@@ -40,7 +40,8 @@ Milestone **P7.4.2.6** adds explicitly allowlisted, approval-gated Home Assistan
 
 *(Windows host, Python 3.14.7, isolated migrated temporary SQLite DB via `apply_pending_migrations()`)*
 
-- **Dedicated fan-mode suite** (`python -m pytest -q tests/test_homeassistant_climate_fan_mode_actuation.py`): **`74 passed, 2 warnings in 4.83s`** (exit `0`).
-- **Eight-suite targeted regression** (`tests/test_homeassistant_climate_fan_mode_actuation.py`, `tests/test_homeassistant_climate_mode_actuation.py`, `tests/test_homeassistant_climate_actuation.py`, `tests/test_homeassistant_climate_awareness.py`, `tests/test_homeassistant_api.py`, `tests/test_tool_execution_engine.py`, `tests/test_p10_3_2_operator_execution_lifecycle.py`, `tests/test_workflow_synthesis.py`): **`433 passed, 22 warnings in 90.04s (0:01:30)`** (exit `0`).
-- **Full backend suite** (`python -m pytest -q`): **`1489 passed, 5 skipped, 31 warnings in 439.48s (0:07:19)`** (exit `0`).
-- **Static checks**: `ruff check tests/test_homeassistant_climate_fan_mode_actuation.py` (exit `0`), `ruff format --check tests/test_homeassistant_climate_fan_mode_actuation.py` (exit `0`), `python -m compileall -q pico tests tools` (exit `0`), `git diff --check` (exit `0`).
+- **Dedicated fan-mode suite** (`python -m pytest tests/test_homeassistant_climate_fan_mode_actuation.py -q`): **`74 passed, 1 warning in 7.07s`** (exit `0`).
+- **Climate-focused eight-suite regression** (`python -m pytest tests/test_homeassistant_climate_fan_mode_actuation.py tests/test_homeassistant_climate_mode_actuation.py tests/test_homeassistant_climate_actuation.py tests/test_homeassistant_climate_awareness.py tests/test_homeassistant_api.py tests/test_tool_execution_engine.py tests/test_p10_3_2_operator_execution_lifecycle.py tests/test_workflow_synthesis.py -q`): **`433 passed, 21 warnings in 65.23s (0:01:05)`** (exit `0`).
+- **Workflow/execution eight-suite regression** (`python -m pytest tests/test_homeassistant_climate_fan_mode_actuation.py tests/test_homeassistant_climate_mode_actuation.py tests/test_homeassistant_climate_actuation.py tests/test_homeassistant_api.py tests/test_tool_execution_engine.py tests/test_p10_3_2_operator_execution_lifecycle.py tests/test_workflow_coordination.py tests/test_workflow_synthesis.py -q`): **`347 passed, 21 warnings in 97.77s (0:01:37)`** (exit `0`).
+- **Full backend suite** (`python -m pytest -q`): **`1489 passed, 5 skipped, 30 warnings in 385.63s (0:06:25)`** (exit `0`).
+- **Static checks**: `python -m compileall -q pico tests tools` (exit `0`); `git diff --check` (exit `0`); `ruff check` & `ruff format --check` clean on `tests/test_homeassistant_climate_fan_mode_actuation.py`, `pico/capabilities/homeassistant/__init__.py`, and `pico/homeassistant/sanitizer.py` (pre-existing lint/format findings remain on the 9 modified legacy Python files).
