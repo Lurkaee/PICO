@@ -97,13 +97,14 @@ def sanitize_entity_attributes(raw_attributes: dict[str, Any] | None) -> dict[st
     priority_order = (
         "supported_features",
         "temperature_unit",
+        "unit_of_measurement",
         "min_temp",
         "max_temp",
         "target_temp_step",
         "hvac_modes",
-        "fan_modes",
-        "fan_mode",
+        "hvac_mode",
     )
+    optional_fan_keys = frozenset({"fan_modes", "fan_mode"})
     ordered_items: list[tuple[Any, Any]] = []
     seen_keys: set[str] = set()
     for pkey in priority_order:
@@ -112,7 +113,12 @@ def sanitize_entity_attributes(raw_attributes: dict[str, Any] | None) -> dict[st
                 ordered_items.append((k, v))
                 seen_keys.add(k)
     for k, v in raw_attributes.items():
-        if not isinstance(k, str) or k not in seen_keys:
+        if not isinstance(k, str) or (k not in seen_keys and k.strip().lower() not in optional_fan_keys):
+            ordered_items.append((k, v))
+            if isinstance(k, str):
+                seen_keys.add(k)
+    for k, v in raw_attributes.items():
+        if isinstance(k, str) and k not in seen_keys:
             ordered_items.append((k, v))
 
     for k, v in ordered_items:
@@ -136,31 +142,29 @@ def sanitize_entity_attributes(raw_attributes: dict[str, Any] | None) -> dict[st
         if key_lower in NUMERIC_ATTRIBUTE_KEYS and isinstance(v, bool):
             continue
 
+        candidate_value: Any = None
+        has_candidate = False
+
         # Specific strict validation for supported_features
         if key_lower == "supported_features":
             if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1048575:
-                sanitized[k] = v
-            continue
-
+                candidate_value, has_candidate = v, True
         # Specific strict validation for target_temp_step
-        if key_lower == "target_temp_step":
+        elif key_lower == "target_temp_step":
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 f_val = float(v)
                 if math.isfinite(f_val):
-                    sanitized[k] = f_val
-            continue
-
+                    candidate_value, has_candidate = f_val, True
         # Handle booleans (bool is a subclass of int, check first)
-        if isinstance(v, bool):
-            sanitized[k] = v
+        elif isinstance(v, bool):
+            candidate_value, has_candidate = v, True
         elif isinstance(v, int):
-            sanitized[k] = v
+            candidate_value, has_candidate = v, True
         elif isinstance(v, float):
-            if not math.isfinite(v):
-                continue
-            sanitized[k] = v
+            if math.isfinite(v):
+                candidate_value, has_candidate = v, True
         elif isinstance(v, str):
-            sanitized[k] = v[:128]
+            candidate_value, has_candidate = v[:128], True
         elif isinstance(v, (list, tuple)):
             if len(v) <= 5 and all(isinstance(x, (str, int, float, bool)) for x in v):
                 clean_list: list[Any] = []
@@ -171,7 +175,14 @@ def sanitize_entity_attributes(raw_attributes: dict[str, Any] | None) -> dict[st
                         break
                     clean_list.append(x[:64] if isinstance(x, str) else x)
                 if valid:
-                    sanitized[k] = clean_list
+                    candidate_value, has_candidate = clean_list, True
+
+        if has_candidate:
+            if key_lower in optional_fan_keys:
+                projected = {**sanitized, k: candidate_value}
+                if len(json.dumps(projected).encode("utf-8")) > 1024:
+                    continue
+            sanitized[k] = candidate_value
 
         if len(sanitized) >= 12:
             break

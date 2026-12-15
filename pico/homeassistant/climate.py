@@ -802,7 +802,11 @@ def validate_fan_mode_value(
         raise ValidationError(f"Control characters in {field_name} are prohibited.")
     if any(ch in clean_mode for ch in ("*", "?", "/", "\\")):
         raise ValidationError(f"Wildcards or special characters in {field_name} '{clean_mode}' are prohibited.")
-    if len(clean_mode) > MAX_FAN_MODE_NAME_CHARS or len(clean_mode.encode("utf-8")) > MAX_FAN_MODE_NAME_BYTES:
+    try:
+        encoded_len = len(clean_mode.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError(f"{field_name} contains invalid non-UTF-8 characters.") from exc
+    if len(clean_mode) > MAX_FAN_MODE_NAME_CHARS or encoded_len > MAX_FAN_MODE_NAME_BYTES:
         raise ValidationError(
             f"{field_name} exceeds maximum length ({MAX_FAN_MODE_NAME_CHARS} chars / {MAX_FAN_MODE_NAME_BYTES} bytes)."
         )

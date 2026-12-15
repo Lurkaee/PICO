@@ -1156,37 +1156,53 @@ def test_cross_process_entity_dispatch_lock_and_uncertain_hold(tmp_path: Path) -
     engine.dispose()
 
     worker_script = (
-        "import sys, time\n"
+        "import pathlib, sys, time\n"
         "from sqlalchemy import create_engine\n"
         "from sqlalchemy.orm import sessionmaker\n"
         "from sqlalchemy.pool import NullPool\n"
         "from pico.repositories.ha_dispatch_lock_repo import HomeAssistantDispatchLockRepository\n"
-        "db_url, eid, exid = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "db_url, eid, exid, ready_file, wait_ready = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]\n"
+        "if wait_ready == '1':\n"
+        "    deadline = time.monotonic() + 10.0\n"
+        "    while not pathlib.Path(ready_file).exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.02)\n"
         "eng = create_engine(db_url, connect_args={'check_same_thread': False, 'timeout': 30.0}, poolclass=NullPool)\n"
         "S = sessionmaker(bind=eng, autocommit=False, autoflush=False)\n"
         "with S() as s:\n"
         "    repo = HomeAssistantDispatchLockRepository(s)\n"
-        "    tok = repo.acquire_lock(entity_id=eid, execution_id=exid, lease_seconds=5.0)\n"
+        "    tok = repo.acquire_lock(entity_id=eid, execution_id=exid, lease_seconds=30.0)\n"
         "    print('ACQUIRED' if tok else 'BLOCKED', flush=True)\n"
-        "    if tok:\n"
+        "    if tok and wait_ready == '0':\n"
+        "        pathlib.Path(ready_file).write_text(tok, encoding='utf-8')\n"
         "        time.sleep(0.5)\n"
         "eng.dispose()\n"
     )
     db_url = f"sqlite:///{db_path}"
+    ready_file = tmp_path / "lock_ready.txt"
     p1 = subprocess.Popen(
-        [sys.executable, "-c", worker_script, db_url, TEST_CLIMATE_A, "proc-1"],
+        [sys.executable, "-c", worker_script, db_url, TEST_CLIMATE_A, "proc-1", str(ready_file), "0"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     p2 = subprocess.Popen(
-        [sys.executable, "-c", worker_script, db_url, TEST_CLIMATE_A, "proc-2"],
+        [sys.executable, "-c", worker_script, db_url, TEST_CLIMATE_A, "proc-2", str(ready_file), "1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    out1, err1 = p1.communicate(timeout=15)
-    out2, err2 = p2.communicate(timeout=15)
+    try:
+        out1, err1 = p1.communicate(timeout=15)
+        out2, err2 = p2.communicate(timeout=15)
+    finally:
+        for proc in (p1, p2):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
     assert p1.returncode == 0, err1
     assert p2.returncode == 0, err2
     outcomes = [out1.strip(), out2.strip()]
@@ -1722,3 +1738,252 @@ async def test_oversized_metadata_rejected_and_already_satisfied_timeout_within_
         assert res_to.output_json["dispatch_status"] == "timeout_uncertain"
         assert len(json.dumps(res_to.output_json).encode("utf-8")) <= cap_to.metadata.max_output_bytes
         HomeAssistantDispatchLockRepository(db_session).reconcile_uncertain_hold(entity_id=TEST_CLIMATE_A)
+
+
+def test_reconcile_hold_endpoint_requires_auth_and_clears_uncertain_hold(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /api/homeassistant/climate/fan-mode/reconcile-hold clears uncertain_hold only after checks."""
+    repo = HomeAssistantDispatchLockRepository(db_session)
+    tok = repo.acquire_lock(entity_id=TEST_CLIMATE_A, execution_id="exec-held-1", lease_seconds=30.0)
+    assert tok is not None
+    assert repo.mark_uncertain_hold(entity_id=TEST_CLIMATE_A, owner_token=tok, reason="timeout") is True
+
+    # Missing approval token fails closed
+    r_unauth = client.post(
+        "/api/homeassistant/climate/fan-mode/reconcile-hold",
+        json={"entity_id": TEST_CLIMATE_A, "confirm_no_pending_request": True},
+    )
+    assert r_unauth.status_code == 403
+
+    # confirm_no_pending_request=False fails closed
+    r_unconf = client.post(
+        "/api/homeassistant/climate/fan-mode/reconcile-hold",
+        headers={"X-Pico-Approval-Token": MOCK_APPROVAL_SECRET},
+        json={"entity_id": TEST_CLIMATE_A, "confirm_no_pending_request": False},
+    )
+    assert r_unconf.status_code in (400, 422)
+
+    # Valid reconciliation with readable HA state clears the hold
+    from pico.homeassistant.contracts import ClimateFanModePlan
+
+    async def _mock_assess(self: Any, target_entity_id: str, target_fan_mode: str) -> ClimateFanModePlan:
+        return ClimateFanModePlan(
+            plan_id="plan_mock_1",
+            input_digest="0" * 64,
+            entity_id=target_entity_id,
+            requested_fan_mode=target_fan_mode,
+            current_fan_mode="low",
+            fan_modes=["auto", "low", "high"],
+            supported_features=9,
+            is_feasible=True,
+            readiness_status="ready",
+            fan_mode_authorized=True,
+            is_mutation_performed=False,
+            physical_device_connectivity_claimed=False,
+        )
+
+    monkeypatch.setattr(HomeAssistantClimateService, "assess_fan_mode_feasibility", _mock_assess)
+    r_ok = client.post(
+        "/api/homeassistant/climate/fan-mode/reconcile-hold",
+        headers={"X-Pico-Approval-Token": MOCK_APPROVAL_SECRET},
+        json={
+            "entity_id": TEST_CLIMATE_A,
+            "confirm_no_pending_request": True,
+            "expected_owner_execution_id": "exec-held-1",
+        },
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["reconciled"] is True
+    assert body["cleared_status"] == "uncertain_hold"
+    assert body["observed_fan_mode"] == "low"
+    assert repo.get_lock(TEST_CLIMATE_A) is None
+
+
+@pytest.mark.anyio
+async def test_lock_cleanup_failure_during_verify_reaches_terminal_status(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If lock release raises during verify(), execution still reaches a terminal status (not stuck verifying)."""
+    transport, _ = make_mock_climate_fan_mode_transport(initial_fan_mode="low")
+    async with httpx.AsyncClient(transport=transport) as hc:
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
+        cap = HomeAssistantClimateFanModeActuationCapability(service=svc)
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_fan_mode_actuate": cap},
+        )
+        engine = ToolExecutionEngine(db_session, registry)
+        with trusted_climate_fan_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_fan_mode="high",
+            current_fan_mode="low",
+            fan_modes=["auto", "low", "medium", "high", "whisper_quiet"],
+            supported_features=9,
+        ):
+            ex = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_fan_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_fan_mode": "high"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+
+        def _boom_release(*args: Any, **kwargs: Any) -> bool:
+            raise RuntimeError("sqlite database is locked")
+
+        monkeypatch.setattr(HomeAssistantDispatchLockRepository, "release_lock", _boom_release)
+        final_ex = await engine.execute(ex.id, caller_permissions={"homeassistant:actuate"})
+        assert final_ex.status == "succeeded"
+        assert final_ex.output_json["verification_details"]["lock_cleanup_error"] == "sqlite database is locked"
+
+
+def test_ipv6_brackets_preserved_in_sanitized_base_url() -> None:
+    """IPv6 literals retain brackets in the canonical validated Home Assistant URL."""
+    url = HomeAssistantClient._validate_and_sanitize_url("https://[::1]:8123/")
+    assert url == "https://[::1]:8123"
+    svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(base_url="https://[::1]:8123/"))
+    assert svc._base_url == "https://[::1]:8123"
+
+
+@pytest.mark.anyio
+async def test_preflight_cancellation_releases_entity_lock(db_session: Session) -> None:
+    """Cancelling preflight GET before POST releases the entity lock cleanly."""
+
+    async def _slow_get(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(5.0)
+
+    transport, box = make_mock_climate_fan_mode_transport(initial_fan_mode="low")
+    async with httpx.AsyncClient(transport=transport) as hc:
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
+        svc._climate_service.assess_fan_mode_feasibility = _slow_get  # type: ignore[method-assign]
+        task = asyncio.create_task(
+            svc.dispatch_fan_mode_actuation(
+                target_entity_id=TEST_CLIMATE_A,
+                target_fan_mode="high",
+                execution_id="cancel-preflight-1",
+                db=db_session,
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(box["mutation_calls"]) == 0
+        assert HomeAssistantDispatchLockRepository(db_session).get_lock(TEST_CLIMATE_A) is None
+
+
+@pytest.mark.anyio
+async def test_blocked_output_and_tiny_fallback_respect_max_output_bytes(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocked dispatch with 16 x 64-char 2-byte UTF-8 modes and 128-byte engine fallback respect max_output_bytes."""
+    from dataclasses import replace
+
+    non_ascii_modes = [f"{chr(0x00FC) * 58}_{i:02d}" for i in range(16)]
+    non_ascii_modes[0] = "low"
+    non_ascii_modes[1] = "high"
+    t, _ = make_mock_climate_fan_mode_transport(initial_fan_mode="low", fan_modes=non_ascii_modes)
+    async with httpx.AsyncClient(transport=t) as hc:
+        cap = HomeAssistantClimateFanModeActuationCapability(
+            service=HomeAssistantClimateActuationService(
+                readonly_client=HomeAssistantClient(http_client=hc), http_client=hc
+            )
+        )
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_fan_mode_actuate": cap},
+        )
+        engine = ToolExecutionEngine(db_session, registry)
+        with trusted_climate_fan_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_fan_mode="high",
+            current_fan_mode="low",
+            fan_modes=["low", "high"],
+            supported_features=9,
+        ):
+            ex = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_fan_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_fan_mode": "high"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        engine.approve(ex.id, approver="operator@pico.local", approval_token=MOCK_APPROVAL_SECRET)
+        blocked_ex = await engine.execute(ex.id, caller_permissions={"homeassistant:actuate"})
+        assert blocked_ex.status == "failed"
+        assert len(json.dumps(blocked_ex.output_json).encode("utf-8")) <= cap.metadata.max_output_bytes
+
+    # Tiny 128-byte limit on post-verification fallback
+    fallback = ToolExecutionEngine._build_bounded_fallback_output(
+        {"entity_id": TEST_CLIMATE_A, "dispatch_status": "accepted"},
+        128,
+        error_text="Finalized output size exceeded limit",
+    )
+    assert fallback is not None
+    assert len(json.dumps(fallback).encode("utf-8")) <= 128
+    assert replace(cap.metadata, max_output_bytes=128).max_output_bytes == 128
+
+
+@pytest.mark.anyio
+async def test_verify_entity_mismatch_and_lone_surrogate_fan_mode() -> None:
+    """Entity mismatch keeps diagnostic out of reported_fan_mode; lone surrogate returns ValidationError."""
+    from pico.homeassistant.climate import validate_fan_mode_value
+
+    with pytest.raises(ValidationError, match="non-UTF-8"):
+        validate_fan_mode_value("bad\ud800mode")
+
+    def _mismatch_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "entity_id": "climate." + ("x" * 5000),
+                "state": "cool",
+                "attributes": {"fan_mode": "low", "fan_modes": ["low", "high"], "supported_features": 9},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mismatch_handler)) as hc:
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
+        ver = await svc.verify_fan_mode_state(TEST_CLIMATE_A, "high", max_timeout=0.05, poll_interval=0.01)
+        assert ver.passed is False
+        assert ver.details["reported_fan_mode"] is None
+        assert ver.details["diagnostic_status"] == "entity_mismatch"
+
+
+def test_sanitizer_preserves_unit_and_legacy_metadata_with_oversized_fan_modes() -> None:
+    """Sanitizer preserves unit_of_measurement and legacy setpoint keys even with 12 keys or large fan_modes."""
+    attrs_12 = {
+        "friendly_name": "Living Room",
+        "device_class": "climate",
+        "current_temperature": 22.5,
+        "temperature": 23.0,
+        "target_temp_high": 25.0,
+        "target_temp_low": 20.0,
+        "hvac_action": "cooling",
+        "preset_mode": "none",
+        "swing_mode": "off",
+        "current_humidity": 45,
+        "supported_features": 9,
+        "unit_of_measurement": "C",
+        "fan_mode": "low",
+        "fan_modes": ["low", "high"],
+    }
+    sanitized_12 = sanitize_entity_attributes(attrs_12)
+    assert sanitized_12["unit_of_measurement"] == "C"
+    assert sanitized_12["supported_features"] == 9
+
+    attrs_huge_fan = {
+        "supported_features": 9,
+        "temperature_unit": "C",
+        "min_temp": 16.0,
+        "max_temp": 30.0,
+        "fan_modes": [chr(0x00FC) * 64 for _ in range(4)],
+        "fan_mode": "low",
+    }
+    sanitized_huge = sanitize_entity_attributes(attrs_huge_fan)
+    assert sanitized_huge["supported_features"] == 9
+    assert sanitized_huge["temperature_unit"] == "C"
+    assert sanitized_huge["min_temp"] == 16.0
+    assert sanitized_huge["max_temp"] == 30.0
+    assert len(json.dumps(sanitized_huge).encode("utf-8")) <= 1024

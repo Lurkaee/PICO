@@ -119,9 +119,8 @@ class HomeAssistantClient:
                 )
             logger.warning("INSECURE TRANSPORT: Plaintext Home Assistant HTTP connection allowed to non-loopback host by operator opt-in.")
 
-        clean_netloc = host
-        if port:
-            clean_netloc = f"{clean_netloc}:{port}"
+        formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        clean_netloc = f"{formatted_host}:{port}" if port else formatted_host
         return f"{scheme}://{clean_netloc}"
 
 

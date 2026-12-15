@@ -1094,8 +1094,22 @@ class ToolExecutionEngine:
                 )
 
         if not result.success:
+            bounded_failed_output = result.output_data
+            if bounded_failed_output:
+                failed_bytes = len(json.dumps(bounded_failed_output).encode("utf-8"))
+                if failed_bytes > capability.metadata.max_output_bytes:
+                    bounded_failed_output = self._build_bounded_fallback_output(
+                        bounded_failed_output,
+                        capability.metadata.max_output_bytes,
+                        error_text=result.error_message,
+                    )
             return await self._handle_execution_failure(
-                execution, capability, result.error_message or "Handler reported failure.", correlation_id, caller_permissions=effective_perms, output_json=result.output_data
+                execution,
+                capability,
+                result.error_message or "Handler reported failure.",
+                correlation_id,
+                caller_permissions=effective_perms,
+                output_json=bounded_failed_output,
             )
 
         # Transition to verifying
@@ -1127,15 +1141,11 @@ class ToolExecutionEngine:
                     f"Finalized output size ({post_out_bytes} bytes) exceeded limit of "
                     f"{capability.metadata.max_output_bytes} bytes."
                 )
-                result.output_data = {
-                    "success": False,
-                    "entity_id": result.output_data.get("entity_id"),
-                    "dispatch_status": result.output_data.get("dispatch_status"),
-                    "verification_status": "failed",
-                    "physical_device_connectivity_claimed": False,
-                    "truncated": True,
-                    "error": bounded_err,
-                }
+                result.output_data = self._build_bounded_fallback_output(
+                    result.output_data,
+                    capability.metadata.max_output_bytes,
+                    error_text=bounded_err,
+                )
                 ver_res = VerificationResult(
                     passed=False,
                     reason=bounded_err,
@@ -1317,3 +1327,41 @@ class ToolExecutionEngine:
             )
             recovered_ids.append(item.id)
         return recovered_ids
+
+    @staticmethod
+    def _build_bounded_fallback_output(
+        raw_output: dict[str, Any],
+        max_bytes: int,
+        *,
+        error_text: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Build a bounded failure output dictionary guaranteed to fit within max_bytes."""
+        candidates: list[dict[str, Any]] = [
+            {
+                "success": False,
+                "entity_id": raw_output.get("entity_id"),
+                "dispatch_status": raw_output.get("dispatch_status"),
+                "verification_status": "failed",
+                "physical_device_connectivity_claimed": False,
+                "truncated": True,
+                **({"error": error_text[:128]} if error_text else {}),
+            },
+            {
+                "success": False,
+                "entity_id": raw_output.get("entity_id"),
+                "dispatch_status": raw_output.get("dispatch_status"),
+                "verification_status": "failed",
+                "truncated": True,
+            },
+            {
+                "success": False,
+                "dispatch_status": raw_output.get("dispatch_status"),
+                "truncated": True,
+            },
+            {"success": False, "truncated": True},
+            {"truncated": True},
+        ]
+        for candidate in candidates:
+            if len(json.dumps(candidate).encode("utf-8")) <= max_bytes:
+                return candidate
+        return None

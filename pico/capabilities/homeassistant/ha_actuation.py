@@ -1799,21 +1799,26 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
         dispatch_status = dispatch_res.get("dispatch_status", "unknown")
 
         if dispatch_status == "blocked_precondition":
-            reason = dispatch_res.get("reason", "Precondition could not be established.")
-            output = HomeAssistantClimateFanModeActuationOutput(
+            reason = str(dispatch_res.get("reason", "Precondition could not be established."))[:512]
+            bounded_dispatch = {
+                k: v for k, v in dispatch_res.items() if k != "fan_modes"
+            }
+            output_dict = HomeAssistantClimateFanModeActuationOutput(
                 success=False,
                 entity_id=validated_id,
                 requested_fan_mode=validated_mode,
                 reported_fan_mode=dispatch_res.get("reported_fan_mode"),
                 dispatch_status="blocked_precondition",
                 verification_status="blocked",
-                verification_details={"reason": reason, "dispatch": dispatch_res},
-                message=f"Climate entity '{validated_id}' fan-mode actuation blocked: {reason}",
+                verification_details={"reason": reason, "dispatch": bounded_dispatch},
+                message=f"Climate entity '{validated_id}' fan-mode actuation blocked: {reason}"[:512],
                 physical_device_connectivity_claimed=False,
-            )
+            ).model_dump()
+            if len(json.dumps(output_dict).encode("utf-8")) > self.metadata.max_output_bytes:
+                output_dict["verification_details"] = {"reason": reason[:256], "truncated": True}
             return ExecutionResult(
                 success=False,
-                output_data=output.model_dump(),
+                output_data=output_dict,
                 error_message=f"Climate fan-mode actuation dispatch blocked: {reason}",
                 evidence={"dispatch": dispatch_res},
             )
@@ -1883,7 +1888,11 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                         lock_repo.reconcile_uncertain_hold(entity_id=entity_id_for_lock, owner_token=lock_token)
                     # When verification fails after timeout_uncertain, keep uncertain_hold fail-closed.
                 elif lock_token:
-                    lock_repo.release_lock(entity_id=entity_id_for_lock, owner_token=lock_token)
+                    lock_repo.release_lock(
+                        entity_id=entity_id_for_lock,
+                        owner_token=lock_token,
+                        busy_timeout_ms=1000,
+                    )
             except Exception as cleanup_exc:
                 try:
                     context.db.rollback()
@@ -1939,6 +1948,8 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                     )
                 )
 
+            _cleanup_lock(ver_res.passed)
+
             if len(json.dumps(output_data).encode("utf-8")) > self.metadata.max_output_bytes:
                 output_data["verification_details"] = {
                     "reported_fan_mode": output_data.get("reported_fan_mode"),
@@ -1946,8 +1957,6 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                     "truncated": True,
                 }
                 output_data["message"] = output_data["message"][:512]
-
-            _cleanup_lock(ver_res.passed)
 
             if not ver_res.passed:
                 return VerificationResult(
