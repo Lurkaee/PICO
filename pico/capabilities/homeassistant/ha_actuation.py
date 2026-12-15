@@ -17,17 +17,25 @@ from pico.homeassistant.actuation import (
     validate_actuation_preconditions,
     validate_climate_actuation_preconditions,
     validate_climate_dual_setpoint_actuation_preconditions,
+    validate_climate_fan_mode_actuation_preconditions,
     validate_climate_mode_actuation_preconditions,
     validate_switch_actuation_preconditions,
 )
 from pico.core.errors import ValidationError
 from pico.homeassistant.climate import (
+    HA_CLIMATE_FEATURE_FAN_MODE,
+    compute_climate_fan_mode_allowlist_digest,
     compute_climate_mode_allowlist_digest,
+    get_trusted_climate_fan_mode_snapshot,
     get_trusted_climate_mode_snapshot,
     validate_climate_allowlist,
+    validate_climate_fan_mode_allowlist,
     validate_climate_grid_origins,
     validate_climate_mode_allowlist,
+    validate_fan_mode_supported_features,
+    validate_fan_mode_value,
     validate_hvac_mode_value,
+    validate_observed_fan_modes,
     validate_observed_hvac_modes,
 )
 from pico.homeassistant.contracts import (
@@ -1459,6 +1467,408 @@ class HomeAssistantClimateModeActuationCapability(BaseCapability):
                     if ver_res.passed
                     else (
                         f"Climate entity '{output_data['entity_id']}' HVAC mode actuation "
+                        f"verification failed: {ver_res.reason}"
+                    )
+                )
+
+            if not ver_res.passed:
+                return VerificationResult(
+                    passed=False,
+                    reason=ver_res.reason,
+                    details=ver_res.details,
+                )
+
+            return VerificationResult(
+                passed=True,
+                details=ver_res.details,
+            )
+        except Exception as exc:
+            return VerificationResult(
+                passed=False,
+                reason=f"Independent verifier failed schema or semantic check: {str(exc)}",
+                details={"error": str(exc)},
+            )
+
+
+
+class HomeAssistantClimateFanModeActuationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_entity_id: str = Field(
+        description="Exact climate entity ID in the Stage D climate and fan-mode allowlists."
+    )
+    target_fan_mode: str = Field(
+        description="Explicit target fan mode permitted by server allowlist and advertised by entity."
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Optional human-readable reason for climate fan-mode actuation.",
+    )
+    bound_capability_id: str = Field(
+        description="Server-bound capability ID for approval digest binding.",
+    )
+    bound_capability_version: str = Field(
+        description="Server-bound capability version for approval digest binding.",
+    )
+    expected_fan_mode_allowlist_digest: str = Field(
+        description=(
+            "Trusted server-configured fan-mode allowlist digest bound into the execution input and approval digest."
+        ),
+    )
+    expected_current_fan_mode: str = Field(
+        description="Server-observed current fan_mode bound into the execution input and approval digest.",
+    )
+    expected_fan_modes: list[str] = Field(
+        description="Server-observed advertised fan_modes bound into the execution input and approval digest.",
+    )
+    expected_supported_features: int = Field(
+        description="Server-observed supported_features bitmask bound into the execution input and approval digest.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_untrusted_fan_mode_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            forbidden = {
+                "allowlist",
+                "fan_mode_allowlist",
+                "mode_allowlist",
+                "permitted_modes",
+                "permitted_fan_modes",
+                "fan_modes",
+                "available_modes",
+                "current_fan_mode",
+                "fan_mode",
+                "supported_features",
+                "service",
+                "service_name",
+                "payload",
+                "permission",
+                "permissions",
+                "approver",
+                "input_digest",
+                "digest",
+                "trusted",
+                "_trusted",
+                "provenance",
+            }
+            present = forbidden.intersection(data.keys())
+            if present:
+                raise ValueError(
+                    f"Caller-supplied untrusted field(s) {sorted(present)} are forbidden."
+                )
+        return data
+
+    @model_validator(mode="after")
+    def validate_preconditions(self) -> "HomeAssistantClimateFanModeActuationInput":
+        _, clean_target = validate_climate_fan_mode_actuation_preconditions(
+            target_entity_id=self.target_entity_id,
+            target_fan_mode=self.target_fan_mode,
+        )
+        if self.bound_capability_id != "homeassistant.allowlisted_climate_fan_mode_actuate":
+            raise ValidationError("Invalid bound_capability_id in fan-mode actuation input.")
+        if self.bound_capability_version != "1.0.0":
+            raise ValidationError("Invalid bound_capability_version in fan-mode actuation input.")
+        if (
+            not isinstance(self.expected_fan_mode_allowlist_digest, str)
+            or len(self.expected_fan_mode_allowlist_digest) != 64
+        ):
+            raise ValidationError("Invalid expected_fan_mode_allowlist_digest in fan-mode actuation input.")
+        clean_current = validate_fan_mode_value(
+            self.expected_current_fan_mode,
+            field_name="expected_current_fan_mode",
+        )
+        if clean_current.lower() in ("unavailable", "unreachable", "unknown"):
+            raise ValidationError(
+                f"expected_current_fan_mode '{clean_current}' is not a trustworthy fan mode."
+            )
+        validated_modes = validate_observed_fan_modes(self.expected_fan_modes)
+        validated_features = validate_fan_mode_supported_features(self.expected_supported_features)
+        if (validated_features & HA_CLIMATE_FEATURE_FAN_MODE) == 0:
+            raise ValidationError(
+                f"expected_supported_features ({validated_features}) must advertise "
+                f"ClimateEntityFeature.FAN_MODE ({HA_CLIMATE_FEATURE_FAN_MODE})."
+            )
+        if clean_current not in validated_modes:
+            raise ValidationError(
+                f"expected_current_fan_mode '{clean_current}' is not in expected_fan_modes ({validated_modes})."
+            )
+        if clean_target not in validated_modes:
+            raise ValidationError(
+                f"target_fan_mode '{clean_target}' is not in expected_fan_modes ({validated_modes})."
+            )
+        return self
+
+
+class HomeAssistantClimateFanModeActuationOutput(BaseModel):
+    success: bool
+    entity_id: str
+    requested_fan_mode: str
+    reported_fan_mode: str | None = None
+    dispatch_status: str
+    verification_status: str
+    verification_details: dict[str, Any] = Field(default_factory=dict)
+    message: str
+    physical_device_connectivity_claimed: bool = False
+
+
+class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
+    """Milestone P7.4.2.6: Actuate an explicitly allowlisted Home Assistant climate entity fan mode.
+
+    Consequential action: Requires explicit human operator approval bound to SHA-256 digest.
+    Risk Tier: HIGH.
+    Retries: Strictly 0.
+    Target: Strictly an exact entity ID in HOME_ASSISTANT_CLIMATE_ALLOWLIST and HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST.
+    """
+
+    metadata = CapabilityMetadata(
+        capability_id="homeassistant.allowlisted_climate_fan_mode_actuate",
+        version="1.0.0",
+        name="Home Assistant Allowlisted Climate Fan Mode Actuation",
+        description=(
+            "Actuate an explicitly configured and allowlisted Home Assistant climate entity to a permitted fan mode "
+            "using climate.set_fan_mode. Requires explicit human approval, strictly bounds target entity and fan mode "
+            "to server configuration, validates against freshly observed fan_modes and ClimateEntityFeature.FAN_MODE, "
+            "and requires independent read-after-write state verification."
+        ),
+        risk_tier=RiskTier.HIGH,
+        required_permission="homeassistant:actuate",
+        required_classification="INTERNAL",
+        timeout_seconds=15.0,
+        max_output_bytes=4096,
+        idempotent=False,
+        max_retries=0,
+        consequential=True,
+        preconditions=[
+            (
+                "Home Assistant integration, physical actuation, climate awareness, climate actuation, "
+                "and climate fan-mode actuation are explicitly enabled"
+            ),
+            (
+                "Target entity is explicitly present in HOME_ASSISTANT_CLIMATE_ALLOWLIST "
+                "and HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST"
+            ),
+            "Entity advertises ClimateEntityFeature.FAN_MODE (bit 8) and target fan_mode in fan_modes",
+            "Human operator approval ticket is valid and matches input digest",
+        ],
+        expected_effects=[
+            "Dispatches at most one service call (climate.set_fan_mode)",
+            "Independent read-only state check verifies reported fan_mode",
+        ],
+    )
+    input_model = HomeAssistantClimateFanModeActuationInput
+    output_model = HomeAssistantClimateFanModeActuationOutput
+
+    def __init__(self, service: HomeAssistantClimateActuationService | None = None) -> None:
+        self._service = service
+
+    def _get_service(self) -> HomeAssistantClimateActuationService:
+        if self._service:
+            return self._service
+        return HomeAssistantClimateActuationService()
+
+    def prepare_input(self, input_data: dict[str, Any], db: Any = None) -> dict[str, Any]:
+        """Enrich and bind trusted server-side capability metadata, fan-mode allowlist digest,
+        and authoritative server-observed fan-mode snapshot.
+
+        Fails closed if caller attempts to supply, forge, omit, or null out server-bound fields,
+        or if invoked outside the dedicated server-side proposal path.
+        """
+        data = dict(input_data)
+
+        server_bound_fields = (
+            "expected_current_fan_mode",
+            "expected_fan_modes",
+            "expected_supported_features",
+            "expected_fan_mode_allowlist_digest",
+            "bound_capability_id",
+            "bound_capability_version",
+        )
+        supplied_server_fields = [k for k in server_bound_fields if k in data]
+        if supplied_server_fields:
+            raise ValidationError(
+                f"Caller-supplied server-bound field(s) {supplied_server_fields} are forbidden. "
+                "Observation snapshots must come exclusively from authoritative server-side inspection."
+            )
+
+        entity_id = data.get("target_entity_id")
+        target_mode = data.get("target_fan_mode")
+        clean_id, clean_mode = validate_climate_fan_mode_actuation_preconditions(
+            target_entity_id=entity_id,
+            target_fan_mode=target_mode,
+        )
+
+        snapshot = get_trusted_climate_fan_mode_snapshot()
+        if snapshot is None:
+            raise ValidationError(
+                "Authoritative server-side climate fan-mode observation snapshot is required. "
+                "Use the dedicated climate fan-mode proposal endpoint instead of generic or direct submission."
+            )
+        if snapshot.entity_id != clean_id or snapshot.target_fan_mode != clean_mode:
+            raise ValidationError(
+                "Server-bound climate fan-mode observation snapshot does not match target_entity_id or target_fan_mode."
+            )
+
+        climate_allowlist = validate_climate_allowlist()
+        fan_mode_allowlist = validate_climate_fan_mode_allowlist(allowlist=climate_allowlist)
+        if clean_id not in fan_mode_allowlist:
+            raise ValidationError(
+                f"Target entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+            )
+        allowlist_digest = compute_climate_fan_mode_allowlist_digest(clean_id, fan_mode_allowlist[clean_id])
+
+        data["bound_capability_id"] = self.metadata.capability_id
+        data["bound_capability_version"] = self.metadata.version
+        data["expected_fan_mode_allowlist_digest"] = allowlist_digest
+        data["expected_current_fan_mode"] = snapshot.current_fan_mode
+        data["expected_fan_modes"] = list(snapshot.fan_modes)
+        data["expected_supported_features"] = snapshot.supported_features
+        return data
+
+    async def execute(
+        self, input_data: dict[str, Any], context: ExecutionContext
+    ) -> ExecutionResult:
+        validated_input = self.input_model.model_validate(input_data)
+        target_entity_id = validated_input.target_entity_id
+        target_fan_mode = validated_input.target_fan_mode
+        expected_current_fan_mode = validated_input.expected_current_fan_mode
+        expected_fan_modes = validated_input.expected_fan_modes
+        expected_supported_features = validated_input.expected_supported_features
+
+        service = self._get_service()
+        validated_id, validated_mode = validate_climate_fan_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_fan_mode=target_fan_mode,
+        )
+
+        try:
+            dispatch_res = await service.dispatch_fan_mode_actuation(
+                target_entity_id=validated_id,
+                target_fan_mode=validated_mode,
+                execution_id=context.execution_id,
+                expected_current_fan_mode=expected_current_fan_mode,
+                expected_fan_modes=expected_fan_modes,
+                expected_supported_features=expected_supported_features,
+                execution_deadline=context.deadline_monotonic,
+            )
+        except Exception as exc:
+            return ExecutionResult(
+                success=False,
+                error_message=f"Climate fan-mode actuation dispatch rejected or failed: {str(exc)}",
+                evidence={"dispatch_attempted": True, "error": str(exc)},
+            )
+
+        dispatch_status = dispatch_res.get("dispatch_status", "unknown")
+
+        if dispatch_status == "blocked_precondition":
+            reason = dispatch_res.get("reason", "Precondition could not be established.")
+            output = HomeAssistantClimateFanModeActuationOutput(
+                success=False,
+                entity_id=validated_id,
+                requested_fan_mode=validated_mode,
+                reported_fan_mode=dispatch_res.get("reported_fan_mode"),
+                dispatch_status="blocked_precondition",
+                verification_status="blocked",
+                verification_details={"reason": reason, "dispatch": dispatch_res},
+                message=f"Climate entity '{validated_id}' fan-mode actuation blocked: {reason}",
+                physical_device_connectivity_claimed=False,
+            )
+            return ExecutionResult(
+                success=False,
+                output_data=output.model_dump(),
+                error_message=f"Climate fan-mode actuation dispatch blocked: {reason}",
+                evidence={"dispatch": dispatch_res},
+            )
+
+        if dispatch_status == "already_satisfied":
+            output = HomeAssistantClimateFanModeActuationOutput(
+                success=True,
+                entity_id=validated_id,
+                requested_fan_mode=validated_mode,
+                reported_fan_mode=dispatch_res.get("reported_fan_mode"),
+                dispatch_status="already_satisfied",
+                verification_status="pending",
+                verification_details={},
+                message=(
+                    f"Climate entity '{validated_id}' already in fan mode '{validated_mode}'. "
+                    "Pending independent verification."
+                ),
+                physical_device_connectivity_claimed=False,
+            )
+            return ExecutionResult(
+                success=True,
+                output_data=output.model_dump(),
+                evidence={"dispatch": dispatch_res},
+            )
+
+        output = HomeAssistantClimateFanModeActuationOutput(
+            success=dispatch_status == "accepted",
+            entity_id=validated_id,
+            requested_fan_mode=validated_mode,
+            reported_fan_mode=dispatch_res.get("reported_fan_mode"),
+            dispatch_status=dispatch_status,
+            verification_status="pending",
+            verification_details={},
+            message=(
+                f"Climate entity '{validated_id}' service dispatch '{dispatch_status}'. "
+                "Pending independent verification."
+            ),
+            physical_device_connectivity_claimed=False,
+        )
+
+        return ExecutionResult(
+            success=True,
+            output_data=output.model_dump(),
+            evidence={"dispatch": dispatch_res},
+        )
+
+    async def verify(
+        self,
+        input_data: dict[str, Any],
+        output_data: dict[str, Any],
+        evidence: dict[str, Any],
+        context: ExecutionContext,
+    ) -> VerificationResult:
+        try:
+            self.output_model.model_validate(output_data)
+
+            if output_data.get("physical_device_connectivity_claimed") is True:
+                return VerificationResult(
+                    passed=False,
+                    reason="Capability erroneously claimed physical device connectivity.",
+                )
+
+            if output_data.get("dispatch_status") == "blocked_precondition":
+                return VerificationResult(
+                    passed=False,
+                    reason="Capability dispatch was blocked at precondition check.",
+                    details=output_data.get("verification_details", {}),
+                )
+
+            service = self._get_service()
+            target_entity_id = input_data.get("target_entity_id")
+            target_fan_mode = input_data.get("target_fan_mode")
+
+            ver_res = await service.verify_fan_mode_state(
+                target_entity_id=target_entity_id,
+                expected_fan_mode=target_fan_mode,
+            )
+
+            output_data["verification_status"] = "verified" if ver_res.passed else "failed"
+            output_data["reported_fan_mode"] = ver_res.details.get("reported_fan_mode")
+            output_data["verification_details"] = ver_res.details
+            output_data["success"] = ver_res.passed
+            if output_data.get("dispatch_status") == "timeout_uncertain" and not ver_res.passed:
+                output_data["message"] = (
+                    f"Climate entity '{output_data['entity_id']}' fan-mode dispatch timed out (uncertain outcome) "
+                    f"and independent verification failed: {ver_res.reason}"
+                )
+            else:
+                output_data["message"] = (
+                    f"Climate entity '{output_data['entity_id']}' verified in fan mode '{target_fan_mode}'."
+                    if ver_res.passed
+                    else (
+                        f"Climate entity '{output_data['entity_id']}' fan-mode actuation "
                         f"verification failed: {ver_res.reason}"
                     )
                 )

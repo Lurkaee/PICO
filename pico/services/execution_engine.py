@@ -219,6 +219,7 @@ class ToolExecutionEngine:
                         "homeassistant.allowlisted_climate_setpoint_actuate",
                         "homeassistant.allowlisted_climate_dual_setpoint_actuate",
                         "homeassistant.allowlisted_climate_mode_actuate",
+                        "homeassistant.allowlisted_climate_fan_mode_actuate",
                     )
                     else "Application launch"
                     if execution.capability_id == "os.launch_application"
@@ -368,6 +369,7 @@ class ToolExecutionEngine:
                 "homeassistant.allowlisted_climate_setpoint_actuate",
                 "homeassistant.allowlisted_climate_dual_setpoint_actuate",
                 "homeassistant.allowlisted_climate_mode_actuate",
+                "homeassistant.allowlisted_climate_fan_mode_actuate",
             ):
                 from pico.homeassistant.actuation import validate_approval_secret_configuration
                 try:
@@ -612,6 +614,93 @@ class ToolExecutionEngine:
                             "target_entity_id": target_entity,
                             "bound_mode_allowlist_digest": bound_mode_digest,
                             "current_mode_allowlist_digest": curr_mode_digest,
+                        },
+                    )
+
+            elif execution.capability_id == "homeassistant.allowlisted_climate_fan_mode_actuate":
+                from pico.homeassistant.climate import (
+                    compute_climate_fan_mode_allowlist_digest,
+                    validate_climate_allowlist,
+                    validate_climate_fan_mode_allowlist,
+                )
+
+                target_entity = validated_input_snapshot.get("target_entity_id", "")
+                target_fan_mode = validated_input_snapshot.get("target_fan_mode", "")
+                bound_fan_mode_digest = validated_input_snapshot.get("expected_fan_mode_allowlist_digest")
+
+                # 1. Re-verify target entity remains in climate allowlist
+                try:
+                    current_allowlist = validate_climate_allowlist()
+                except Exception as exc:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=f"Approval invalidated: Climate allowlist is invalid or unconfigured at dispatch: {exc}",
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                if target_entity not in current_allowlist:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            f"Approval invalidated: Target climate entity '{target_entity}' "
+                            "is not allowlisted at dispatch."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                # 2. Re-verify server-side fan-mode allowlist and digest binding
+                try:
+                    current_fan_mode_allowlist = validate_climate_fan_mode_allowlist(allowlist=current_allowlist)
+                    permitted_modes = current_fan_mode_allowlist.get(target_entity)
+                    curr_fan_mode_digest = (
+                        compute_climate_fan_mode_allowlist_digest(target_entity, permitted_modes)
+                        if permitted_modes is not None
+                        else None
+                    )
+                except Exception as exc:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            "Approval invalidated: Climate fan-mode allowlist configuration "
+                            f"is invalid at dispatch: {exc}"
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                if permitted_modes is None or target_fan_mode not in permitted_modes:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            f"Approval invalidated: Target fan mode '{target_fan_mode}' for entity '{target_entity}' "
+                            "is no longer permitted in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={
+                            "target_entity_id": target_entity,
+                            "target_fan_mode": target_fan_mode,
+                        },
+                    )
+
+                if curr_fan_mode_digest != bound_fan_mode_digest:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            "Approval invalidated: Climate fan-mode allowlist configuration for entity "
+                            f"'{target_entity}' was modified after approval was granted."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={
+                            "target_entity_id": target_entity,
+                            "bound_fan_mode_allowlist_digest": bound_fan_mode_digest,
+                            "current_fan_mode_allowlist_digest": curr_fan_mode_digest,
                         },
                     )
 

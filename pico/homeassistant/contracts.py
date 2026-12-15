@@ -422,3 +422,69 @@ class ClimateModeActuationResult(BaseModel):
     verification_details: dict[str, Any] = Field(default_factory=dict)
     message: str
     physical_device_connectivity_claimed: bool = False
+
+
+
+class ClimateFanModePlan(BaseModel):
+    """Milestone P7.4.2.6: Read-only feasibility assessment for a requested climate fan mode.
+
+    This plan is an assessment only. It is not an approval ticket, executable command,
+    or authorization to actuate or alter physical climate state.
+    """
+
+    __test__ = False
+    plan_id: str
+    entity_id: str
+    current_fan_mode: str | None = None
+    fan_modes: list[str] = Field(default_factory=list)
+    supported_features: int | None = None
+    requested_fan_mode: str
+    fan_mode_authorized: bool = False
+    fan_mode_authorization_reason: str | None = None
+    readiness_status: str
+    is_feasible: bool = False
+    is_mutation_needed: bool = False
+    preconditions: list[str] = Field(default_factory=list)
+    expected_postconditions: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    input_digest: str
+    data_classification: str = "INTERNAL"
+    is_mutation_performed: bool = False
+    physical_device_connectivity_claimed: bool = False
+
+
+class ClimateFanModeActuationPlan(BaseModel):
+    """Milestone P7.4.2.6: Consequential climate fan-mode actuation action plan."""
+
+    __test__ = False
+    plan_id: str
+    entity_id: str
+    requested_fan_mode: str
+    current_fan_mode: str | None = None
+    fan_modes: list[str] = Field(default_factory=list)
+    supported_features: int | None = None
+    service: str = "climate.set_fan_mode"
+    state_readiness: str = "ready"
+    is_mutation_needed: bool
+    preconditions: list[str]
+    expected_postconditions: list[str]
+    input_digest: str
+    expires_at: str
+    data_classification: str = "INTERNAL"
+    is_mutation_performed: bool = False
+    physical_device_connectivity_claimed: bool = False
+
+
+class ClimateFanModeActuationResult(BaseModel):
+    """Milestone P7.4.2.6: Structured execution and independent verification outcome for fan-mode actuation."""
+
+    __test__ = False
+    success: bool
+    entity_id: str
+    requested_fan_mode: str
+    reported_fan_mode: str | None = None
+    dispatch_status: str
+    verification_status: str
+    verification_details: dict[str, Any] = Field(default_factory=dict)
+    message: str
+    physical_device_connectivity_claimed: bool = False

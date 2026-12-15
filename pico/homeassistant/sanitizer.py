@@ -38,6 +38,8 @@ APPROVED_ATTRIBUTE_KEYS = {
     "humidity",
     "hvac_action",
     "hvac_modes",
+    "fan_mode",
+    "fan_modes",
     "brightness",
     "color_temp",
     "is_volume_muted",
