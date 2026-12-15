@@ -6,6 +6,7 @@ import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+
 import httpx
 
 from pico.capabilities.base import VerificationResult
@@ -2720,6 +2721,12 @@ class HomeAssistantClimateActuationService:
             "fan_mode": valid_mode,
         }
 
+        if lock_repo is not None and lock_token is not None:
+            if not lock_repo.mark_dispatching(entity_id=valid_entity_id, owner_token=lock_token):
+                raise AuthorizationError(
+                    f"Lost entity dispatch lock ownership for '{valid_entity_id}' before POST."
+                )
+
         owns_client = self._http_client is None
         client = (
             self._http_client
@@ -2798,7 +2805,12 @@ class HomeAssistantClimateActuationService:
             logger.error("Climate fan-mode actuation dispatch failed: %s", type(exc).__name__)
             raise ConnectionError(f"Climate fan-mode actuation dispatch failed: {type(exc).__name__}")
         except asyncio.CancelledError:
-            _release_held_lock()
+            if lock_repo is not None and lock_token is not None:
+                lock_repo.mark_uncertain_hold(
+                    entity_id=valid_entity_id,
+                    owner_token=lock_token,
+                    reason=f"Ambiguous cancelled dispatch for '{valid_entity_id}'.",
+                )
             raise
         finally:
             if owns_client:

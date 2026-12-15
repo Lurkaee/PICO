@@ -83,6 +83,27 @@ class HomeAssistantDispatchLockRepository:
             return token
         return None
 
+    def mark_dispatching(
+        self,
+        *,
+        entity_id: str,
+        owner_token: str,
+    ) -> bool:
+        """Transition a 'held' preflight lock to non-reclaimable 'dispatching' immediately before POST."""
+        stmt = (
+            update(HomeAssistantEntityDispatchLock)
+            .where(
+                HomeAssistantEntityDispatchLock.entity_id == entity_id,
+                HomeAssistantEntityDispatchLock.owner_token == owner_token,
+                HomeAssistantEntityDispatchLock.status == "held",
+            )
+            .values(status="dispatching")
+            .execution_options(synchronize_session=False)
+        )
+        res = self.db.execute(stmt)
+        self.db.commit()
+        return res.rowcount == 1
+
     def mark_uncertain_hold(
         self,
         *,
@@ -90,14 +111,14 @@ class HomeAssistantDispatchLockRepository:
         owner_token: str,
         reason: str,
     ) -> bool:
-        """Transition an active held lock to 'uncertain_hold' after an ambiguous dispatch timeout."""
+        """Transition an active held/dispatching lock to 'uncertain_hold' after an ambiguous dispatch."""
         now = utc_now()
         stmt = (
             update(HomeAssistantEntityDispatchLock)
             .where(
                 HomeAssistantEntityDispatchLock.entity_id == entity_id,
                 HomeAssistantEntityDispatchLock.owner_token == owner_token,
-                HomeAssistantEntityDispatchLock.status == "held",
+                HomeAssistantEntityDispatchLock.status.in_(("held", "dispatching")),
             )
             .values(
                 status="uncertain_hold",
@@ -118,7 +139,9 @@ class HomeAssistantDispatchLockRepository:
         allow_uncertain_release: bool = False,
     ) -> bool:
         """Release the lock only if owned by owner_token (and not in uncertain_hold unless explicitly reconciled)."""
-        allowed_statuses = ("held", "uncertain_hold") if allow_uncertain_release else ("held",)
+        allowed_statuses = (
+            ("held", "dispatching", "uncertain_hold") if allow_uncertain_release else ("held", "dispatching")
+        )
         stmt = (
             delete(HomeAssistantEntityDispatchLock)
             .where(
@@ -140,11 +163,7 @@ class HomeAssistantDispatchLockRepository:
         ]
         if owner_token is not None:
             conditions.append(HomeAssistantEntityDispatchLock.owner_token == owner_token)
-        stmt = (
-            delete(HomeAssistantEntityDispatchLock)
-            .where(*conditions)
-            .execution_options(synchronize_session=False)
-        )
+        stmt = delete(HomeAssistantEntityDispatchLock).where(*conditions).execution_options(synchronize_session=False)
         res = self.db.execute(stmt)
         self.db.commit()
         return res.rowcount == 1
