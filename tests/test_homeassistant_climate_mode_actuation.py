@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import Any
 
@@ -5,14 +6,15 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy.orm import Session
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
 from pico.capabilities.base import RiskTier
 from pico.capabilities.homeassistant.ha_actuation import (
     HomeAssistantClimateModeActuationCapability,
     HomeAssistantClimateModeActuationInput,
 )
-from pico.capabilities.registry import registry
+from pico.capabilities.registry import CapabilityRegistry, registry
 from pico.core.config import settings
 from pico.core.errors import AuthorizationError, ValidationError
 from pico.homeassistant.actuation import (
@@ -29,6 +31,7 @@ from pico.homeassistant.contracts import (
     ClimateModePlan,
 )
 from pico.main import app
+from pico.models.tool_execution import ToolExecution
 from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.tool_execution_repo import ToolExecutionRepository
 from pico.services.execution_engine import ToolExecutionEngine, compute_input_digest
@@ -594,6 +597,8 @@ async def test_stale_current_state_blocks_dispatch(db_session: Session, monkeypa
 
         result_exec = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
         assert result_exec.status == "failed"
+        assert result_exec.output_json is not None
+        assert result_exec.output_json["dispatch_status"] == "blocked_precondition"
         assert len(state_box["mutation_calls"]) == 0
 
 
@@ -1119,6 +1124,8 @@ async def test_stale_advertised_hvac_modes_blocks_dispatch(
 
         result_exec = await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
         assert result_exec.status == "failed"
+        assert result_exec.output_json is not None
+        assert result_exec.output_json["dispatch_status"] == "blocked_precondition"
         assert len(state_box["mutation_calls"]) == 0
 
 
@@ -1192,3 +1199,140 @@ async def test_mode_planner_enforces_every_required_parent_gate(
         assert plan.is_mutation_performed is False
         assert any(gate_name in reason for reason in plan.reasons)
         assert len(state_box["mutation_calls"]) == 0
+
+
+@pytest.mark.anyio
+async def test_central_execution_gate_rejects_missing_approval_secret_before_claim(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Central ExecutionEngine physical-actuation gate rejects missing APPROVAL_SECRET_TOKEN before DB claim."""
+    transport, state_box = make_mock_climate_mode_transport(initial_state="heat")
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        act_service = HomeAssistantClimateActuationService(
+            readonly_client=HomeAssistantClient(http_client=http_client),
+            http_client=http_client,
+        )
+        custom_cap = HomeAssistantClimateModeActuationCapability(service=act_service)
+        monkeypatch.setattr(
+            registry,
+            "_capabilities",
+            {**registry._capabilities, "homeassistant.allowlisted_climate_mode_actuate": custom_cap},
+        )
+
+        engine = ToolExecutionEngine(db_session, registry)
+        with trusted_climate_mode_snapshot(
+            entity_id=TEST_CLIMATE_A,
+            target_hvac_mode="cool",
+            current_hvac_mode="heat",
+            hvac_modes=["heat", "cool", "off", "fan_only"],
+        ):
+            execution = engine.submit(
+                capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                caller_permissions={"homeassistant:actuate"},
+            )
+        approved = engine.approve(
+            execution.id,
+            approver="operator@pico.local",
+            approval_token=MOCK_APPROVAL_SECRET,
+        )
+        assert approved.status == "queued"
+
+        # Unset APPROVAL_SECRET_TOKEN after approval but before ExecutionEngine.execute()
+        monkeypatch.setattr(settings, "APPROVAL_SECRET_TOKEN", "")
+        with pytest.raises(AuthorizationError):
+            await engine.execute(execution.id, caller_permissions={"homeassistant:actuate"})
+
+        # Verify central gate rejected BEFORE DB atomic claim
+        repo = ToolExecutionRepository(db_session)
+        rec = repo.get_by_id(execution.id)
+        assert rec is not None
+        assert rec.status == "queued"
+        metadata = rec.metadata_json or {}
+        assert not metadata.get("dispatch_consumed")
+        assert not metadata.get("dispatched_at")
+
+        ledger_events = EventLedgerRepository(db_session).list_events(execution_id=execution.id)
+        denied_events = [e for e in ledger_events if e.event_type == "authorization_denied"]
+        assert len(denied_events) >= 1
+        assert "Physical actuation dispatch rejected" in (denied_events[-1].payload_json or {}).get("reason", "")
+        assert len(state_box["mutation_calls"]) == 0
+
+
+@pytest.mark.anyio
+async def test_mode_actuation_concurrent_atomic_claims(monkeypatch: pytest.MonkeyPatch, test_engine: Engine) -> None:
+    """Concurrent ExecutionEngine.execute() calls on separate sessions allow at most one atomic claim and dispatch."""
+    SessionLocalTest = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+    transport, state_box = make_mock_climate_mode_transport(initial_state="heat")
+
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        ro_client = HomeAssistantClient(http_client=http_client)
+        service1 = HomeAssistantClimateActuationService(readonly_client=ro_client, http_client=http_client)
+        service2 = HomeAssistantClimateActuationService(readonly_client=ro_client, http_client=http_client)
+        assert service1._dispatched_executions is not service2._dispatched_executions
+
+        reg1 = CapabilityRegistry()
+        reg1.register(HomeAssistantClimateModeActuationCapability(service=service1))
+        reg2 = CapabilityRegistry()
+        reg2.register(HomeAssistantClimateModeActuationCapability(service=service2))
+        perms = {"homeassistant:actuate"}
+
+        with SessionLocalTest() as session1, SessionLocalTest() as session2:
+            engine1 = ToolExecutionEngine(session1, reg1)
+            engine2 = ToolExecutionEngine(session2, reg2)
+
+            with trusted_climate_mode_snapshot(
+                entity_id=TEST_CLIMATE_A,
+                target_hvac_mode="cool",
+                current_hvac_mode="heat",
+                hvac_modes=["heat", "cool", "off", "fan_only"],
+            ):
+                item = engine1.submit(
+                    capability_id="homeassistant.allowlisted_climate_mode_actuate",
+                    input_data={"target_entity_id": TEST_CLIMATE_A, "target_hvac_mode": "cool"},
+                    caller_permissions=perms,
+                )
+            approved = engine1.approve(
+                item.id,
+                approver="operator@pico.local",
+                approval_token=MOCK_APPROVAL_SECRET,
+            )
+            assert approved.status == "queued"
+            assert len(state_box["mutation_calls"]) == 0
+
+            barrier = asyncio.Barrier(2)
+            res1, res2 = await asyncio.gather(
+                engine1.execute(item.id, caller_permissions=perms, claim_barrier=barrier),
+                engine2.execute(item.id, caller_permissions=perms, claim_barrier=barrier),
+                return_exceptions=True,
+            )
+
+            results = [res1, res2]
+            succeeded = [r for r in results if isinstance(r, ToolExecution) and r.status == "succeeded"]
+            failed = [r for r in results if isinstance(r, AuthorizationError)]
+
+            assert len(succeeded) == 1, f"Expected exactly 1 succeeded, got {len(succeeded)}: {results}"
+            assert succeeded[0].verification_status == "passed"
+            assert succeeded[0].output_json is not None
+            assert succeeded[0].output_json.get("verification_status") == "verified"
+            assert succeeded[0].output_json.get("dispatch_status") == "accepted"
+
+            assert len(failed) == 1, f"Expected exactly 1 AuthorizationError, got {len(failed)}: {results}"
+            err_msg = str(failed[0]).lower()
+            assert "could not be claimed" in err_msg or "concurrent dispatch conflict" in err_msg
+
+            assert len(state_box["mutation_calls"]) == 1
+            assert state_box["mutation_calls"][0]["body"] == {
+                "entity_id": TEST_CLIMATE_A,
+                "hvac_mode": "cool",
+            }
+
+            with SessionLocalTest() as verify_session:
+                final_rec = ToolExecutionRepository(verify_session).get_by_id(item.id)
+                assert final_rec is not None
+                assert final_rec.status == "succeeded"
+                assert (final_rec.metadata_json or {}).get("dispatch_consumed") is True
+                events = [e.event_type for e in EventLedgerRepository(verify_session).list_events(execution_id=item.id)]
+                assert "execution_started" in events
+                assert "authorization_denied" in events
+                assert "execution_succeeded" in events

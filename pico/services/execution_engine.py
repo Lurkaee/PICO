@@ -218,6 +218,7 @@ class ToolExecutionEngine:
                         "homeassistant.allowlisted_switch_actuate",
                         "homeassistant.allowlisted_climate_setpoint_actuate",
                         "homeassistant.allowlisted_climate_dual_setpoint_actuate",
+                        "homeassistant.allowlisted_climate_mode_actuate",
                     )
                     else "Application launch"
                     if execution.capability_id == "os.launch_application"
@@ -366,6 +367,7 @@ class ToolExecutionEngine:
                 "homeassistant.allowlisted_switch_actuate",
                 "homeassistant.allowlisted_climate_setpoint_actuate",
                 "homeassistant.allowlisted_climate_dual_setpoint_actuate",
+                "homeassistant.allowlisted_climate_mode_actuate",
             ):
                 from pico.homeassistant.actuation import validate_approval_secret_configuration
                 try:
