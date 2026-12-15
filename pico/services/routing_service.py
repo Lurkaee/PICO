@@ -1,7 +1,19 @@
 from typing import Any
+
 from pydantic import BaseModel, Field
 
+from pico.core.classification import (
+    CLASSIFICATION_SEVERITY,
+    VALID_CLASSIFICATIONS,
+)
+from pico.core.classification import (
+    compute_effective_classification as _compute_effective_classification,
+)
+from pico.core.classification import (
+    normalize_classification as _normalize_classification,
+)
 from pico.core.config import settings
+from pico.core.content_scanner import get_content_scanner
 from pico.core.errors import ValidationError
 from pico.core.id_gen import generate_id
 
@@ -23,13 +35,8 @@ class StepRoutingDecision(BaseModel):
 class RoutingService:
     """Deterministic, policy-driven model router for PICO."""
 
-    VALID_CLASSIFICATIONS = {"PUBLIC", "INTERNAL", "SENSITIVE", "SECRET"}
-    CLASSIFICATION_SEVERITY: dict[str, int] = {
-        "PUBLIC": 0,
-        "INTERNAL": 1,
-        "SENSITIVE": 2,
-        "SECRET": 3,
-    }
+    VALID_CLASSIFICATIONS = set(VALID_CLASSIFICATIONS)
+    CLASSIFICATION_SEVERITY: dict[str, int] = dict(CLASSIFICATION_SEVERITY)
     REASONING_CATEGORIES = {"planning", "coding", "verification"}
     ROUTINE_CATEGORIES = {"intent_classification", "entity_extraction", "summarization", "general_chat"}
 
@@ -38,12 +45,7 @@ class RoutingService:
 
     def normalize_classification(self, classification: str | None) -> str:
         """Enforce invariant: missing or ambiguous classification defaults to private (INTERNAL)."""
-        if not classification or not isinstance(classification, str):
-            return "INTERNAL"
-        upper = classification.strip().upper()
-        if upper not in self.VALID_CLASSIFICATIONS:
-            return "INTERNAL"
-        return upper
+        return _normalize_classification(classification)
 
     def compute_effective_classification(
         self, classifications: list[str | None] | tuple[str | None, ...] | set[str | None]
@@ -56,20 +58,7 @@ class RoutingService:
         - Mixed-classification context defaults to the highest severity level and remains local.
         - Returns 'INTERNAL' if empty.
         """
-        if not classifications:
-            return "INTERNAL"
-
-        max_severity = 0
-        effective = "PUBLIC"
-
-        for c in classifications:
-            norm = self.normalize_classification(c)
-            sev = self.CLASSIFICATION_SEVERITY.get(norm, 1)
-            if sev > max_severity:
-                max_severity = sev
-                effective = norm
-
-        return effective
+        return _compute_effective_classification(classifications)
 
     def resolve_route(
         self,
@@ -78,6 +67,7 @@ class RoutingService:
         context_classifications: list[str | None] | tuple[str | None, ...] | None = None,
         requested_profile: str | None = None,
         cloud_approved: bool = False,
+        contents: list[str] | None = None,
     ) -> StepRoutingDecision:
         """Resolve model route based strictly on deterministic policy invariants."""
         decision_id = generate_id("route")
@@ -87,6 +77,11 @@ class RoutingService:
             items_to_evaluate.extend(context_classifications)
         if data_classification is not None:
             items_to_evaluate.append(data_classification)
+        if contents:
+            scanner = get_content_scanner()
+            for text in contents:
+                scan_res = scanner.scan(text, existing_classification=data_classification)
+                items_to_evaluate.append(scan_res.effective_classification)
 
         if items_to_evaluate:
             classification = self.compute_effective_classification(items_to_evaluate)

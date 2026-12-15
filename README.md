@@ -40,7 +40,7 @@ PICO **is** an orchestrated coordinator designed to operate reliably under stric
 
 PICO operates on six core architectural invariants:
 
-1. **Classification Before Invocation:** Effective context is classified during compilation — considering user input, history, memory, retrieval, and tool outputs — before any model provider is selected or called.
+1. **Classification Before Invocation:** Effective context is classified during ingestion and compilation — combining caller-declared metadata with deterministic local-only `ContentScanner` detection (`MAX(existing, caller, detected)`) across user input, history, memory, retrieval, and tool outputs — before any model provider is selected or called. Deterministic scanning significantly reduces accidental exposure of structured secrets and PII, though no pattern-based scanner can guarantee 100% detection of arbitrary unstructured data (unclassified items default to `INTERNAL`).
 2. **Local Pinning of Non-Public Data:** Any context classified as `INTERNAL`, `SENSITIVE`, or `SECRET` must remain local. Cloud providers may receive only explicitly `PUBLIC` effective context.
 3. **No Silent Privacy Downgrades:** Local data cannot be converted to `PUBLIC` through transformations, summarization, or context manipulation.
 4. **Fail-Closed Provider Gate:** If classification fails, context sensitivity is unknown, or cloud credentials are missing, the gateway defaults to local execution or halts closed with a `PrivacyViolationError`.
@@ -83,7 +83,7 @@ The table below reflects verified repository reality. Distinguish operational fe
 | Phase / Slice | Subsystem | Status | Operational Capabilities | Automated Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **P0 / B1** | Core Persistence & Gateway Baseline | **IMPLEMENTED** | SQLite WAL, relational models, Alembic migrations, think-behavior precedence. | `tests/test_db_persistence.py`, `tests/test_ollama_provider.py` |
-| **P1** | Central Privacy Gate | **IMPLEMENTED** | Classification hierarchy (`SECRET` > `SENSITIVE` > `INTERNAL` > `PUBLIC`), `RULE_PRIVATE_LOCAL_PIN`, fail-closed routing. | `tests/test_routing_service.py`, `tests/test_cloud_provider.py` |
+| **P1** | Central Privacy Gate | **IMPLEMENTED** | Monotonic classification (`SECRET` > `SENSITIVE` > `INTERNAL` > `PUBLIC`), deterministic local `ContentScanner`, `RULE_PRIVATE_LOCAL_PIN`, fail-closed `CloudProvider` scan. | `tests/test_routing_service.py`, `tests/test_cloud_provider.py`, `tests/test_content_scanner.py` |
 | **P2 / P4** | Context Compiler v0 | **IMPLEMENTED** | Conservative token budgeting (`max_prompt_budget` = 3328 / 4096), ChatML & OpenAI framing overhead accounting. | `tests/test_context_compiler.py` (22 tests) |
 | **P3** | Four-Part Memory Subsystem | **IMPLEMENTED** | Working memory, Episodic time-indexed log, Semantic FTS5 full-text search, Procedural skills state machine. | `tests/test_memory_api.py`, `tests/test_memory_service.py` |
 | **P5** | Capability Registry | **IMPLEMENTED** | Typed allowlisted tools, risk tiers (`READ_ONLY`, `MUTATION_REVERSIBLE`, `CONSEQUENTIAL`), Pydantic v2 validation. | `tests/test_capability_registry.py` |
