@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Any
+
 from sqlalchemy.orm import Session
 
+from pico.core.content_scanner import get_content_scanner
 from pico.core.errors import NotFoundError
 from pico.models.episodic_memory import EpisodicMemoryItem
 from pico.models.procedural_memory import ProceduralMemoryItem
@@ -43,6 +45,10 @@ class MemoryService:
         ttl_seconds: int | None = None,
         metadata_json: dict[str, Any] | None = None,
     ) -> WorkingMemoryItem:
+        scan_result = get_content_scanner().scan(
+            f"{key}\n{content}",
+            caller_classification=data_classification,
+        )
         return self.working_repo.put(
             session_id=session_id,
             key=key,
@@ -50,7 +56,7 @@ class MemoryService:
             item_type=item_type,
             task_id=task_id,
             project_id=project_id,
-            data_classification=data_classification,
+            data_classification=scan_result.effective_classification,
             source_provenance=source_provenance,
             ttl_seconds=ttl_seconds,
             metadata_json=metadata_json,
@@ -91,6 +97,10 @@ class MemoryService:
         deduplication_key: str | None = None,
         metadata_json: dict[str, Any] | None = None,
     ) -> EpisodicMemoryItem:
+        scan_result = get_content_scanner().scan(
+            description,
+            caller_classification=data_classification,
+        )
         return self.episodic_repo.record_event(
             event_type=event_type,
             description=description,
@@ -99,7 +109,7 @@ class MemoryService:
             task_id=task_id,
             project_id=project_id,
             session_id=session_id,
-            data_classification=data_classification,
+            data_classification=scan_result.effective_classification,
             is_inferred=is_inferred,
             deduplication_key=deduplication_key,
             metadata_json=metadata_json,
@@ -157,6 +167,11 @@ class MemoryService:
         task_id: str | None = None,
         metadata_json: dict[str, Any] | None = None,
     ) -> tuple[SemanticMemoryItem, bool]:
+        scan_text = "\n".join(p for p in (subject, predicate, object, content) if p)
+        scan_result = get_content_scanner().scan(
+            scan_text,
+            caller_classification=data_classification,
+        )
         return self.semantic_repo.save_fact(
             subject=subject,
             predicate=predicate,
@@ -165,7 +180,7 @@ class MemoryService:
             entity_type=entity_type,
             confidence=confidence,
             is_verified=is_verified,
-            data_classification=data_classification,
+            data_classification=scan_result.effective_classification,
             source_provenance=source_provenance,
             project_id=project_id,
             task_id=task_id,
@@ -225,6 +240,11 @@ class MemoryService:
         source_provenance: str = "user:manual_procedure",
         metadata_json: dict[str, Any] | None = None,
     ) -> ProceduralMemoryItem:
+        scan_text = f"{name}\n{description}\n{steps_json!r}"
+        scan_result = get_content_scanner().scan(
+            scan_text,
+            caller_classification=data_classification,
+        )
         return self.procedural_repo.create(
             name=name,
             description=description,
@@ -234,7 +254,7 @@ class MemoryService:
             required_capabilities_json=required_capabilities_json,
             expected_effects_json=expected_effects_json,
             verification_criteria_json=verification_criteria_json,
-            data_classification=data_classification,
+            data_classification=scan_result.effective_classification,
             source_provenance=source_provenance,
             metadata_json=metadata_json,
         )

@@ -2,11 +2,14 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, sessionmaker
 
+from pico.core.classification import max_classification
 from pico.core.config import settings
+from pico.core.content_scanner import get_content_scanner
 from pico.core.errors import EntityNotFoundError, ValidationError
 from pico.core.id_gen import generate_id
 from pico.db.session import get_db
@@ -20,15 +23,16 @@ from pico.providers.types import (
     TokenEvent,
 )
 from pico.repositories.conversation_repo import ConversationRepository
+from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.message_repo import MessageRepository
 from pico.repositories.routing_decision_repo import RoutingDecisionRepository
-from pico.schemas.chat import ChatStreamRequest
 from pico.scheduler import (
     PriorityClass,
     SchedulingRequest,
     WorkerRole,
     get_scheduler,
 )
+from pico.schemas.chat import ChatStreamRequest
 from pico.services.context_compiler import ContextCompiler
 from pico.services.routing_service import RoutingService, StepRoutingDecision
 
@@ -63,9 +67,14 @@ async def chat_stream(
     if not conversation:
         raise EntityNotFoundError("Conversation", payload.conversation_id)
 
-    # 2. Normalize classification & persist user message
+    # 2. Scan incoming user message & persist with monotonic effective classification
     routing_service = RoutingService()
-    classification = routing_service.normalize_classification(payload.data_classification)
+    scanner = get_content_scanner()
+    user_scan = scanner.scan(
+        payload.message,
+        caller_classification=payload.data_classification,
+    )
+    classification = user_scan.effective_classification
 
     user_msg_id = generate_id("msg")
     user_message = msg_repo.create(
@@ -75,6 +84,25 @@ async def chat_stream(
         content=payload.message,
         data_classification=classification,
     )
+
+    if user_scan.upgraded:
+        ledger_repo = EventLedgerRepository(db)
+        ledger_repo.append(
+            event_type="content_classification_upgraded",
+            correlation_id=payload.conversation_id,
+            payload_json={
+                "source": f"msg:{user_msg_id}",
+                "original_classification": user_scan.original_classification,
+                "detected_classification": user_scan.detected_classification,
+                "effective_classification": user_scan.effective_classification,
+                "detection_category": user_scan.detection_category,
+                "rule_ids": user_scan.rule_ids,
+                "confidence": user_scan.confidence,
+                "scanner_version": user_scan.scanner_version,
+                "reason": user_scan.reason,
+            },
+            data_classification=classification,
+        )
 
     # 3. Compile context via ContextCompiler (budgeting, ranking, provenance, fail-closed classification)
     compiler = ContextCompiler()
@@ -201,13 +229,21 @@ async def chat_stream(
                         write_msg_repo = MessageRepository(write_db)
                         write_route_repo = RoutingDecisionRepository(write_db)
 
+                        assistant_scan = scanner.scan(
+                            full_response,
+                            existing_classification=effective_classification,
+                        )
+                        assistant_classification = max_classification(
+                            effective_classification,
+                            assistant_scan.effective_classification,
+                        )
                         assistant_msg_id = generate_id("msg")
                         write_msg_repo.create(
                             message_id=assistant_msg_id,
                             conversation_id=payload.conversation_id,
                             role="assistant",
                             content=full_response,
-                            data_classification=effective_classification,
+                            data_classification=assistant_classification,
                             token_count=event.completion_tokens,
                         )
 

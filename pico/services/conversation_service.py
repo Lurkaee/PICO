@@ -1,6 +1,8 @@
 from typing import Any
+
 from sqlalchemy.orm import Session
 
+from pico.core.content_scanner import get_content_scanner
 from pico.core.errors import EntityNotFoundError
 from pico.core.id_gen import generate_id
 from pico.repositories.conversation_repo import ConversationRepository
@@ -79,12 +81,16 @@ class ConversationService:
             raise EntityNotFoundError("Conversation", conversation_id)
 
         msg_id = generate_id("msg")
+        scan_result = get_content_scanner().scan(
+            payload.content,
+            caller_classification=payload.data_classification,
+        )
         message = self.message_repo.create(
             message_id=msg_id,
             conversation_id=conversation_id,
             role=payload.role,
             content=payload.content,
-            data_classification=payload.data_classification,
+            data_classification=scan_result.effective_classification,
             token_count=payload.token_count,
             metadata_json=payload.metadata,
         )

@@ -241,7 +241,13 @@ sequenceDiagram
    - **PUBLIC-only Cloud Rule**: Only context payloads whose effective classification is strictly `PUBLIC` may be routed to external cloud models, and only when `CLOUD_ENABLED=true`.
    - **Hard Local Pin**: Any payload containing `INTERNAL`, `SENSITIVE`, `SECRET`, missing, or unknown classifications is strictly pinned to local execution or fails closed.
    - **Zero Secret Leakage**: API keys, bearer tokens, and credentials live exclusively in server-side environment variables and are scrubbed from all prompt assembly, logs, and client responses.
-   - **Defense in Depth**: Verification checks exist at the Router, API endpoint, and inside the Cloud Provider adapter itself.
+   - **Defense in Depth**: Verification checks exist at the Router, API endpoint, and inside the Cloud Provider adapter itself (`CloudProvider.stream_chat` independently re-scans every `ChatMessage` before dispatch).
+2. **Automatic Content Classification & Privacy Scanner (`pico.core.content_scanner`)**:
+   - **Caller-Declared vs. Automatically Detected**: Caller-supplied `data_classification` acts solely as a minimum baseline, never an authoritative declaration. The effective classification is monotonically computed as `MAX(existing_source_classification, caller_declared_classification, scanner_detected_classification)` via `pico.core.classification`.
+   - **Monotonic Guarantee**: No user, model, tool, transformation, or memory operation can lower an established classification. Missing or invalid labels fail closed to `INTERNAL`.
+   - **Deterministic, Local-Only Coverage**: Runs entirely offline with bounded, chunked linear regexes and checksum validation (Luhn for payment cards, ISO 7064 MOD-97 for IBANs, SSA rules for US SSNs). Detects `SECRET` credentials (private-key blocks, cloud/platform tokens, JWTs, Bearer tokens, DB connection strings, contextual credential assignments) and `SENSITIVE` PII (emails, formatted phone numbers, payment cards, SSNs, IBANs). Extensible via `ContentScanner.register_recognizer()`.
+   - **False-Positive / False-Negative Considerations**: Placeholder filtering avoids flagging common documentation placeholders (`YOUR_API_KEY`, `<token>`, `os.getenv(...)`, `user@example.com`, invalid checksums). Because deterministic pattern matching cannot guarantee detection of arbitrary or unstructured secrets/PII, PICO keeps `INTERNAL` as the default for unclassified/ambiguous inputs.
+   - **Failure Behavior**: Scanner uncertainty or execution exceptions never produce `PUBLIC`; `CloudProvider` fails closed (`ProviderConfigurationError`) and records a redacted security event without raw secrets or PII.
 2. **Model Profiles**:
    - `local-small`: Default Ollama model (`qwen3.5:2b`), context window 4096 tokens, `think=False` by default for fast, bounded routine tasks.
    - `local-mid`: Candidate Ollama model (`qwen3.5:4b`), enabled only after benchmark validation on host hardware.

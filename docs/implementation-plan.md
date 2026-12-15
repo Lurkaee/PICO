@@ -36,7 +36,8 @@ PICO's implementation proceeds through verified, reviewable vertical slices. Eac
 - [x] **P1.2 Strict Local Pinning**: Non-`PUBLIC` context is strictly prohibited from cloud processing (`RULE_PRIVATE_LOCAL_PIN`). Zero non-`PUBLIC` data sent to cloud.
 - [x] **P1.3 Cloud Eligibility Gate**: Cloud inference strictly requires `PUBLIC` context and explicit `CLOUD_ENABLED=true`.
 - [x] **P1.4 Defense-in-Depth Verification**: Safeguards enforced at Router, chat streaming endpoint, and inside `CloudProvider.stream_chat`.
-- **Status**: **COMPLETED & VERIFIED** (`tests/test_routing_service.py`, `tests/test_chat_stream_api.py`, `tests/test_cloud_provider.py`).
+- [x] **P1.5 Automatic Content Classification & Privacy Scanner**: Deterministic, local-only `ContentScanner` (`pico/core/content_scanner.py`) integrated into chat ingestion, `ConversationService`, `MemoryService` (working, episodic, semantic, procedural), `ContextCompiler`, `RoutingService`, and independent `CloudProvider` pre-dispatch verification with monotonic `MAX(existing, caller, detected)` enforcement and fail-closed cloud blocking.
+- **Status**: **COMPLETED & VERIFIED** (`tests/test_routing_service.py`, `tests/test_chat_stream_api.py`, `tests/test_cloud_provider.py`, `tests/test_content_scanner.py`).
 
 ### Milestone P2: Context Compiler v0
 - [x] **P2.1 Typed Context Items**: Context items with role, item type, content, token count, priority, and explicit source provenance (`msg:`, `proj:`, `task:`, `system:`, `mem:`).

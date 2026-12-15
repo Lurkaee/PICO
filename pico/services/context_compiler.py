@@ -1,8 +1,20 @@
 import math
 import re
 from typing import Any, Callable, Literal
+
 from sqlalchemy.orm import Session
 
+from pico.core.classification import (
+    CLASSIFICATION_SEVERITY,
+    VALID_CLASSIFICATIONS,
+)
+from pico.core.classification import (
+    compute_effective_classification as _compute_effective_classification,
+)
+from pico.core.classification import (
+    normalize_classification as _normalize_classification,
+)
+from pico.core.content_scanner import ContentScanner, get_content_scanner
 from pico.core.errors import ValidationError
 from pico.providers.types import ChatMessage
 from pico.repositories.conversation_repo import ConversationRepository
@@ -65,13 +77,8 @@ class ContextCompiler:
     METHOD_TIKTOKEN_O200K = "tiktoken-o200k"
     METHOD_TIKTOKEN_CL100K = "tiktoken-cl100k"
 
-    VALID_CLASSIFICATIONS = {"PUBLIC", "INTERNAL", "SENSITIVE", "SECRET"}
-    CLASSIFICATION_SEVERITY: dict[str, int] = {
-        "PUBLIC": 0,
-        "INTERNAL": 1,
-        "SENSITIVE": 2,
-        "SECRET": 3,
-    }
+    VALID_CLASSIFICATIONS = set(VALID_CLASSIFICATIONS)
+    CLASSIFICATION_SEVERITY: dict[str, int] = dict(CLASSIFICATION_SEVERITY)
 
     # Framing overhead per ChatML message: <|im_start|>role\ncontent<|im_end|>\n
     CHATML_PER_MESSAGE_FRAMING = 5
@@ -90,6 +97,7 @@ class ContextCompiler:
         safety_headroom: int = DEFAULT_SAFETY_HEADROOM,
         counting_method: str | None = None,
         custom_counter: Callable[[str], int] | None = None,
+        content_scanner: ContentScanner | None = None,
     ) -> None:
         self.model_name = (model_name or "qwen3.5:2b").lower()
         self.provider = (provider or "ollama").lower()
@@ -97,6 +105,7 @@ class ContextCompiler:
         self.completion_reserve = completion_reserve
         self.safety_headroom = safety_headroom
         self._custom_counter = custom_counter
+        self._scanner = content_scanner or get_content_scanner()
         self._tiktoken_enc = None
 
         # 1. Resolve Chat Template and framing parameters based on active model/provider
@@ -221,12 +230,7 @@ class ContextCompiler:
 
     def normalize_classification(self, classification: str | None) -> str:
         """Enforce fail-closed private invariant: missing or invalid classification -> INTERNAL."""
-        if not classification or not isinstance(classification, str):
-            return "INTERNAL"
-        upper = classification.strip().upper()
-        if upper not in self.VALID_CLASSIFICATIONS:
-            return "INTERNAL"
-        return upper
+        return _normalize_classification(classification)
 
     def compute_effective_classification(self, classifications: list[str]) -> str:
         """Compute the dominant classification among items.
@@ -234,20 +238,7 @@ class ContextCompiler:
         Severity hierarchy: SECRET > SENSITIVE > INTERNAL > PUBLIC.
         Defaults to INTERNAL if empty.
         """
-        if not classifications:
-            return "INTERNAL"
-
-        max_severity = 0
-        effective = "PUBLIC"
-
-        for c in classifications:
-            norm = self.normalize_classification(c)
-            sev = self.CLASSIFICATION_SEVERITY.get(norm, 1)
-            if sev > max_severity:
-                max_severity = sev
-                effective = norm
-
-        return effective
+        return _compute_effective_classification(classifications)
 
     def compile(
         self,
@@ -275,18 +266,35 @@ class ContextCompiler:
         else:
             budget = safe_ceiling
 
-        # 1. Normalize items and compute individual token counts
+        # 1. Normalize items, scan content monotonically, and compute individual token counts
         prepared_items: list[ContextItem] = []
         for it in items:
-            norm_class = self.normalize_classification(it.data_classification)
+            scan_result = self._scanner.scan(
+                it.content,
+                existing_classification=it.data_classification,
+            )
+            norm_class = scan_result.effective_classification
             is_mand = it.is_mandatory or it.item_type in ("system_prompt", "privacy_rule", "safety_directive") or it.priority >= 100 or (it.role == "system" and it.priority >= 90)
             t_count = it.token_count if it.token_count > 0 else self.count_tokens(it.content)
+            updated_meta = dict(it.metadata or {})
+            updated_meta["content_scan"] = {
+                "original_classification": scan_result.original_classification,
+                "detected_classification": scan_result.detected_classification,
+                "effective_classification": scan_result.effective_classification,
+                "detection_category": scan_result.detection_category,
+                "rule_ids": scan_result.rule_ids,
+                "confidence": scan_result.confidence,
+                "scanner_version": scan_result.scanner_version,
+                "upgraded": scan_result.upgraded,
+                "reason": scan_result.reason,
+            }
             prepared_items.append(
                 it.model_copy(
                     update={
                         "data_classification": norm_class,
                         "is_mandatory": is_mand,
                         "token_count": t_count,
+                        "metadata": updated_meta,
                     }
                 )
             )
@@ -646,6 +654,7 @@ class ContextCompiler:
                 )
 
         # 4. Working Memory & Semantic Memory Retrieval (Priority 40, Tier 5)
+        persisted_upgrade = False
         if include_memory:
             # A. Bounded active working memory for session/task
             wmem_repo = WorkingMemoryRepository(db)
@@ -656,14 +665,19 @@ class ContextCompiler:
                 limit=max_memory_items,
             )
             for w in active_wmem:
+                w_content = f"Working State [{w.key}]: {w.content}"
+                w_scan = self._scanner.scan(w_content, existing_classification=w.data_classification)
+                if w_scan.upgraded and w.data_classification != w_scan.effective_classification:
+                    w.data_classification = w_scan.effective_classification
+                    persisted_upgrade = True
                 items.append(
                     ContextItem(
                         id=f"ctx_wmem_{w.id}",
                         item_type="working_memory",
                         role="system",
-                        content=f"Working State [{w.key}]: {w.content}",
+                        content=w_content,
                         source_provenance=f"wmem:{w.id}",
-                        data_classification=self.normalize_classification(w.data_classification),
+                        data_classification=w_scan.effective_classification,
                         priority=40,
                     )
                 )
@@ -683,6 +697,10 @@ class ContextCompiler:
                 else:
                     status_prefix = "Inferred Memory"
                 fact_desc = f"{status_prefix}: {f.content}"
+                f_scan = self._scanner.scan(fact_desc, existing_classification=f.data_classification)
+                if f_scan.upgraded and f.data_classification != f_scan.effective_classification:
+                    f.data_classification = f_scan.effective_classification
+                    persisted_upgrade = True
                 items.append(
                     ContextItem(
                         id=f"ctx_sem_{f.id}",
@@ -690,7 +708,7 @@ class ContextCompiler:
                         role="system",
                         content=fact_desc,
                         source_provenance=f"mem:{f.id}",
-                        data_classification=self.normalize_classification(f.data_classification),
+                        data_classification=f_scan.effective_classification,
                         priority=40,
                     )
                 )
@@ -705,6 +723,11 @@ class ContextCompiler:
             if rec.id == user_message_id:
                 continue
 
+            rec_scan = self._scanner.scan(rec.content, existing_classification=rec.data_classification)
+            if rec_scan.upgraded and rec.data_classification != rec_scan.effective_classification:
+                rec.data_classification = rec_scan.effective_classification
+                persisted_upgrade = True
+
             role = rec.role if rec.role in ("user", "assistant", "system", "tool") else "user"
             items.append(
                 ContextItem(
@@ -713,12 +736,16 @@ class ContextCompiler:
                     role=role,  # type: ignore[arg-type]
                     content=rec.content,
                     source_provenance=f"msg:{rec.id}",
-                    data_classification=self.normalize_classification(rec.data_classification),
+                    data_classification=rec_scan.effective_classification,
                     priority=50,
                 )
             )
 
+        if persisted_upgrade:
+            db.commit()
+
         # 6. Current Triggering User Turn (Priority 90, Tier 2)
+        user_scan = self._scanner.scan(user_content, caller_classification=user_classification)
         items.append(
             ContextItem(
                 id=user_message_id,
@@ -726,7 +753,7 @@ class ContextCompiler:
                 role="user",
                 content=user_content,
                 source_provenance=f"msg:{user_message_id}",
-                data_classification=self.normalize_classification(user_classification),
+                data_classification=user_scan.effective_classification,
                 priority=90,
             )
         )

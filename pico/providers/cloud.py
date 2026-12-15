@@ -1,12 +1,16 @@
 import asyncio
 import http
 import json
+import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
+
 import httpx
 
+from pico.core.classification import normalize_classification
+from pico.core.content_scanner import ContentScanner, get_content_scanner
 from pico.providers.base import ModelProvider
 from pico.providers.errors import (
     ProviderCancelledError,
@@ -26,6 +30,8 @@ from pico.providers.types import (
     TokenEvent,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class CloudProvider(ModelProvider):
     """Configurable OpenAI-compatible cloud provider adapter."""
@@ -38,6 +44,8 @@ class CloudProvider(ModelProvider):
         enabled: bool = False,
         timeout: float = 60.0,
         http_client: httpx.AsyncClient | None = None,
+        content_scanner: ContentScanner | None = None,
+        security_event_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
         self.model_name = model_name or "gpt-4o-mini"
@@ -45,6 +53,8 @@ class CloudProvider(ModelProvider):
         self.enabled = enabled
         self.timeout = timeout
         self._http_client = http_client
+        self._scanner: ContentScanner | None = content_scanner or get_content_scanner()
+        self._security_event_sink = security_event_sink
         self._metadata = ProviderMetadata(
             name="cloud",
             default_model=self.model_name,
@@ -62,6 +72,15 @@ class CloudProvider(ModelProvider):
     async def check_health(self) -> bool:
         """Check if cloud provider is enabled and configured."""
         return bool(self.enabled and self._api_key)
+
+    def _emit_security_event(self, event: dict[str, Any]) -> None:
+        """Log a redacted security event and invoke optional sink without raw secrets/PII."""
+        logger.warning("Cloud boundary security event: %s", json.dumps(event, sort_keys=True))
+        if self._security_event_sink is not None:
+            try:
+                self._security_event_sink(event)
+            except Exception:
+                logger.exception("Security event sink failed.")
 
     def _sanitize_error_detail(
         self,
@@ -123,11 +142,71 @@ class CloudProvider(ModelProvider):
             )
 
         # Defense-in-depth security guard: Never send SECRET, SENSITIVE, or INTERNAL content to cloud
-        for m in messages:
-            norm = (m.data_classification or "INTERNAL").strip().upper()
+        for idx, m in enumerate(messages):
+            norm = normalize_classification(m.data_classification)
             if norm != "PUBLIC":
                 raise ProviderConfigurationError(
                     f"Data classification violation: Message classified as '{norm}' cannot be sent to cloud inference."
+                )
+
+            # Independent final content scan (fail closed if scanner is unavailable, errors, or indeterminate)
+            if self._scanner is None:
+                event = {
+                    "event_type": "cloud_dispatch_blocked",
+                    "message_index": idx,
+                    "role": m.role,
+                    "original_classification": norm,
+                    "detected_classification": "SENSITIVE",
+                    "effective_classification": "SENSITIVE",
+                    "detection_category": "error",
+                    "rule_ids": ["SCANNER_UNAVAILABLE"],
+                    "reason": "Content scanner unavailable at cloud boundary; failed closed.",
+                }
+                self._emit_security_event(event)
+                raise ProviderConfigurationError(
+                    "Cloud dispatch blocked: content scanner is unavailable (fail-closed)."
+                )
+
+            try:
+                scan_result = self._scanner.scan(m.content, existing_classification=norm)
+            except Exception as exc:
+                err_name = type(exc).__name__
+                event = {
+                    "event_type": "cloud_dispatch_blocked",
+                    "message_index": idx,
+                    "role": m.role,
+                    "original_classification": norm,
+                    "detected_classification": "SENSITIVE",
+                    "effective_classification": "SENSITIVE",
+                    "detection_category": "error",
+                    "rule_ids": ["SCANNER_EXCEPTION"],
+                    "error": err_name,
+                    "reason": f"Content scanner raised {err_name} at cloud boundary; failed closed.",
+                }
+                self._emit_security_event(event)
+                raise ProviderConfigurationError(
+                    f"Cloud dispatch blocked: content scanner failed ({err_name})."
+                ) from exc
+
+            if scan_result.indeterminate or scan_result.effective_classification != "PUBLIC":
+                event = {
+                    "event_type": "cloud_dispatch_blocked",
+                    "message_index": idx,
+                    "role": m.role,
+                    "original_classification": scan_result.original_classification,
+                    "detected_classification": scan_result.detected_classification,
+                    "effective_classification": scan_result.effective_classification,
+                    "detection_category": scan_result.detection_category,
+                    "rule_ids": scan_result.rule_ids,
+                    "confidence": scan_result.confidence,
+                    "scanner_version": scan_result.scanner_version,
+                    "indeterminate": scan_result.indeterminate,
+                    "reason": scan_result.reason,
+                }
+                self._emit_security_event(event)
+                raise ProviderConfigurationError(
+                    f"Cloud dispatch blocked: independent scanner classified message as "
+                    f"'{scan_result.effective_classification}' ({scan_result.detection_category})."
                 )
 
         start_time = time.perf_counter()
