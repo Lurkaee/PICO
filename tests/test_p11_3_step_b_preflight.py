@@ -369,3 +369,60 @@ def test_etw_commands_and_owner_guide_consistency() -> None:
     assert "ollama run qwen3.5:2b" in guide_text
     assert "--manifest <LOCAL_MANIFEST_JSON>" in guide_text
     assert "--manifest-path <LOCAL_MANIFEST_JSON>" in guide_text
+    assert "OLLAMA_KEEP_ALIVE" in guide_text
+    assert "ollama stop" in guide_text
+    assert "LASTEXITCODE" in guide_text
+    assert "127.0.0.1:11434" in guide_text
+
+
+def test_gate_02_overflow_duration_handled_as_blocked(tmp_path: Path) -> None:
+    manifest_path, corpus_dir = _build_valid_corpus(tmp_path)
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["formal_accuracy_corpus"]["clips"][0]["duration_seconds"] = 10**400
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    res = preflight.check_gate_voice_02(manifest_path=manifest_path, corpus_dir=corpus_dir)
+    assert res["readiness"] == preflight.ReadinessState.BLOCKED.value
+    assert any("OverflowError" in b for b in res["blockers"])
+
+
+def test_gate_04_rejects_benchmark_incompatible_model_override() -> None:
+    res = preflight.check_gate_voice_04(
+        expected_model="qwen3.5:2b-instruct",
+        gpu_telemetry={"available": True, "error": None, "gpus": []},
+    )
+    assert res["readiness"] == preflight.ReadinessState.BLOCKED.value
+    assert any("not supported by voice_bench.py" in b for b in res["blockers"])
+
+
+def test_process_memory_tuple_order_and_repo_dirty_inversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_path, corpus_dir = _build_valid_corpus(tmp_path)
+    monkeypatch.setattr(voice_bench, "query_git_commit", lambda root=None: ("abc123", True))
+    monkeypatch.setattr(
+        voice_bench,
+        "verify_ollama_model_residency",
+        lambda expected_model="qwen3.5:2b": voice_bench.OllamaResidencyResult(
+            voice_bench.OllamaResidencyState.GPU_RESIDENT,
+            "qwen3.5:2b resident",
+            "sha256:abc123",
+        ),
+    )
+    monkeypatch.setattr(preflight, "query_gpu_telemetry", lambda: {"available": True, "error": None, "gpus": []})
+    monkeypatch.setattr(voice_bench, "query_system_memory_mb", lambda: (16000.0, 4000.0))
+    # (peak_ws, current_ws, private_usage)
+    monkeypatch.setattr(voice_bench, "query_process_memory_mb", lambda: (120.0, 80.0, 65.0))
+    monkeypatch.setattr(preflight, "query_top_memory_consumers", lambda limit=5: [])
+    monkeypatch.setattr(preflight, "is_process_elevated", lambda: False)
+    monkeypatch.setattr(preflight.shutil, "which", lambda name: f"C:\\Windows\\System32\\{name}.exe")
+    monkeypatch.setattr(preflight, "check_etw_provider_available", lambda p: (True, None))
+
+    report = preflight.collect_step_b_preflight_report(manifest_path=manifest_path, corpus_dir=corpus_dir)
+    assert report["repo_dirty"] is False
+    assert report["gates"]["GATE-VOICE-05"]["current_python_ws_mib"] == 80.0
+    assert report["gates"]["GATE-VOICE-05"]["current_python_private_mib"] == 65.0
+
+    monkeypatch.setattr(voice_bench, "query_git_commit", lambda root=None: ("abc123", None))
+    report_unknown = preflight.collect_step_b_preflight_report(manifest_path=manifest_path, corpus_dir=corpus_dir)
+    assert report_unknown["repo_dirty"] is None

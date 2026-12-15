@@ -265,7 +265,7 @@ def check_gate_voice_02(
 
     try:
         canonical_commands, clips = option_b_eval.validate_option_b_manifest(manifest_data)
-    except option_b_eval.OptionBManifestError as exc:
+    except (option_b_eval.OptionBManifestError, OverflowError) as exc:
         return {
             "gate": "GATE-VOICE-02",
             "readiness": ReadinessState.BLOCKED.value,
@@ -276,7 +276,7 @@ def check_gate_voice_02(
             "registered_clips": 0,
             "validated_clips": [],
             "speaker_id": None,
-            "blockers": [str(exc)],
+            "blockers": [f"Manifest validation error ({type(exc).__name__}): {exc}"],
             "owner_actions": ["Fix manifest structure/provenance errors before running GATE-VOICE-02."],
         }
 
@@ -385,13 +385,35 @@ def check_gate_voice_02(
     }
 
 
+BENCHMARK_COMPATIBLE_MODELS = frozenset({"qwen3.5:2b", "qwen3.5:2b:latest"})
+
+
 def check_gate_voice_04(
     expected_model: str = DEFAULT_EXPECTED_MODEL,
     gpu_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate GATE-VOICE-04 Ollama GPU co-residency readiness (read-only)."""
-    residency = voice_bench.verify_ollama_model_residency(expected_model=expected_model)
     gpu_info = gpu_telemetry if gpu_telemetry is not None else query_gpu_telemetry()
+    normalized_model = expected_model.strip().lower()
+    if normalized_model not in BENCHMARK_COMPATIBLE_MODELS:
+        return {
+            "gate": "GATE-VOICE-04",
+            "readiness": ReadinessState.BLOCKED.value,
+            "expected_model": expected_model,
+            "daemon_available": False,
+            "residency_state": voice_bench.OllamaResidencyState.QUERY_ERROR.value,
+            "model_resident": False,
+            "model_detail": f"Unsupported target '{expected_model}' for voice_bench.py",
+            "model_digest": None,
+            "gpu": gpu_info,
+            "blockers": [
+                f"Expected model '{expected_model}' is not supported by voice_bench.py "
+                f"(allowed: {sorted(BENCHMARK_COMPATIBLE_MODELS)})."
+            ],
+            "owner_actions": ["Use `--expected-model qwen3.5:2b` matching the qualification benchmark."],
+        }
+
+    residency = voice_bench.verify_ollama_model_residency(expected_model=expected_model)
 
     daemon_available = residency.state != voice_bench.OllamaResidencyState.QUERY_ERROR
     is_resident = residency.state == voice_bench.OllamaResidencyState.GPU_RESIDENT
@@ -437,7 +459,7 @@ def check_gate_voice_05(
 ) -> dict[str, Any]:
     """Evaluate GATE-VOICE-05 RAM readiness (idle telemetry never passes the gate)."""
     total_mb, avail_mb = voice_bench.query_system_memory_mb()
-    proc_ws_mb, proc_priv_mb, _ = voice_bench.query_process_memory_mb()
+    _, proc_ws_mb, proc_priv_mb = voice_bench.query_process_memory_mb()
     gpu_info = gpu_telemetry if gpu_telemetry is not None else query_gpu_telemetry()
     top_consumers = query_top_memory_consumers(limit=5)
 
@@ -601,7 +623,8 @@ def collect_step_b_preflight_report(
     expected_model: str = DEFAULT_EXPECTED_MODEL,
 ) -> dict[str, Any]:
     """Collect read-only Step B readiness report across all five mandatory gates."""
-    commit_sha, is_dirty = voice_bench.query_git_commit(REPO_ROOT)
+    commit_sha, is_clean = voice_bench.query_git_commit(REPO_ROOT)
+    is_dirty = (not is_clean) if is_clean is not None else None
     gpu_telemetry = query_gpu_telemetry()
 
     gate_02 = check_gate_voice_02(manifest_path=manifest_path, corpus_dir=corpus_dir)
