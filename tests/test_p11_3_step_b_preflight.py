@@ -442,6 +442,33 @@ def test_run_step_b_etw_audit_ps1_aborts_and_stops_trace_on_provider_failure(tmp
     assert not list(audit_root.rglob("*.xml"))
 
 
+def _build_etw_xml(
+    *,
+    events_lost_values: tuple[str, ...] = ("       0",),
+    buffers_lost_values: tuple[str, ...] = ("       0",),
+    include_header_event: bool = True,
+    extra_events_xml: str = "",
+) -> str:
+    header_xml = ""
+    if include_header_event:
+        data_nodes = "".join(f'<Data Name="EventsLost">{v}</Data>' for v in events_lost_values) + "".join(
+            f'<Data Name="BuffersLost">{v}</Data>' for v in buffers_lost_values
+        )
+        header_xml = (
+            '  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">\n'
+            '    <System><Provider Guid="{9e814aad-3204-11d2-9a82-006008a86939}" />'
+            "<EventID>0</EventID><Version>2</Version><Opcode>0</Opcode></System>\n"
+            f'    <EventData><Data Name="BufferSize">    4096</Data>{data_nodes}</EventData>\n'
+            '    <RenderingInfo Culture="en-IN"><Opcode>Header</Opcode><Provider>MSNT_SystemTrace</Provider>'
+            '<EventName xmlns="http://schemas.microsoft.com/win/2004/08/events/trace">EventTrace</EventName>'
+            "</RenderingInfo>\n"
+            '    <ExtendedTracingInfo xmlns="http://schemas.microsoft.com/win/2004/08/events/trace">'
+            "<EventGuid>{68fdd900-4a3e-11d1-84f4-0000f80464e3}</EventGuid></ExtendedTracingInfo>\n"
+            "  </Event>\n"
+        )
+    return f'<?xml version="1.0" encoding="utf-8"?>\n<Events>\n{header_xml}{extra_events_xml}</Events>\n'
+
+
 def _run_etw_audit_ps1(
     tmp_path: Path,
     *,
@@ -452,22 +479,24 @@ def _run_etw_audit_ps1(
         "Total Events  Processed 16\r\n"
         "Total Events  Lost      0\r\n"
     ),
-    xml_text: str | None = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<Events>\n'
-        '  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">\n'
-        '    <EventData>\n'
-        '      <Data Name="EventsLost">       0</Data>\n'
-        '      <Data Name="BuffersLost">       0</Data>\n'
-        '    </EventData>\n'
-        '  </Event>\n'
-        '</Events>\n'
-    ),
+    xml_text: str | None = None,
     tracerpt_rc: int = 0,
     logman_stop_rc: int = 0,
+    logman_update_rc: int = 0,
+    python_rc: int = 0,
 ):
     import os
     import subprocess
+
+    if xml_text is None:
+        xml_text = _build_etw_xml(
+            extra_events_xml=(
+                '  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">\n'
+                "    <System><EventID>1</EventID><Opcode>1</Opcode></System>\n"
+                '    <EventData><Data Name="FileName">C:\\Windows\\System32\\ntdll.dll</Data></EventData>\n'
+                "  </Event>\n"
+            )
+        )
 
     script_path = preflight.REPO_ROOT / "tools" / "bench" / "run_step_b_etw_audit.ps1"
     bin_dir = tmp_path / "bin"
@@ -479,6 +508,7 @@ def _run_etw_audit_ps1(
     (bin_dir / "logman.cmd").write_text(
         "@echo off\n"
         f'echo logman %*>> "{call_log}"\n'
+        f'if /i "%~1"=="update" exit /b {logman_update_rc}\n'
         f'if /i "%~1"=="stop" exit /b {logman_stop_rc}\n'
         "exit /b 0\n",
         encoding="utf-8",
@@ -503,7 +533,7 @@ def _run_etw_audit_ps1(
     fake_py.write_text(
         "@echo off\n"
         f'echo python %*>> "{call_log}"\n'
-        "exit /b 0\n",
+        f"exit /b {python_rc}\n",
         encoding="utf-8",
     )
 
@@ -560,13 +590,7 @@ def test_run_step_b_etw_audit_ps1_fails_on_nonzero_events_lost(tmp_path: Path) -
     proc, _, _ = _run_etw_audit_ps1(
         tmp_path,
         summary_text="Total Buffers Processed 8\r\nTotal Events  Processed 16\r\nTotal Events  Lost      3\r\n",
-        xml_text=(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>'
-            '<Data Name="EventsLost">       3</Data>'
-            '<Data Name="BuffersLost">       0</Data>'
-            '</EventData></Event></Events>\n'
-        ),
+        xml_text=_build_etw_xml(events_lost_values=("       3",), buffers_lost_values=("       0",)),
     )
     assert proc.returncode != 0
     assert "AUDIT_COMPLETE:" not in proc.stdout
@@ -576,13 +600,7 @@ def test_run_step_b_etw_audit_ps1_fails_on_nonzero_events_lost(tmp_path: Path) -
 def test_run_step_b_etw_audit_ps1_fails_on_nonzero_buffers_lost(tmp_path: Path) -> None:
     proc, _, _ = _run_etw_audit_ps1(
         tmp_path,
-        xml_text=(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>'
-            '<Data Name="EventsLost">       0</Data>'
-            '<Data Name="BuffersLost">       2</Data>'
-            '</EventData></Event></Events>\n'
-        ),
+        xml_text=_build_etw_xml(events_lost_values=("       0",), buffers_lost_values=("       2",)),
     )
     assert proc.returncode != 0
     assert "AUDIT_COMPLETE:" not in proc.stdout
@@ -602,12 +620,7 @@ def test_run_step_b_etw_audit_ps1_fails_on_missing_events_lost_counter(tmp_path:
 def test_run_step_b_etw_audit_ps1_fails_on_missing_buffers_lost_counter(tmp_path: Path) -> None:
     proc, _, _ = _run_etw_audit_ps1(
         tmp_path,
-        xml_text=(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>'
-            '<Data Name="EventsLost">       0</Data>'
-            '</EventData></Event></Events>\n'
-        ),
+        xml_text=_build_etw_xml(events_lost_values=("       0",), buffers_lost_values=()),
     )
     assert proc.returncode != 0
     assert "AUDIT_COMPLETE:" not in proc.stdout
@@ -644,6 +657,84 @@ def test_run_step_b_etw_audit_ps1_preserves_error_when_trace_stop_fails(tmp_path
     assert proc.returncode != 0
     assert "AUDIT_COMPLETE:" not in proc.stdout
     assert "logman stop failed" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_rejects_duplicate_identical_events_lost_nodes(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        xml_text=_build_etw_xml(events_lost_values=("       0", "       0"), buffers_lost_values=("       0",)),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "ambiguous duplicate" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_rejects_duplicate_identical_buffers_lost_nodes(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        xml_text=_build_etw_xml(events_lost_values=("       0",), buffers_lost_values=("       0", "       0")),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "ambiguous duplicate" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_rejects_conflicting_duplicate_xml_counters(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        xml_text=_build_etw_xml(events_lost_values=("       0", "       2"), buffers_lost_values=("       0",)),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "ambiguous duplicate" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_rejects_counters_only_in_unrelated_event(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        xml_text=_build_etw_xml(
+            include_header_event=False,
+            extra_events_xml=(
+                '  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">\n'
+                "    <System><EventID>99</EventID></System>\n"
+                '    <EventData><Data Name="EventsLost">0</Data><Data Name="BuffersLost">0</Data></EventData>\n'
+                '    <RenderingInfo><Opcode>Info</Opcode><EventName xmlns="http://schemas.microsoft.com/win/2004/08/events/trace">FakeProvider</EventName></RenderingInfo>\n'
+                "  </Event>\n"
+            ),
+        ),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "missing eventtrace header" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_rejects_missing_event_trace_header(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(tmp_path, xml_text=_build_etw_xml(include_header_event=False))
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "missing eventtrace header" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_reports_cleanup_failure_after_provider_failure(tmp_path: Path) -> None:
+    proc, call_log, _ = _run_etw_audit_ps1(tmp_path, logman_update_rc=5, logman_stop_rc=2)
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    stderr_lower = proc.stderr.lower()
+    assert "logman update" in stderr_lower
+    assert "etw cleanup failed" in stderr_lower
+    assert "logman stop pico_step_b_etw -ets" in stderr_lower
+    assert "tracerpt" not in call_log.read_text(encoding="utf-8")
+
+
+def test_run_step_b_etw_audit_ps1_reports_cleanup_failure_after_benchmark_failure(tmp_path: Path) -> None:
+    proc, call_log, _ = _run_etw_audit_ps1(tmp_path, python_rc=7, logman_stop_rc=3)
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    stderr_lower = proc.stderr.lower()
+    assert "voice_bench.py failed with exit code 7" in stderr_lower
+    assert "etw cleanup failed" in stderr_lower
+    assert "logman stop pico_step_b_etw -ets" in stderr_lower
+    assert "tracerpt" not in call_log.read_text(encoding="utf-8")
 
 
 def test_gate_02_overflow_duration_handled_as_blocked(tmp_path: Path) -> None:

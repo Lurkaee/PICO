@@ -70,36 +70,46 @@ function Get-UniqueSummaryCounter {
     return $parsed
 }
 
-function Get-UniqueXmlHeaderCounter {
+function Get-EventTraceHeaderNode {
     param(
         [Parameter(Mandatory = $true)]
-        [xml]$XmlDoc,
-        [Parameter(Mandatory = $true)]
-        [string]$DataName
+        [xml]$XmlDoc
     )
     $nsMgr = New-Object System.Xml.XmlNamespaceManager($XmlDoc.NameTable)
     $nsMgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events/event")
-    $nodes = $XmlDoc.SelectNodes("//e:EventData/e:Data[@Name='$DataName']", $nsMgr)
+    $nsMgr.AddNamespace("t", "http://schemas.microsoft.com/win/2004/08/events/trace")
+    $headerEvents = $XmlDoc.SelectNodes("//e:Event[e:RenderingInfo/e:Opcode='Header' and e:RenderingInfo/t:EventName='EventTrace']", $nsMgr)
+    if ($null -eq $headerEvents -or $headerEvents.Count -eq 0) {
+        throw "Trace integrity validation failed: missing EventTrace Header event in XML export."
+    }
+    if ($headerEvents.Count -ne 1) {
+        throw "Trace integrity validation failed: ambiguous duplicate EventTrace Header events ($($headerEvents.Count)) in XML export."
+    }
+    return $headerEvents[0]
+}
+
+function Get-UniqueXmlHeaderCounter {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Xml.XmlElement]$HeaderEvent,
+        [Parameter(Mandatory = $true)]
+        [System.Xml.XmlNamespaceManager]$NsMgr,
+        [Parameter(Mandatory = $true)]
+        [string]$DataName
+    )
+    $nodes = $HeaderEvent.SelectNodes("e:EventData/e:Data[@Name='$DataName']", $NsMgr)
     if ($null -eq $nodes -or $nodes.Count -eq 0) {
-        $nodes = $XmlDoc.SelectNodes("//Data[@Name='$DataName']")
+        throw "Trace integrity validation failed: missing ETL header '$DataName' counter in EventTrace Header."
     }
-    if ($null -eq $nodes -or $nodes.Count -eq 0) {
-        throw "Trace integrity validation failed: missing ETL header '$DataName' counter in XML export."
+    if ($nodes.Count -ne 1) {
+        throw "Trace integrity validation failed: ambiguous duplicate ETL header '$DataName' nodes ($($nodes.Count)) in EventTrace Header."
     }
-    $values = @()
-    foreach ($node in $nodes) {
-        $rawVal = ($node.InnerText + "").Trim()
-        [int64]$parsed = 0
-        if (-not [int64]::TryParse($rawVal, [ref]$parsed) -or $parsed -lt 0) {
-            throw "Trace integrity validation failed: malformed ETL header '$DataName' value '$rawVal' in XML export."
-        }
-        $values += $parsed
+    $rawVal = ($nodes[0].InnerText + "").Trim()
+    [int64]$parsed = 0
+    if (-not [int64]::TryParse($rawVal, [ref]$parsed) -or $parsed -lt 0) {
+        throw "Trace integrity validation failed: malformed ETL header '$DataName' value '$rawVal' in EventTrace Header."
     }
-    $distinct = $values | Select-Object -Unique
-    if ($distinct.Count -ne 1) {
-        throw "Trace integrity validation failed: conflicting ETL header '$DataName' values in XML export."
-    }
-    return [int64]$distinct[0]
+    return $parsed
 }
 
 try {
@@ -169,8 +179,11 @@ try {
         throw "Trace integrity validation failed: malformed XML export '$xmlPath': $($_.Exception.Message)"
     }
 
-    $xmlEventsLost = Get-UniqueXmlHeaderCounter -XmlDoc $xmlDoc -DataName "EventsLost"
-    $xmlBuffersLost = Get-UniqueXmlHeaderCounter -XmlDoc $xmlDoc -DataName "BuffersLost"
+    $headerEvent = Get-EventTraceHeaderNode -XmlDoc $xmlDoc
+    $xmlNsMgr = New-Object System.Xml.XmlNamespaceManager($xmlDoc.NameTable)
+    $xmlNsMgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events/event")
+    $xmlEventsLost = Get-UniqueXmlHeaderCounter -HeaderEvent $headerEvent -NsMgr $xmlNsMgr -DataName "EventsLost"
+    $xmlBuffersLost = Get-UniqueXmlHeaderCounter -HeaderEvent $headerEvent -NsMgr $xmlNsMgr -DataName "BuffersLost"
 
     if ($summaryEventsLost -ne $xmlEventsLost) {
         throw "Trace integrity validation failed: summary Events Lost ($summaryEventsLost) disagrees with XML EventsLost ($xmlEventsLost)."
@@ -188,8 +201,23 @@ try {
     Write-Output "AUDIT_COMPLETE: $runAuditDir"
     Write-Output "ETL_PATH: $etlPath"
     Write-Output "XML_PATH: $xmlPath"
+} catch {
+    $primaryMessage = $_.Exception.Message
+    if ($traceStarted) {
+        & logman stop $traceName -ets | Out-Null
+        $cleanupExitCode = $LASTEXITCODE
+        $traceStarted = $false
+        if ($cleanupExitCode -ne 0) {
+            throw "$primaryMessage | ETW cleanup failed: logman stop $traceName -ets exited with code $cleanupExitCode. Attempt manual recovery with: logman stop $traceName -ets"
+        }
+    }
+    throw
 } finally {
     if ($traceStarted) {
         & logman stop $traceName -ets | Out-Null
+        $cleanupExitCode = $LASTEXITCODE
+        if ($cleanupExitCode -ne 0) {
+            Write-Error "ETW cleanup failed: logman stop $traceName -ets exited with code $cleanupExitCode. Attempt manual recovery with: logman stop $traceName -ets" -ErrorAction Continue
+        }
     }
 }
