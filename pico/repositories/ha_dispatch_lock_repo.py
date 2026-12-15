@@ -132,14 +132,17 @@ class HomeAssistantDispatchLockRepository:
         self.db.commit()
         return res.rowcount == 1
 
-    def reconcile_uncertain_hold(self, *, entity_id: str) -> bool:
+    def reconcile_uncertain_hold(self, *, entity_id: str, owner_token: str | None = None) -> bool:
         """Explicitly clear an 'uncertain_hold' lock after manual or verified reconciliation."""
+        conditions = [
+            HomeAssistantEntityDispatchLock.entity_id == entity_id,
+            HomeAssistantEntityDispatchLock.status == "uncertain_hold",
+        ]
+        if owner_token is not None:
+            conditions.append(HomeAssistantEntityDispatchLock.owner_token == owner_token)
         stmt = (
             delete(HomeAssistantEntityDispatchLock)
-            .where(
-                HomeAssistantEntityDispatchLock.entity_id == entity_id,
-                HomeAssistantEntityDispatchLock.status == "uncertain_hold",
-            )
+            .where(*conditions)
             .execution_options(synchronize_session=False)
         )
         res = self.db.execute(stmt)

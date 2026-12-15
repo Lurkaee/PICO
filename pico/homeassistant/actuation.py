@@ -2787,7 +2787,14 @@ class HomeAssistantClimateActuationService:
                 "lock_token": lock_token,
             }
         except httpx.RequestError as exc:
-            _release_held_lock()
+            if isinstance(exc, httpx.ConnectError):
+                _release_held_lock()
+            elif lock_repo is not None and lock_token is not None:
+                lock_repo.mark_uncertain_hold(
+                    entity_id=valid_entity_id,
+                    owner_token=lock_token,
+                    reason=f"Ambiguous dispatch transport error ({type(exc).__name__}) for '{valid_entity_id}'.",
+                )
             logger.error("Climate fan-mode actuation dispatch failed: %s", type(exc).__name__)
             raise ConnectionError(f"Climate fan-mode actuation dispatch failed: {type(exc).__name__}")
         except asyncio.CancelledError:

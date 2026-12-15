@@ -1874,15 +1874,24 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
         def _cleanup_lock(passed: bool) -> None:
             if context.db is None or not entity_id_for_lock:
                 return
-            from pico.repositories.ha_dispatch_lock_repo import HomeAssistantDispatchLockRepository
+            try:
+                from pico.repositories.ha_dispatch_lock_repo import HomeAssistantDispatchLockRepository
 
-            lock_repo = HomeAssistantDispatchLockRepository(context.db)
-            if dispatch_status == "timeout_uncertain":
-                if passed:
-                    lock_repo.reconcile_uncertain_hold(entity_id=entity_id_for_lock)
-                # When verification fails after timeout_uncertain, keep uncertain_hold fail-closed.
-            elif lock_token:
-                lock_repo.release_lock(entity_id=entity_id_for_lock, owner_token=lock_token)
+                lock_repo = HomeAssistantDispatchLockRepository(context.db)
+                if dispatch_status == "timeout_uncertain":
+                    if passed and lock_token:
+                        lock_repo.reconcile_uncertain_hold(entity_id=entity_id_for_lock, owner_token=lock_token)
+                    # When verification fails after timeout_uncertain, keep uncertain_hold fail-closed.
+                elif lock_token:
+                    lock_repo.release_lock(entity_id=entity_id_for_lock, owner_token=lock_token)
+            except Exception as cleanup_exc:
+                try:
+                    context.db.rollback()
+                except Exception:
+                    pass
+                output_data.setdefault("verification_details", {})
+                if isinstance(output_data["verification_details"], dict):
+                    output_data["verification_details"]["lock_cleanup_error"] = str(cleanup_exc)[:128]
 
         try:
             self.output_model.model_validate(output_data)

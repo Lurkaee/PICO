@@ -1054,3 +1054,33 @@ def test_database_startup_url_with_literal_percent_sign_succeeds() -> None:
         engine.dispose()
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_database_startup_upgrades_from_previous_head_c3d4e5f6a7b8() -> None:
+    """Databases stamped at previous head c3d4e5f6a7b8 upgrade cleanly to d4e5f6a7b8c9."""
+    from alembic.config import Config
+
+    from alembic import command
+
+    temp_dir = tempfile.mkdtemp(prefix="pico_prev_head_")
+    try:
+        db_path = Path(temp_dir) / "prev_head.db"
+        db_url = f"sqlite:///{db_path.as_posix()}"
+
+        alembic_cfg = Config("alembic.ini")
+        alembic_cfg.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
+        command.upgrade(alembic_cfg, "c3d4e5f6a7b8")
+
+        apply_pending_migrations(db_url)
+
+        engine = create_engine(db_url)
+        try:
+            with engine.connect() as conn:
+                rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+                assert rev == "d4e5f6a7b8c9"
+            insp = inspect(engine)
+            assert "ha_entity_dispatch_locks" in insp.get_table_names()
+        finally:
+            engine.dispose()
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
