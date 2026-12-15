@@ -184,12 +184,19 @@ def check_etw_provider_available(provider_name: str) -> tuple[bool, str | None]:
 def _build_owner_etw_commands() -> list[str]:
     """Return the validated Administrator PowerShell ETW + benchmark commands."""
     return [
-        'logman create trace pico_step_b_etw -ow -o C:\\Temp\\pico_step_b.etl -p "Microsoft-Windows-Kernel-File" 0x1290 -nb 16 16 -bs 1024 -ets',
+        "New-Item -ItemType Directory -Path C:\\Temp\\pico-step-b-audit -Force | Out-Null",
+        'logman create trace pico_step_b_etw -ow -o C:\\Temp\\pico-step-b-audit\\pico_step_b.etl -p "Microsoft-Windows-Kernel-File" 0x1290 -nb 16 16 -bs 1024 -ets',
         'logman update trace pico_step_b_etw -p "Microsoft-Windows-DNS-Client" 0xffffffffffffffff -ets',
         'logman update trace pico_step_b_etw -p "Microsoft-Windows-TCPIP" 0xffffffffffffffff -ets',
-        "python tools/bench/voice_bench.py --option-b-corpus-dir <LOCAL_CORPUS_DIR>",
+        (
+            "python tools/bench/voice_bench.py "
+            "--manifest-path <LOCAL_MANIFEST_JSON> "
+            "--option-b-corpus-dir <LOCAL_CORPUS_DIR> "
+            "--output-json <LOCAL_OUTPUT_DIR>\\voice_bench_results.json "
+            "--output-md <LOCAL_OUTPUT_DIR>\\voice_bench_results.md"
+        ),
         "logman stop pico_step_b_etw -ets",
-        "tracerpt C:\\Temp\\pico_step_b.etl -o C:\\Temp\\pico_step_b_events.xml -of XML",
+        "tracerpt C:\\Temp\\pico-step-b-audit\\pico_step_b.etl -o C:\\Temp\\pico-step-b-audit\\pico_step_b_events.xml -of XML",
     ]
 
 
@@ -437,13 +444,21 @@ def check_gate_voice_05(
     blockers: list[str] = []
     owner_actions: list[str] = []
 
+    gate_04_ready = gate_04_result.get("readiness") == ReadinessState.READY_TO_RUN.value
+
     if total_mb is None or avail_mb is None or proc_ws_mb is None:
         readiness = ReadinessState.INSUFFICIENT_EVIDENCE
         blockers.append("System or process RAM telemetry is incomplete.")
         owner_actions.append("Run on a Windows host with Win32 memory query support.")
     else:
-        if not gate_04_result.get("model_resident"):
-            blockers.append("Prerequisite GATE-VOICE-04 not satisfied: qwen3.5:2b is not resident in Ollama.")
+        if not gate_04_ready:
+            if not gate_04_result.get("model_resident"):
+                blockers.append("Prerequisite GATE-VOICE-04 not satisfied: qwen3.5:2b is not resident in Ollama.")
+            else:
+                blockers.append(
+                    "Prerequisite GATE-VOICE-04 not satisfied: qwen3.5:2b readiness is not READY_TO_RUN "
+                    "(artifact digest missing or unverified)."
+                )
         if avail_mb <= 1536.0:
             blockers.append(
                 f"Baseline available system RAM ({avail_mb:.2f} MiB) is already at or below the 1536 MiB threshold."
@@ -451,7 +466,7 @@ def check_gate_voice_05(
         if blockers:
             readiness = ReadinessState.BLOCKED
             owner_actions.append(
-                "Ensure qwen3.5:2b is resident and execute the full concurrent benchmark to measure RAM under load."
+                "Ensure qwen3.5:2b is resident with a verified digest and execute the full concurrent benchmark to measure RAM under load."
             )
         else:
             readiness = ReadinessState.READY_TO_RUN
@@ -468,7 +483,7 @@ def check_gate_voice_05(
         "current_python_private_mib": round(proc_priv_mb, 2) if proc_priv_mb is not None else None,
         "top_memory_consumers": top_consumers,
         "gpu": gpu_info,
-        "resident_model_prerequisite_satisfied": bool(gate_04_result.get("model_resident")),
+        "resident_model_prerequisite_satisfied": gate_04_ready,
         "idle_ram_cannot_pass_gate": True,
         "historical_failure_preserved": HISTORICAL_RAM_FAILURE,
         "blockers": blockers,

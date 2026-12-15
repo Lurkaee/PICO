@@ -329,3 +329,43 @@ def test_main_writes_local_json_without_touching_corpus_or_repo(
     # Verify source corpus untouched
     after_corpus_files = {p.name: p.read_bytes() for p in corpus_dir.iterdir()}
     assert after_corpus_files == before_corpus_files
+
+
+def test_gate_05_blocks_when_gate_04_resident_but_digest_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(voice_bench, "query_system_memory_mb", lambda: (16000.0, 4000.0))
+    monkeypatch.setattr(voice_bench, "query_process_memory_mb", lambda: (50.0, 40.0, 40.0))
+    monkeypatch.setattr(preflight, "query_top_memory_consumers", lambda limit=5: [])
+
+    res = preflight.check_gate_voice_05(
+        gate_04_result={
+            "readiness": preflight.ReadinessState.INSUFFICIENT_EVIDENCE.value,
+            "model_resident": True,
+            "model_digest": None,
+        },
+        gpu_telemetry={"available": True, "error": None, "gpus": []},
+    )
+    assert res["readiness"] == preflight.ReadinessState.BLOCKED.value
+    assert res["resident_model_prerequisite_satisfied"] is False
+    assert res["idle_ram_cannot_pass_gate"] is True
+    assert any("READY_TO_RUN" in b for b in res["blockers"])
+
+
+def test_etw_commands_and_owner_guide_consistency() -> None:
+    cmds = preflight._build_owner_etw_commands()
+    joined = "\n".join(cmds)
+    assert r"New-Item -ItemType Directory -Path C:\Temp\pico-step-b-audit" in joined
+    assert r"C:\Temp\pico-step-b-audit\pico_step_b.etl" in joined
+    assert r"C:\Temp\pico-step-b-audit\pico_step_b_events.xml" in joined
+    assert "--manifest-path <LOCAL_MANIFEST_JSON>" in joined
+    assert "--output-json <LOCAL_OUTPUT_DIR>\\voice_bench_results.json" in joined
+    assert "--output-md <LOCAL_OUTPUT_DIR>\\voice_bench_results.md" in joined
+
+    guide_path = preflight.REPO_ROOT / "docs" / "evaluation" / "p11-3-step-b-owner-run-guide.md"
+    guide_text = guide_path.read_text(encoding="utf-8")
+    assert r"C:\Temp\pico-step-b-audit\pico_step_b.etl" in guide_text
+    assert r"C:\Temp\pico-step-b-audit\pico_step_b_events.xml" in guide_text
+    assert "pico_step_b-audit" not in guide_text
+    assert "ollama list" in guide_text
+    assert "ollama run qwen3.5:2b" in guide_text
+    assert "--manifest <LOCAL_MANIFEST_JSON>" in guide_text
+    assert "--manifest-path <LOCAL_MANIFEST_JSON>" in guide_text
