@@ -218,6 +218,7 @@ class ToolExecutionEngine:
                         "homeassistant.allowlisted_switch_actuate",
                         "homeassistant.allowlisted_climate_setpoint_actuate",
                         "homeassistant.allowlisted_climate_dual_setpoint_actuate",
+                        "homeassistant.allowlisted_climate_mode_actuate",
                     )
                     else "Application launch"
                     if execution.capability_id == "os.launch_application"
@@ -366,6 +367,7 @@ class ToolExecutionEngine:
                 "homeassistant.allowlisted_switch_actuate",
                 "homeassistant.allowlisted_climate_setpoint_actuate",
                 "homeassistant.allowlisted_climate_dual_setpoint_actuate",
+                "homeassistant.allowlisted_climate_mode_actuate",
             ):
                 from pico.homeassistant.actuation import validate_approval_secret_configuration
                 try:
@@ -456,7 +458,9 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})",
+                            "reason": (
+                                f"Approval invalidated: Climate allowlist invalid or unconfigured at dispatch ({exc})"
+                            ),
                             "target_entity_id": target_entity,
                         },
                         data_classification=execution.data_classification,
@@ -473,7 +477,10 @@ class ToolExecutionEngine:
                         correlation_id=correlation_id,
                         capability_id=execution.capability_id,
                         payload_json={
-                            "reason": "Approval invalidated: Target entity missing or removed from climate allowlist at dispatch",
+                            "reason": (
+                                "Approval invalidated: Target entity missing or removed "
+                                "from climate allowlist at dispatch"
+                            ),
                             "target_entity_id": target_entity,
                         },
                         data_classification=execution.data_classification,
@@ -525,6 +532,87 @@ class ToolExecutionEngine:
                     raise AuthorizationError(
                         f"Approval invalidated: Climate grid origin configuration for entity '{target_entity}' "
                         f"was modified after approval was granted (bound: {bound_origin}:{bound_origin_unit}, current: {curr_origin}:{curr_origin_unit})."
+                    )
+
+            elif execution.capability_id == "homeassistant.allowlisted_climate_mode_actuate":
+                from pico.homeassistant.climate import (
+                    compute_climate_mode_allowlist_digest,
+                    validate_climate_allowlist,
+                    validate_climate_mode_allowlist,
+                )
+
+                target_entity = validated_input_snapshot.get("target_entity_id", "")
+                target_hvac_mode = validated_input_snapshot.get("target_hvac_mode", "")
+                bound_mode_digest = validated_input_snapshot.get("expected_mode_allowlist_digest")
+
+                # 1. Re-verify target entity remains in climate allowlist
+                try:
+                    current_allowlist = validate_climate_allowlist()
+                except Exception as exc:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=f"Approval invalidated: Climate allowlist is invalid or unconfigured at dispatch: {exc}",
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                if target_entity not in current_allowlist:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=f"Approval invalidated: Target climate entity '{target_entity}' is not allowlisted at dispatch.",
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                # 2. Re-verify server-side mode allowlist and digest binding
+                try:
+                    current_mode_allowlist = validate_climate_mode_allowlist(allowlist=current_allowlist)
+                    permitted_modes = current_mode_allowlist.get(target_entity)
+                    curr_mode_digest = (
+                        compute_climate_mode_allowlist_digest(target_entity, permitted_modes)
+                        if permitted_modes is not None
+                        else None
+                    )
+                except Exception as exc:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=f"Approval invalidated: Climate mode allowlist configuration is invalid at dispatch: {exc}",
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                if permitted_modes is None or target_hvac_mode not in permitted_modes:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            f"Approval invalidated: Target HVAC mode '{target_hvac_mode}' for entity '{target_entity}' "
+                            "is no longer permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={
+                            "target_entity_id": target_entity,
+                            "target_hvac_mode": target_hvac_mode,
+                        },
+                    )
+
+                if curr_mode_digest != bound_mode_digest:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            f"Approval invalidated: Climate mode allowlist configuration for entity '{target_entity}' "
+                            "was modified after approval was granted."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={
+                            "target_entity_id": target_entity,
+                            "bound_mode_allowlist_digest": bound_mode_digest,
+                            "current_mode_allowlist_digest": curr_mode_digest,
+                        },
                     )
 
             # Filesystem staged diff verification at execution boundary
@@ -852,6 +940,8 @@ class ToolExecutionEngine:
             data_classification=execution.data_classification,
         )
 
+        timeout = execution.timeout_seconds
+        deadline_monotonic = asyncio.get_running_loop().time() + timeout
         ctx = ExecutionContext(
             execution_id=execution.id,
             task_id=execution.task_id,
@@ -861,10 +951,11 @@ class ToolExecutionEngine:
             context_classification=execution.data_classification,
             approver=execution.approved_by,
             db=self.db,
+            timeout_seconds=timeout,
+            deadline_monotonic=deadline_monotonic,
         )
 
         # Execute handler with timeout enforcement
-        timeout = execution.timeout_seconds
         try:
             handler_coro = capability.execute(execution.input_json, ctx)
             result = await asyncio.wait_for(handler_coro, timeout=timeout)
@@ -962,10 +1053,40 @@ class ToolExecutionEngine:
             return self.exec_repo.update_status(
                 execution_id,
                 status="verification_failed",
+                output_json=result.output_data,
                 error_message=f"Independent verification failed: {ver_res.reason}",
                 verification_status="failed",
                 verification_details_json=ver_res.details,
             )
+
+    def _invalidate_approval_for_policy_rejection(
+        self,
+        *,
+        execution: ToolExecution,
+        expected_digest: str,
+        reason: str,
+        correlation_id: str | None,
+        extra_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically invalidate a queued approval ticket and log authorization_denied in one DB transaction."""
+        payload: dict[str, Any] = {"reason": reason}
+        if extra_payload:
+            payload.update(extra_payload)
+        self.exec_repo.invalidate_queued_approval_atomically(
+            execution_id=execution.id,
+            expected_digest=expected_digest,
+            expected_approval_digest=execution.approval_input_digest,
+            reason=reason,
+            correlation_id=correlation_id,
+            task_id=execution.task_id,
+            capability_id=execution.capability_id,
+            capability_version=execution.capability_version,
+            data_classification=execution.data_classification,
+            metadata_json=execution.metadata_json,
+            ledger_payload=payload,
+            is_consequential=True,
+        )
+        raise AuthorizationError(reason)
 
     async def _handle_execution_failure(
         self,

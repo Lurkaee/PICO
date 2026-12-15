@@ -26,6 +26,7 @@ from pico.capabilities.filesystem import (
 from pico.capabilities.homeassistant.ha_actuation import (
     HomeAssistantClimateActuationCapability,
     HomeAssistantClimateDualSetpointActuationCapability,
+    HomeAssistantClimateModeActuationCapability,
     HomeAssistantSwitchActuationCapability,
     HomeAssistantTestLightActuationCapability,
 )
@@ -81,6 +82,7 @@ def register_default_capabilities(reg: CapabilityRegistry) -> None:
     reg.register(HomeAssistantClimateReadinessCapability())
     reg.register(HomeAssistantClimateActuationCapability())
     reg.register(HomeAssistantClimateDualSetpointActuationCapability())
+    reg.register(HomeAssistantClimateModeActuationCapability())
     reg.register(InspectWindowsCapability())
     reg.register(LaunchApplicationCapability())
     reg.register(StageDiffCapability())
@@ -130,6 +132,7 @@ __all__ = [
     "HomeAssistantClimateReadinessCapability",
     "HomeAssistantClimateActuationCapability",
     "HomeAssistantClimateDualSetpointActuationCapability",
+    "HomeAssistantClimateModeActuationCapability",
     "InspectWindowsCapability",
     "LaunchApplicationCapability",
     "StageDiffCapability",

@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -5,13 +8,14 @@ import logging
 import math
 import re
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
 from pico.core.config import settings
 from pico.core.errors import EntityNotFoundError, ValidationError
 from pico.homeassistant.client import HomeAssistantClient
 from pico.homeassistant.contracts import (
     ClimateDualSetpointPlan,
+    ClimateModePlan,
     ClimateObservation,
     ClimateSetpointPlan,
 )
@@ -553,6 +557,218 @@ def validate_climate_grid_origins(
         }
 
     return validated
+
+
+def validate_hvac_mode_value(mode: Any, field_name: str = "hvac_mode") -> str:
+    """Validate a single HVAC operating mode string.
+
+    Rejects non-strings, empty strings, leading/trailing/internal whitespace, and wildcards/special chars.
+    Does not hardcode a universal list of modes; authoritative modes come from server allowlist and entity hvac_modes.
+    """
+    if not isinstance(mode, str):
+        raise ValidationError(f"{field_name} must be a string; received {type(mode).__name__}.")
+    if mode != mode.strip():
+        raise ValidationError(f"Whitespace variations in {field_name} '{mode}' are prohibited.")
+    clean_mode = mode.strip()
+    if not clean_mode:
+        raise ValidationError(f"{field_name} must be a non-empty string.")
+    if any(ch.isspace() for ch in clean_mode):
+        raise ValidationError(f"{field_name} '{clean_mode}' must not contain whitespace.")
+    if any(ch in clean_mode for ch in ("*", "?", "/", "\\")):
+        raise ValidationError(f"Wildcards or special characters in {field_name} '{clean_mode}' are prohibited.")
+    return clean_mode
+
+
+def validate_observed_hvac_modes(raw_modes: Any) -> list[str]:
+    """Validate the hvac_modes list reported by a Home Assistant climate entity.
+
+    Fails closed if missing, non-list, empty, or containing invalid/duplicate entries.
+    """
+    if not isinstance(raw_modes, (list, tuple)) or len(raw_modes) == 0:
+        raise ValidationError("Entity reported missing, non-list, or empty 'hvac_modes' metadata.")
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in raw_modes:
+        clean_mode = validate_hvac_mode_value(item, field_name="hvac_modes entry")
+        if clean_mode in seen:
+            raise ValidationError(f"Duplicate entry '{clean_mode}' in entity 'hvac_modes' metadata.")
+        seen.add(clean_mode)
+        validated.append(clean_mode)
+    return validated
+
+
+def validate_climate_mode_allowlist(
+    raw_config: Any | None = None,
+    allowlist: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Validate and normalize operator-controlled per-entity HVAC mode allowlist.
+
+    Invariants:
+    1. Empty or missing configuration fails closed with ValidationError.
+    2. Must map exact 'climate.*' entity IDs to non-empty lists of exact mode strings.
+    3. No wildcards, regex, prefixes, partial matching, or duplicate keys/modes.
+    4. Each configured entity must also belong to HOME_ASSISTANT_CLIMATE_ALLOWLIST.
+    """
+    if raw_config is None:
+        raw_config = getattr(settings, "HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST", "{}")
+
+    if isinstance(raw_config, str):
+        clean_str = raw_config.strip()
+        if not clean_str or clean_str == "{}":
+            raise ValidationError(
+                "Climate mode allowlist is empty or unconfigured (HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST)."
+            )
+
+        def check_duplicate_keys(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+            res: dict[Any, Any] = {}
+            for k, v in pairs:
+                if k in res:
+                    raise ValidationError(
+                        f"Duplicate entity ID '{k}' in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
+                    )
+                res[k] = v
+            return res
+
+        try:
+            parsed = json.loads(clean_str, object_pairs_hook=check_duplicate_keys)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"Malformed JSON in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST: {exc}")
+    elif isinstance(raw_config, dict):
+        parsed = raw_config
+    else:
+        raise ValidationError(
+            "HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST must be a JSON object mapping entity IDs to mode lists."
+        )
+
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValidationError(
+            "HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST must be a non-empty JSON object mapping entity IDs to mode lists."
+        )
+
+    if allowlist is None:
+        allowlist = validate_climate_allowlist()
+
+    validated: dict[str, list[str]] = {}
+    for entity_id, raw_modes in parsed.items():
+        if not isinstance(entity_id, str):
+            raise ValidationError(
+                f"Mode allowlist entity ID keys must be strings; received {type(entity_id).__name__}: {entity_id!r}"
+            )
+        if entity_id != entity_id.strip():
+            raise ValidationError(
+                f"Whitespace variations in mode allowlist entity ID '{entity_id}' are prohibited."
+            )
+        clean_id = entity_id.strip()
+        if not clean_id:
+            raise ValidationError("Empty entity ID string in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST.")
+        if any(ch in clean_id for ch in ("*", "?", "/", "\\")):
+            raise ValidationError(
+                f"Wildcards or special characters in mode allowlist entity ID '{clean_id}' are prohibited."
+            )
+        if not clean_id.startswith("climate."):
+            domain = clean_id.split(".", 1)[0]
+            raise ValidationError(
+                f"Configured entity '{clean_id}' is in domain '{domain}'. "
+                "Climate mode allowlist is strictly restricted to 'climate.*' entities."
+            )
+        if not ENTITY_ID_REGEX.match(clean_id):
+            raise ValidationError(
+                f"Invalid entity ID format '{clean_id}' in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST. "
+                "Expected format: 'climate.<name>' with alphanumeric/underscore characters only."
+            )
+        if clean_id not in allowlist:
+            raise ValidationError(
+                f"Configured climate mode allowlist entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_ALLOWLIST."
+            )
+
+        if not isinstance(raw_modes, (list, tuple)) or len(raw_modes) == 0:
+            raise ValidationError(
+                f"Mode list for '{clean_id}' in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST "
+                "must be a non-empty list of strings."
+            )
+
+        modes_list: list[str] = []
+        seen_modes: set[str] = set()
+        for mode in raw_modes:
+            clean_mode = validate_hvac_mode_value(mode, field_name=f"mode allowlist entry for '{clean_id}'")
+            if clean_mode in seen_modes:
+                raise ValidationError(
+                    f"Duplicate mode '{clean_mode}' for entity '{clean_id}' in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
+                )
+            seen_modes.add(clean_mode)
+            modes_list.append(clean_mode)
+
+        validated[clean_id] = modes_list
+
+    return validated
+
+
+def compute_climate_mode_allowlist_digest(entity_id: str, permitted_modes: list[str]) -> str:
+    """Compute a deterministic SHA-256 digest of the server-side mode allowlist for an entity."""
+    payload = {
+        "entity_id": entity_id,
+        "permitted_modes": sorted(permitted_modes),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class TrustedClimateModeSnapshot:
+    """Server-only observation snapshot bound during the dedicated mode actuation proposal path."""
+
+    entity_id: str
+    target_hvac_mode: str
+    current_hvac_mode: str
+    hvac_modes: tuple[str, ...]
+
+
+_TRUSTED_CLIMATE_MODE_SNAPSHOT: ContextVar[TrustedClimateModeSnapshot | None] = ContextVar(
+    "pico_trusted_climate_mode_snapshot",
+    default=None,
+)
+
+
+@contextmanager
+def trusted_climate_mode_snapshot(
+    *,
+    entity_id: str,
+    target_hvac_mode: str,
+    current_hvac_mode: str,
+    hvac_modes: list[str] | tuple[str, ...],
+) -> Iterator[TrustedClimateModeSnapshot]:
+    """Bind a server-observed HVAC mode snapshot for the current execution submission scope only."""
+    clean_entity = entity_id.strip() if isinstance(entity_id, str) else ""
+    clean_target = validate_hvac_mode_value(target_hvac_mode, field_name="target_hvac_mode")
+    clean_current = validate_hvac_mode_value(current_hvac_mode, field_name="current_hvac_mode")
+    if clean_current.lower() in ("unavailable", "unreachable", "unknown"):
+        raise ValidationError(f"Cannot bind untrustworthy current HVAC mode '{clean_current}' into snapshot.")
+    validated_modes = validate_observed_hvac_modes(hvac_modes)
+    if clean_current not in validated_modes:
+        raise ValidationError(
+            f"Observed current HVAC mode '{clean_current}' is not in advertised hvac_modes ({validated_modes})."
+        )
+    if clean_target not in validated_modes:
+        raise ValidationError(
+            f"Requested target HVAC mode '{clean_target}' is not in advertised hvac_modes ({validated_modes})."
+        )
+
+    snapshot = TrustedClimateModeSnapshot(
+        entity_id=clean_entity,
+        target_hvac_mode=clean_target,
+        current_hvac_mode=clean_current,
+        hvac_modes=tuple(validated_modes),
+    )
+    token = _TRUSTED_CLIMATE_MODE_SNAPSHOT.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _TRUSTED_CLIMATE_MODE_SNAPSHOT.reset(token)
+
+
+def get_trusted_climate_mode_snapshot() -> TrustedClimateModeSnapshot | None:
+    """Retrieve the active server-bound HVAC mode observation snapshot, if any."""
+    return _TRUSTED_CLIMATE_MODE_SNAPSHOT.get()
 
 
 class HomeAssistantClimateService:
@@ -1653,4 +1869,358 @@ class HomeAssistantClimateService:
                 f"and active mode '{obs.hvac_mode}' supports dual-setpoint regulation. "
                 "Guarantees metadata feasibility only; does not claim physical device connectivity or guarantee subsequent actuation success."
             ],
+        )
+
+    async def assess_mode_feasibility(
+        self,
+        target_entity_id: str,
+        target_hvac_mode: str,
+    ) -> ClimateModePlan:
+        """Assess the feasibility of a requested HVAC operating mode without executing mutations.
+
+        A plan is an assessment only. It is not an approval ticket, executable command,
+        or authorization to actuate the device.
+        """
+        clean_id = target_entity_id.strip() if isinstance(target_entity_id, str) else ""
+        clean_mode = target_hvac_mode.strip() if isinstance(target_hvac_mode, str) else ""
+        plan_id = f"plan_climate_mode_{uuid.uuid4().hex[:12]}"
+
+        def make_mode_plan(
+            readiness_status: str,
+            reasons: list[str],
+            *,
+            current_hvac_mode: str | None = None,
+            hvac_modes: list[str] | None = None,
+            mode_authorized: bool = False,
+            mode_authorization_reason: str | None = None,
+            is_feasible: bool = False,
+            is_mutation_needed: bool = False,
+            preconditions: list[str] | None = None,
+            expected_postconditions: list[str] | None = None,
+            allowlist_digest: str = "none",
+            data_classification: str = "INTERNAL",
+        ) -> ClimateModePlan:
+            digest_payload = {
+                "capability_id": "homeassistant.allowlisted_climate_mode_actuate",
+                "capability_version": "1.0.0",
+                "entity_id": clean_id,
+                "requested_hvac_mode": clean_mode,
+                "current_hvac_mode": current_hvac_mode,
+                "hvac_modes": hvac_modes or [],
+                "mode_allowlist_digest": allowlist_digest,
+            }
+            digest_json = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"))
+            input_digest = hashlib.sha256(digest_json.encode("utf-8")).hexdigest()
+            return ClimateModePlan(
+                plan_id=plan_id,
+                entity_id=clean_id,
+                current_hvac_mode=current_hvac_mode,
+                hvac_modes=hvac_modes or [],
+                requested_hvac_mode=clean_mode,
+                mode_authorized=mode_authorized,
+                mode_authorization_reason=mode_authorization_reason,
+                readiness_status=readiness_status,
+                is_feasible=is_feasible,
+                is_mutation_needed=is_mutation_needed,
+                preconditions=preconditions or [],
+                expected_postconditions=expected_postconditions
+                or [
+                    f"Reported HVAC mode of '{clean_id}' equals '{clean_mode}'",
+                    "HVAC mode verified via independent read-only read-back",
+                ],
+                reasons=reasons,
+                input_digest=input_digest,
+                data_classification=data_classification,
+                is_mutation_performed=False,
+                physical_device_connectivity_claimed=False,
+            )
+
+        # 1. Integration, actuation, climate awareness, and mode actuation enablement checks
+        if not settings.HOME_ASSISTANT_ENABLED:
+            return make_mode_plan(
+                "disabled",
+                ["Home Assistant integration is disabled by policy (HOME_ASSISTANT_ENABLED=false)."],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED", False):
+            return make_mode_plan(
+                "disabled",
+                ["Climate awareness is disabled by policy (HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED=false)."],
+            )
+
+        if not settings.HOME_ASSISTANT_ACTUATION_ENABLED:
+            return make_mode_plan(
+                "disabled",
+                ["Physical actuation is disabled by policy (HOME_ASSISTANT_ACTUATION_ENABLED=false)."],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED", False):
+            return make_mode_plan(
+                "disabled",
+                [
+                    "Stage D climate actuation is disabled by policy "
+                    "(HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED=false)."
+                ],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED", False):
+            return make_mode_plan(
+                "disabled",
+                [
+                    "Climate HVAC mode actuation is disabled by policy "
+                    "(HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED=false)."
+                ],
+            )
+
+        # 2. Target entity syntax & Stage D climate allowlist check
+        if (
+            not isinstance(target_entity_id, str)
+            or not clean_id
+            or target_entity_id != clean_id
+            or any(ch in clean_id for ch in ("*", "?", "/", "\\"))
+            or not clean_id.startswith("climate.")
+            or not ENTITY_ID_REGEX.match(clean_id)
+        ):
+            return make_mode_plan(
+                "not_allowlisted",
+                [f"Target entity '{target_entity_id}' is not a valid exact 'climate.*' entity ID."],
+            )
+
+        try:
+            climate_allowlist = validate_climate_allowlist()
+        except ValidationError as exc:
+            return make_mode_plan("not_allowlisted", [str(exc)])
+
+        if clean_id not in climate_allowlist:
+            return make_mode_plan(
+                "not_allowlisted",
+                [f"Target entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_ALLOWLIST."],
+            )
+
+        # 3. Server-side per-entity HVAC mode allowlist check
+        try:
+            mode_allowlist = validate_climate_mode_allowlist(allowlist=climate_allowlist)
+        except ValidationError as exc:
+            msg = str(exc)
+            if "empty" in msg.lower() or "unconfigured" in msg.lower():
+                return make_mode_plan("not_allowlisted", [msg])
+            return make_mode_plan("metadata_invalid", [msg])
+
+        if clean_id not in mode_allowlist:
+            return make_mode_plan(
+                "not_allowlisted",
+                [f"Target entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."],
+            )
+
+        permitted_modes = mode_allowlist[clean_id]
+        allowlist_digest = compute_climate_mode_allowlist_digest(clean_id, permitted_modes)
+
+        try:
+            validate_hvac_mode_value(target_hvac_mode, field_name="target_hvac_mode")
+        except ValidationError as exc:
+            return make_mode_plan(
+                "mode_not_permitted",
+                [str(exc)],
+                mode_authorized=False,
+                mode_authorization_reason=str(exc),
+                allowlist_digest=allowlist_digest,
+            )
+
+        if clean_mode not in permitted_modes:
+            reason = (
+                f"Requested HVAC mode '{clean_mode}' is not permitted for '{clean_id}' "
+                f"in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST ({permitted_modes})."
+            )
+            return make_mode_plan(
+                "mode_not_permitted",
+                [reason],
+                mode_authorized=False,
+                mode_authorization_reason=reason,
+                allowlist_digest=allowlist_digest,
+            )
+
+        # 4. Authoritative read-only state inspection
+        try:
+            if self._client is not None:
+                raw = await self._client.get_state(clean_id)
+                entity_state = self._service._normalize_entity(raw)
+                data_classification = entity_state.data_classification
+            else:
+                entity_state = await self._service.get_entity_state(clean_id)
+                raw = {
+                    "entity_id": entity_state.entity_id,
+                    "state": entity_state.state,
+                    "attributes": entity_state.attributes,
+                }
+                data_classification = entity_state.data_classification
+        except EntityNotFoundError:
+            return make_mode_plan(
+                "state_unavailable",
+                [f"Entity '{clean_id}' not found in Home Assistant."],
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+            )
+        except Exception as exc:
+            return make_mode_plan(
+                "state_unavailable",
+                [f"Authoritative climate state read failed: {type(exc).__name__}"],
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+            )
+
+        if not isinstance(raw, dict):
+            return make_mode_plan(
+                "metadata_invalid",
+                ["Home Assistant returned malformed non-object entity state."],
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        reported_entity_id = raw.get("entity_id")
+        if reported_entity_id != clean_id:
+            return make_mode_plan(
+                "state_unknown",
+                [f"Response entity ID mismatch: expected '{clean_id}', got '{reported_entity_id}'."],
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        raw_state = raw.get("state")
+        if not isinstance(raw_state, str) or not raw_state.strip():
+            return make_mode_plan(
+                "state_unknown",
+                ["Entity state is missing or non-string."],
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        current_mode = raw_state.strip()
+        if current_mode.lower() in ("unavailable", "unreachable"):
+            return make_mode_plan(
+                "state_unavailable",
+                [f"Entity state is reported as '{current_mode}'."],
+                current_hvac_mode=current_mode,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_mode.lower() == "unknown":
+            return make_mode_plan(
+                "state_unknown",
+                ["Entity state is reported as 'unknown'."],
+                current_hvac_mode=current_mode,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        attrs = raw.get("attributes")
+        if not isinstance(attrs, dict):
+            return make_mode_plan(
+                "metadata_invalid",
+                ["Entity attributes are missing or malformed."],
+                current_hvac_mode=current_mode,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        try:
+            observed_modes = validate_observed_hvac_modes(attrs.get("hvac_modes"))
+        except ValidationError as exc:
+            return make_mode_plan(
+                "metadata_invalid",
+                [str(exc)],
+                current_hvac_mode=current_mode,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_mode not in observed_modes:
+            return make_mode_plan(
+                "metadata_invalid",
+                [
+                    f"Inconsistent HVAC mode metadata: reported current mode '{current_mode}' "
+                    f"is not in advertised hvac_modes ({observed_modes})."
+                ],
+                current_hvac_mode=current_mode,
+                hvac_modes=observed_modes,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if clean_mode not in observed_modes:
+            return make_mode_plan(
+                "mode_unsupported",
+                [
+                    f"Requested HVAC mode '{clean_mode}' is not advertised by entity '{clean_id}' "
+                    f"(advertised hvac_modes: {observed_modes})."
+                ],
+                current_hvac_mode=current_mode,
+                hvac_modes=observed_modes,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_mode == clean_mode:
+            return make_mode_plan(
+                "already_satisfied",
+                [f"Entity '{clean_id}' is already in requested HVAC mode '{clean_mode}'. No mutation needed."],
+                current_hvac_mode=current_mode,
+                hvac_modes=observed_modes,
+                mode_authorized=True,
+                mode_authorization_reason="Mode is permitted by server-side allowlist.",
+                is_feasible=True,
+                is_mutation_needed=False,
+                preconditions=[
+                    f"Entity '{clean_id}' is allowlisted and reachable",
+                    f"Current HVAC mode is already '{clean_mode}'",
+                    "No physical mutation is required",
+                ],
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        return make_mode_plan(
+            "ready",
+            [
+                f"Requested HVAC mode '{clean_mode}' is authorized by server allowlist and advertised by '{clean_id}' "
+                f"(current mode: '{current_mode}'). "
+                "Guarantees metadata feasibility only; does not claim physical device connectivity or authorization."
+            ],
+            current_hvac_mode=current_mode,
+            hvac_modes=observed_modes,
+            mode_authorized=True,
+            mode_authorization_reason="Mode is permitted by server-side allowlist.",
+            is_feasible=True,
+            is_mutation_needed=True,
+            preconditions=[
+                f"Configured climate entity '{clean_id}' is allowlisted and reachable",
+                f"Current HVAC mode is '{current_mode}'",
+                (
+                    f"Target HVAC mode '{clean_mode}' is permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST "
+                    "and advertised in hvac_modes"
+                ),
+                "Human operator approval is required before dispatch",
+            ],
+            allowlist_digest=allowlist_digest,
+            data_classification=data_classification,
         )

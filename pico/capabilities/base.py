@@ -40,6 +40,8 @@ class ExecutionContext:
     context_classification: str = "INTERNAL"
     approver: str | None = None
     db: Any = None
+    timeout_seconds: float | None = None
+    deadline_monotonic: float | None = None
 
 
 @dataclass

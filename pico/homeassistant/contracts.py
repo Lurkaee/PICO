@@ -362,3 +362,63 @@ class ClimateDualSetpointActuationResult(BaseModel):
     verification_details: dict[str, Any] = Field(default_factory=dict)
     message: str
     physical_device_connectivity_claimed: bool = False
+
+
+class ClimateModePlan(BaseModel):
+    """Milestone P7.4.2.5: Read-only feasibility assessment for a requested HVAC operating mode.
+
+    This plan is an assessment only. It is not an approval ticket, executable command,
+    or authorization to actuate or alter physical climate state.
+    """
+    __test__ = False
+    plan_id: str
+    entity_id: str
+    current_hvac_mode: str | None = None
+    hvac_modes: list[str] = Field(default_factory=list)
+    requested_hvac_mode: str
+    mode_authorized: bool = False
+    mode_authorization_reason: str | None = None
+    readiness_status: str
+    is_feasible: bool = False
+    is_mutation_needed: bool = False
+    preconditions: list[str] = Field(default_factory=list)
+    expected_postconditions: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    input_digest: str
+    data_classification: str = "INTERNAL"
+    is_mutation_performed: bool = False
+    physical_device_connectivity_claimed: bool = False
+
+
+class ClimateModeActuationPlan(BaseModel):
+    """Milestone P7.4.2.5: Consequential HVAC mode actuation action plan."""
+    __test__ = False
+    plan_id: str
+    entity_id: str
+    requested_hvac_mode: str
+    current_hvac_mode: str | None = None
+    hvac_modes: list[str] = Field(default_factory=list)
+    service: str = "climate.set_hvac_mode"
+    state_readiness: str = "ready"
+    is_mutation_needed: bool
+    preconditions: list[str]
+    expected_postconditions: list[str]
+    input_digest: str
+    expires_at: str
+    data_classification: str = "INTERNAL"
+    is_mutation_performed: bool = False
+    physical_device_connectivity_claimed: bool = False
+
+
+class ClimateModeActuationResult(BaseModel):
+    """Milestone P7.4.2.5: Structured execution and independent verification outcome for HVAC mode actuation."""
+    __test__ = False
+    success: bool
+    entity_id: str
+    requested_hvac_mode: str
+    reported_hvac_mode: str | None = None
+    dispatch_status: str
+    verification_status: str
+    verification_details: dict[str, Any] = Field(default_factory=dict)
+    message: str
+    physical_device_connectivity_claimed: bool = False

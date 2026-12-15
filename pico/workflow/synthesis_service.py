@@ -44,7 +44,10 @@ from pico.schemas.workflow_synthesis import (
 from pico.services.context_compiler import ContextCompiler
 from pico.services.routing_service import RoutingService, StepRoutingDecision
 from pico.workflow.synthesis_gate import WorkflowSynthesisGate
-from pico.workflow.validator import validate_workflow_graph
+from pico.workflow.validator import (
+    DEDICATED_ONLY_WORKFLOW_EXCLUDED_CAPABILITIES,
+    validate_workflow_graph,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +78,7 @@ class WorkflowSynthesisService:
         catalog_lines = [
             f"- {c.metadata.capability_id} (version: {c.metadata.version})"
             for c in self.capability_registry.list()
+            if c.metadata.capability_id not in DEDICATED_ONLY_WORKFLOW_EXCLUDED_CAPABILITIES
         ]
         catalog_str = "\n".join(catalog_lines)
         return (

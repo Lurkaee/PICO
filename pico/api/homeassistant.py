@@ -15,17 +15,22 @@ from pico.api.operator import (
 )
 from pico.capabilities.registry import registry
 from pico.core.config import settings
-from pico.core.errors import AuthorizationError, EntityNotFoundError
+from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.db.session import get_db
 from pico.homeassistant.actuation import (
     HomeAssistantActuationService,
     HomeAssistantClimateActuationService,
     HomeAssistantSwitchActuationService,
+    validate_climate_mode_actuation_preconditions,
 )
-from pico.homeassistant.climate import HomeAssistantClimateService
+from pico.homeassistant.climate import (
+    HomeAssistantClimateService,
+    trusted_climate_mode_snapshot,
+)
 from pico.homeassistant.contracts import (
     ActuationReadinessReport,
     ClimateDualSetpointPlan,
+    ClimateModePlan,
     ClimateObservation,
     ClimateReadinessReport,
     ClimateSetpointPlan,
@@ -668,4 +673,132 @@ def get_climate_dual_setpoint_actuation_status(
     execution = repo.get_by_id(execution_id)
     if not execution or execution.capability_id != "homeassistant.allowlisted_climate_dual_setpoint_actuate":
         raise EntityNotFoundError("ClimateDualSetpointActuationExecution", execution_id)
+    return ToolExecutionResponse.model_validate(execution)
+
+
+# --- Milestone P7.4.2.5 Stage D Allowlisted HVAC Mode Planning & Actuation ---
+
+class ClimateModePlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_entity_id: str = Field(
+        description="Exact climate entity ID. Must belong to Stage D climate and mode allowlists.",
+    )
+    target_hvac_mode: str = Field(
+        description="Explicit target HVAC operating mode to assess for feasibility.",
+    )
+
+
+@router.post(
+    "/climate/mode/plan",
+    response_model=ClimateModePlan,
+    summary="Assess feasibility of a requested climate HVAC operating mode (read-only, no mutation)",
+)
+async def plan_climate_mode(
+    payload: ClimateModePlanRequest,
+) -> ClimateModePlan:
+    """Create a structured read-only feasibility assessment plan for an HVAC operating mode change.
+
+    Strictly read-only: never modifies thermostat state or dispatches physical actuation.
+    """
+    service = HomeAssistantClimateService()
+    return await service.assess_mode_feasibility(
+        target_entity_id=payload.target_entity_id,
+        target_hvac_mode=payload.target_hvac_mode,
+    )
+
+
+class ClimateModeProposeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_entity_id: str = Field(
+        description="Exact climate entity ID in Stage D climate and mode allowlists.",
+    )
+    target_hvac_mode: str = Field(
+        description="Explicit target HVAC operating mode permitted by server configuration.",
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Optional human-readable reason for HVAC mode actuation proposal.",
+    )
+
+
+@router.post(
+    "/climate/mode/propose",
+    response_model=ToolExecutionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Propose a climate HVAC mode actuation execution (created in awaiting_approval status)",
+)
+async def propose_climate_mode_actuation(
+    payload: ClimateModeProposeRequest,
+    auth_ctx: AuthorizationContext = Depends(require_consequential_authorization),
+    db: Session = Depends(get_db),
+) -> ToolExecutionResponse:
+    """Propose an HVAC operating mode change on an allowlisted climate entity.
+
+    Creates an execution record in 'awaiting_approval' status bound to a SHA-256 digest.
+    Physical actuation fails closed without a valid local operator session or approval token.
+    """
+    validate_climate_mode_actuation_preconditions(
+        target_entity_id=payload.target_entity_id,
+        target_hvac_mode=payload.target_hvac_mode,
+    )
+    climate_service = HomeAssistantClimateService()
+    feasibility = await climate_service.assess_mode_feasibility(
+        target_entity_id=payload.target_entity_id,
+        target_hvac_mode=payload.target_hvac_mode,
+    )
+
+    if feasibility.readiness_status == "disabled":
+        raise AuthorizationError("; ".join(feasibility.reasons) or "Climate HVAC mode actuation is disabled.")
+
+    if feasibility.readiness_status not in ("ready", "already_satisfied"):
+        raise ValidationError(
+            "; ".join(feasibility.reasons)
+            or (
+                f"Climate entity '{payload.target_entity_id}' is not ready "
+                f"for mode actuation ({feasibility.readiness_status})."
+            )
+        )
+
+    if not feasibility.current_hvac_mode or not feasibility.hvac_modes:
+        raise ValidationError(
+            f"Trustworthy HVAC mode observation snapshot is unavailable for '{payload.target_entity_id}'."
+        )
+
+    engine = ToolExecutionEngine(db, registry)
+    with trusted_climate_mode_snapshot(
+        entity_id=feasibility.entity_id,
+        target_hvac_mode=feasibility.requested_hvac_mode,
+        current_hvac_mode=feasibility.current_hvac_mode,
+        hvac_modes=feasibility.hvac_modes,
+    ):
+        execution = engine.submit(
+            capability_id="homeassistant.allowlisted_climate_mode_actuate",
+            input_data={
+                "target_entity_id": payload.target_entity_id,
+                "target_hvac_mode": payload.target_hvac_mode,
+                "reason": payload.reason,
+            },
+            caller_permissions={"homeassistant:actuate", "admin:consequential"},
+        )
+    return ToolExecutionResponse.model_validate(execution)
+
+
+@router.get(
+    "/climate/mode/execution/{execution_id}",
+    response_model=ToolExecutionResponse,
+    summary="Inspect approval and verification status of a climate HVAC mode actuation execution",
+)
+def get_climate_mode_actuation_status(
+    execution_id: str,
+    auth_ctx: AuthorizationContext = Depends(require_history_authorization),
+    db: Session = Depends(get_db),
+) -> ToolExecutionResponse:
+    """Inspect the execution record, human approval ticket, and independent verification outcome
+    for an HVAC mode actuation."""
+    repo = ToolExecutionRepository(db)
+    execution = repo.get_by_id(execution_id)
+    if not execution or execution.capability_id != "homeassistant.allowlisted_climate_mode_actuate":
+        raise EntityNotFoundError("ClimateModeActuationExecution", execution_id)
     return ToolExecutionResponse.model_validate(execution)

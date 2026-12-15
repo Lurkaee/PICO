@@ -19,12 +19,16 @@ from pico.homeassistant.climate import (
     HomeAssistantClimateService,
     parse_temperature_unit,
     validate_climate_allowlist,
+    validate_climate_mode_allowlist,
+    validate_hvac_mode_value,
+    validate_observed_hvac_modes,
 )
 from pico.homeassistant.contracts import (
     ClimateActuationPlan,
     ClimateActuationResult,
     ClimateDualSetpointActuationPlan,
     ClimateDualSetpointActuationResult,
+    ClimateModeActuationPlan,
     SwitchActuationPlan,
     SwitchActuationResult,
     TestLightActuationPlan,
@@ -308,7 +312,11 @@ class HomeAssistantActuationService:
         )
         desired_state = expected_state.strip().lower()
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_state = "unknown"
@@ -794,7 +802,11 @@ class HomeAssistantSwitchActuationService:
         )
         desired_state = expected_state.strip().lower()
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_state = "unknown"
@@ -1031,6 +1043,102 @@ def validate_climate_dual_setpoint_actuation_preconditions(
             raise ValidationError(f"Unsupported or unrecognized temperature unit '{target_unit}'.")
 
     return clean_target
+
+
+def validate_climate_mode_actuation_preconditions(
+    target_entity_id: str | None = None,
+    target_hvac_mode: str | None = None,
+) -> tuple[str, str]:
+    """Validate all preconditions required before any Stage D climate HVAC mode actuation may occur.
+
+    Returns (validated_entity_id, validated_hvac_mode).
+    Raises AuthorizationError or ValidationError if any invariant fails.
+    """
+    # 0. Mandatory physical actuation server-side configuration gate
+    validate_approval_secret_configuration()
+
+    # 1. Integration must be enabled
+    if not settings.HOME_ASSISTANT_ENABLED:
+        raise AuthorizationError(
+            "Home Assistant integration is disabled by configuration (HOME_ASSISTANT_ENABLED=false)."
+        )
+
+    # 2. Access token must be configured
+    if not settings.HOME_ASSISTANT_ACCESS_TOKEN or not settings.HOME_ASSISTANT_ACCESS_TOKEN.strip():
+        raise AuthorizationError("Home Assistant access token is missing or empty.")
+
+    # 3. Overall physical actuation must be explicitly enabled
+    if not settings.HOME_ASSISTANT_ACTUATION_ENABLED:
+        raise AuthorizationError(
+            "Physical actuation is disabled by default. Set HOME_ASSISTANT_ACTUATION_ENABLED=true to enable."
+        )
+
+    # 4. Climate awareness must be explicitly enabled
+    if not getattr(settings, "HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED", False):
+        raise AuthorizationError(
+            "Climate awareness is disabled by default. Set HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED=true to enable."
+        )
+
+    # 5. Stage D climate actuation parent gate must be explicitly enabled
+    if not getattr(settings, "HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED", False):
+        raise AuthorizationError(
+            "Stage D climate actuation is disabled by default. Set HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED=true to enable."
+        )
+
+    # 6. Stage D climate mode actuation must be explicitly enabled
+    if not getattr(settings, "HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED", False):
+        raise AuthorizationError(
+            "Stage D climate HVAC mode actuation is disabled by default. "
+            "Set HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED=true to enable."
+        )
+
+    # 7. Climate allowlist and per-entity mode allowlist must be valid and non-empty
+    allowlist = validate_climate_allowlist()
+    mode_allowlist = validate_climate_mode_allowlist(allowlist=allowlist)
+
+    # 8. Target entity ID must be provided and exact
+    if not target_entity_id or not isinstance(target_entity_id, str):
+        raise ValidationError("Target entity ID must be a non-empty string.")
+
+    if target_entity_id != target_entity_id.strip():
+        raise ValidationError(f"Target entity ID '{target_entity_id}' contains leading or trailing whitespace.")
+
+    clean_target = target_entity_id.strip()
+
+    if any(ch in clean_target for ch in ("*", "?", "/", "\\")):
+        raise ValidationError(f"Wildcards or special characters in target entity ID '{clean_target}' are prohibited.")
+
+    if not clean_target.startswith("climate."):
+        domain = clean_target.split(".", 1)[0]
+        raise ValidationError(
+            f"Target entity '{clean_target}' is in domain '{domain}'. "
+            f"Only the 'climate' domain is permitted for Stage D climate actuation."
+        )
+
+    if not ENTITY_ID_REGEX.match(clean_target):
+        raise ValidationError(f"Invalid entity ID format for target climate entity: '{clean_target}'.")
+
+    if clean_target not in allowlist:
+        raise ValidationError(
+            f"Target entity '{clean_target}' is not in the Stage D climate allowlist ({sorted(list(allowlist))}). "
+            f"Actuation of arbitrary, model-chosen, or unconfigured entities is strictly prohibited."
+        )
+
+    if clean_target not in mode_allowlist:
+        raise ValidationError(
+            f"Target entity '{clean_target}' is not in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST."
+        )
+
+    # 9. Target HVAC mode validation and server-side mode allowlist check
+    clean_mode = validate_hvac_mode_value(target_hvac_mode, field_name="target_hvac_mode")
+    permitted_modes = mode_allowlist[clean_target]
+    if clean_mode not in permitted_modes:
+        raise ValidationError(
+            f"Requested HVAC mode '{clean_mode}' is not permitted for '{clean_target}' "
+            f"in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST ({permitted_modes})."
+        )
+
+    return clean_target, clean_mode
 
 
 class HomeAssistantClimateActuationService:
@@ -1336,7 +1444,11 @@ class HomeAssistantClimateActuationService:
             target_unit=target_unit,
         )
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_temp: Any = "unknown"
@@ -1676,7 +1788,11 @@ class HomeAssistantClimateActuationService:
             target_unit=target_unit,
         )
         timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
-        interval = poll_interval if poll_interval is not None else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
 
         start_time = asyncio.get_event_loop().time()
         last_low: Any = "unknown"
@@ -1761,6 +1877,391 @@ class HomeAssistantClimateActuationService:
                 "expected_temp_high": float(expected_temp_high),
                 "reported_temp_low": last_low,
                 "reported_temp_high": last_high,
+                "attempts": attempts,
+                "physical_device_connectivity_claimed": False,
+            },
+        )
+
+    async def create_mode_plan(
+        self,
+        target_entity_id: str,
+        target_hvac_mode: str,
+    ) -> ClimateModeActuationPlan:
+        """Create a structured HVAC mode actuation plan without causing any physical action."""
+        valid_entity_id, valid_mode = validate_climate_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_hvac_mode=target_hvac_mode,
+        )
+        feasibility = await self._climate_service.assess_mode_feasibility(
+            target_entity_id=valid_entity_id,
+            target_hvac_mode=valid_mode,
+        )
+
+        now = datetime.now(timezone.utc)
+        expires_at = (now + timedelta(minutes=5)).isoformat()
+        plan_id = (
+            f"plan_climate_mode_act_"
+            f"{hashlib.sha256((valid_entity_id + valid_mode + now.isoformat()).encode('utf-8')).hexdigest()[:16]}"
+        )
+
+        return ClimateModeActuationPlan(
+            plan_id=plan_id,
+            entity_id=valid_entity_id,
+            requested_hvac_mode=valid_mode,
+            current_hvac_mode=feasibility.current_hvac_mode,
+            hvac_modes=feasibility.hvac_modes,
+            service="climate.set_hvac_mode",
+            state_readiness=feasibility.readiness_status,
+            is_mutation_needed=feasibility.is_mutation_needed,
+            preconditions=feasibility.preconditions,
+            expected_postconditions=feasibility.expected_postconditions,
+            input_digest=feasibility.input_digest,
+            expires_at=expires_at,
+            data_classification=feasibility.data_classification,
+            is_mutation_performed=False,
+            physical_device_connectivity_claimed=False,
+        )
+
+    async def dispatch_mode_actuation(
+        self,
+        target_entity_id: str,
+        target_hvac_mode: str,
+        execution_id: str | None = None,
+        expected_current_hvac_mode: str | None = None,
+        expected_hvac_modes: list[str] | None = None,
+        skip_if_already_in_state: bool = True,
+        execution_deadline: float | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch at most one authenticated mutation request to Home Assistant climate.set_hvac_mode.
+
+        Retries are strictly prohibited.
+        """
+        if execution_id and execution_id in self._dispatched_executions:
+            raise AuthorizationError(
+                f"Execution '{execution_id}' has already been dispatched. Replay is strictly prohibited."
+            )
+
+        valid_entity_id, valid_mode = validate_climate_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_hvac_mode=target_hvac_mode,
+        )
+
+        min_settle = 0.05
+        # Fresh pre-dispatch authoritative feasibility inspection
+        try:
+            if execution_deadline is not None:
+                remaining_preflight = execution_deadline - asyncio.get_running_loop().time()
+                if remaining_preflight <= min_settle:
+                    return {
+                        "dispatched": False,
+                        "service": "climate.set_hvac_mode",
+                        "entity_id": valid_entity_id,
+                        "target_hvac_mode": valid_mode,
+                        "http_status": None,
+                        "dispatch_status": "blocked_precondition",
+                        "reason": "Insufficient remaining execution budget before preflight inspection.",
+                        "reported_hvac_mode": None,
+                        "hvac_modes": [],
+                    }
+                plan = await asyncio.wait_for(
+                    self._climate_service.assess_mode_feasibility(
+                        target_entity_id=valid_entity_id,
+                        target_hvac_mode=valid_mode,
+                    ),
+                    timeout=remaining_preflight,
+                )
+            else:
+                plan = await self._climate_service.assess_mode_feasibility(
+                    target_entity_id=valid_entity_id,
+                    target_hvac_mode=valid_mode,
+                )
+        except asyncio.TimeoutError:
+            logger.warning("Pre-dispatch mode feasibility check timed out for '%s'", valid_entity_id)
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "blocked_precondition",
+                "reason": f"Pre-dispatch mode feasibility assessment timed out for '{valid_entity_id}' before dispatch.",
+                "reported_hvac_mode": None,
+                "hvac_modes": [],
+            }
+        except Exception as exc:
+            logger.warning("Pre-dispatch check failed for climate mode entity '%s': %s", valid_entity_id, exc)
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "blocked_precondition",
+                "reason": (
+                    f"Pre-dispatch mode feasibility assessment failed for '{valid_entity_id}' "
+                    f"({type(exc).__name__}): {exc}"
+                ),
+                "reported_hvac_mode": None,
+                "hvac_modes": [],
+            }
+
+        if plan.readiness_status not in ("ready", "already_satisfied"):
+            reason_str = "; ".join(plan.reasons) if plan.reasons else f"Status: {plan.readiness_status}"
+            logger.warning(
+                "Pre-dispatch check: climate mode entity '%s' feasibility check failed: %s",
+                valid_entity_id,
+                reason_str,
+            )
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "blocked_precondition",
+                "reason": f"Pre-dispatch mode check failed with status '{plan.readiness_status}': {reason_str}",
+                "reported_hvac_mode": plan.current_hvac_mode,
+                "hvac_modes": plan.hvac_modes,
+            }
+
+        # Verify expected current mode and observed hvac_modes if bound in approval snapshot
+        if expected_current_hvac_mode is not None and plan.current_hvac_mode != expected_current_hvac_mode:
+            reason = (
+                f"Stale state detected before dispatch for '{valid_entity_id}': "
+                f"expected current HVAC mode '{expected_current_hvac_mode}', "
+                f"but authoritative state reports '{plan.current_hvac_mode}'."
+            )
+            logger.warning(reason)
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "blocked_precondition",
+                "reason": reason,
+                "reported_hvac_mode": plan.current_hvac_mode,
+                "hvac_modes": plan.hvac_modes,
+            }
+
+        if expected_hvac_modes is not None and set(plan.hvac_modes) != set(expected_hvac_modes):
+            reason = (
+                f"Stale metadata detected before dispatch for '{valid_entity_id}': "
+                f"advertised hvac_modes changed from {expected_hvac_modes} to {plan.hvac_modes}."
+            )
+            logger.warning(reason)
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "blocked_precondition",
+                "reason": reason,
+                "reported_hvac_mode": plan.current_hvac_mode,
+                "hvac_modes": plan.hvac_modes,
+            }
+
+        if skip_if_already_in_state and plan.readiness_status == "already_satisfied":
+            logger.info(
+                "Pre-dispatch check: climate entity '%s' is already in HVAC mode '%s'. Mutation skipped.",
+                valid_entity_id,
+                valid_mode,
+            )
+            return {
+                "dispatched": False,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "already_satisfied",
+                "reason": f"Target climate entity '{valid_entity_id}' is already in HVAC mode '{valid_mode}'.",
+                "reported_hvac_mode": plan.current_hvac_mode,
+                "hvac_modes": plan.hvac_modes,
+            }
+
+        if execution_deadline is not None:
+            remaining_post = execution_deadline - asyncio.get_running_loop().time()
+            settle_margin = min(0.5, max(min_settle, remaining_post * 0.15))
+            max_post_budget = remaining_post - settle_margin
+            if max_post_budget <= 0.01:
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_hvac_mode",
+                    "entity_id": valid_entity_id,
+                    "target_hvac_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": "Insufficient remaining execution budget for dispatch.",
+                    "reported_hvac_mode": plan.current_hvac_mode,
+                    "hvac_modes": plan.hvac_modes,
+                }
+            post_timeout = min(self._timeout, max_post_budget)
+        else:
+            post_timeout = self._timeout
+
+        # Atomic replay check-and-add with no intervening await before POST
+        if execution_id:
+            if execution_id in self._dispatched_executions:
+                raise AuthorizationError(
+                    f"Execution '{execution_id}' has already been dispatched. Replay is strictly prohibited."
+                )
+            self._dispatched_executions.add(execution_id)
+
+        url = f"{self._base_url}/api/services/climate/set_hvac_mode"
+        headers = self._get_headers()
+        payload = {
+            "entity_id": valid_entity_id,
+            "hvac_mode": valid_mode,
+        }
+
+        owns_client = self._http_client is None
+        client = (
+            self._http_client
+            if self._http_client is not None
+            else httpx.AsyncClient(timeout=post_timeout, follow_redirects=False)
+        )
+        try:
+            resp = await asyncio.wait_for(
+                client.post(url, headers=headers, json=payload, timeout=post_timeout),
+                timeout=post_timeout,
+            )
+            if resp.status_code in (401, 403):
+                raise AuthorizationError("Home Assistant rejected climate mode actuation credentials (401/403).")
+            if not (200 <= resp.status_code < 300):
+                raise ConnectionError(
+                    f"Home Assistant returned unexpected HTTP status on service dispatch: {resp.status_code}"
+                )
+
+            return {
+                "dispatched": True,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": resp.status_code,
+                "dispatch_status": "accepted",
+                "reported_hvac_mode": plan.current_hvac_mode,
+                "hvac_modes": plan.hvac_modes,
+            }
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            logger.warning(
+                "Climate mode actuation dispatch timed out after %ss for %s",
+                post_timeout,
+                valid_entity_id,
+            )
+            return {
+                "dispatched": True,
+                "service": "climate.set_hvac_mode",
+                "entity_id": valid_entity_id,
+                "target_hvac_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "timeout_uncertain",
+                "reported_hvac_mode": plan.current_hvac_mode,
+                "hvac_modes": plan.hvac_modes,
+            }
+        except httpx.RequestError as exc:
+            logger.error("Climate mode actuation dispatch failed: %s", type(exc).__name__)
+            raise ConnectionError(f"Climate mode actuation dispatch failed: {type(exc).__name__}")
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    async def verify_mode_state(
+        self,
+        target_entity_id: str,
+        expected_hvac_mode: str,
+        max_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> VerificationResult:
+        """Independently verify reported entity HVAC mode using read-only path.
+
+        Bounded polling: stops when reported HVAC mode matches or timeout expires.
+        Zero state-changing requests are made.
+        """
+        valid_entity_id, valid_mode = validate_climate_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_hvac_mode=expected_hvac_mode,
+        )
+        timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_mode: Any = "unknown"
+        attempts = 0
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+
+            attempts += 1
+            try:
+                raw = await asyncio.wait_for(
+                    self._readonly_client.get_state(valid_entity_id),
+                    timeout=remaining,
+                )
+                if loop.time() > deadline:
+                    last_mode = "deadline_exceeded"
+                    break
+                if not isinstance(raw, dict):
+                    last_mode = "invalid_response"
+                elif raw.get("entity_id") != valid_entity_id:
+                    last_mode = f"entity_mismatch:{raw.get('entity_id')}"
+                else:
+                    raw_state = raw.get("state")
+                    attrs = raw.get("attributes")
+                    if not isinstance(raw_state, str) or not raw_state.strip():
+                        last_mode = "missing_state"
+                    else:
+                        reported = raw_state.strip()
+                        last_mode = reported
+                        if reported.lower() not in ("unavailable", "unreachable", "unknown"):
+                            try:
+                                observed_modes = validate_observed_hvac_modes(
+                                    attrs.get("hvac_modes") if isinstance(attrs, dict) else None
+                                )
+                                if reported in observed_modes and reported == valid_mode:
+                                    return VerificationResult(
+                                        passed=True,
+                                        details={
+                                            "entity_id": valid_entity_id,
+                                            "expected_hvac_mode": valid_mode,
+                                            "reported_hvac_mode": reported,
+                                            "hvac_modes": observed_modes,
+                                            "attempts": attempts,
+                                            "physical_device_connectivity_claimed": False,
+                                        },
+                                    )
+                            except ValidationError as exc:
+                                last_mode = f"metadata_invalid:{exc}"
+            except asyncio.TimeoutError:
+                last_mode = "verification_timeout"
+                break
+            except Exception as exc:
+                last_mode = f"read_error:{type(exc).__name__}"
+
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+
+            await asyncio.sleep(min(interval, remaining))
+
+        return VerificationResult(
+            passed=False,
+            reason=(
+                f"State verification failed for climate entity '{valid_entity_id}': "
+                f"expected HVAC mode '{valid_mode}', but reported mode remained '{last_mode}' "
+                f"after {attempts} attempts ({timeout}s)."
+            ),
+            details={
+                "entity_id": valid_entity_id,
+                "expected_hvac_mode": valid_mode,
+                "reported_hvac_mode": last_mode,
                 "attempts": attempts,
                 "physical_device_connectivity_claimed": False,
             },
