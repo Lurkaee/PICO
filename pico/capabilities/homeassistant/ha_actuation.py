@@ -1885,7 +1885,11 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                 lock_repo = HomeAssistantDispatchLockRepository(context.db)
                 if dispatch_status == "timeout_uncertain":
                     if passed and lock_token:
-                        lock_repo.reconcile_uncertain_hold(entity_id=entity_id_for_lock, owner_token=lock_token)
+                        lock_repo.reconcile_uncertain_hold(
+                            entity_id=entity_id_for_lock,
+                            owner_token=lock_token,
+                            busy_timeout_ms=1000,
+                        )
                     # When verification fails after timeout_uncertain, keep uncertain_hold fail-closed.
                 elif lock_token:
                     lock_repo.release_lock(

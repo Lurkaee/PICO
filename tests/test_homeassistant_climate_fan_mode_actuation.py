@@ -1987,3 +1987,89 @@ def test_sanitizer_preserves_unit_and_legacy_metadata_with_oversized_fan_modes()
     assert sanitized_huge["min_temp"] == 16.0
     assert sanitized_huge["max_temp"] == 30.0
     assert len(json.dumps(sanitized_huge).encode("utf-8")) <= 1024
+
+
+@pytest.mark.anyio
+async def test_competing_sqlite_writer_bounded_lock_wait_and_failed_uncertain_hold_reporting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Competing SQLite writer does not hang past short execution deadline; failed hold write is never masked."""
+    import sqlite3
+    import time
+
+    db_path = tmp_path / "contended_lock.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 30.0},
+        poolclass=NullPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    S = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+    # Hold an exclusive SQLite write lock in a separate connection
+    raw_conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+    raw_conn.execute("BEGIN EXCLUSIVE")
+    try:
+        transport, box = make_mock_climate_fan_mode_transport(initial_fan_mode="low")
+        async with httpx.AsyncClient(transport=transport) as hc:
+            svc = HomeAssistantClimateActuationService(
+                readonly_client=HomeAssistantClient(http_client=hc), http_client=hc
+            )
+            short_deadline = asyncio.get_running_loop().time() + 0.15
+            t0 = time.monotonic()
+            with S() as s:
+                with pytest.raises(Exception):
+                    await svc.dispatch_fan_mode_actuation(
+                        target_entity_id=TEST_CLIMATE_A,
+                        target_fan_mode="high",
+                        execution_id="contended-short-1",
+                        execution_deadline=short_deadline,
+                        db=s,
+                    )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.0
+            assert len(box["mutation_calls"]) == 0
+    finally:
+        raw_conn.execute("ROLLBACK")
+        raw_conn.close()
+
+    # Verify timeout_uncertain reports uncertain_hold_persisted=False if mark_uncertain_hold fails
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "entity_id": TEST_CLIMATE_A,
+                    "state": "cool",
+                    "attributes": {
+                        "fan_mode": "low",
+                        "fan_modes": ["auto", "low", "high"],
+                        "supported_features": 9,
+                    },
+                },
+            )
+        raise httpx.ReadTimeout("simulated timeout")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_timeout_handler)) as hc:
+        svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
+        monkeypatch.setattr(
+            HomeAssistantDispatchLockRepository,
+            "mark_uncertain_hold",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("db write failed")),
+        )
+        with S() as s:
+            res = await svc.dispatch_fan_mode_actuation(
+                target_entity_id=TEST_CLIMATE_A,
+                target_fan_mode="high",
+                execution_id="hold-fail-report-1",
+                execution_deadline=asyncio.get_running_loop().time() + 1.0,
+                db=s,
+            )
+            assert res["dispatch_status"] == "timeout_uncertain"
+            assert res["uncertain_hold_persisted"] is False
+            assert "RuntimeError" in res["uncertain_hold_error"]
+            # Lock remains in non-reclaimable 'dispatching' state fail-closed
+            lock_row = HomeAssistantDispatchLockRepository(s).get_lock(TEST_CLIMATE_A)
+            assert lock_row is not None
+            assert lock_row.status == "dispatching"
+    eng.dispose()

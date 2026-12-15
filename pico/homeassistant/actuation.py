@@ -2473,12 +2473,18 @@ class HomeAssistantClimateActuationService:
                     "supported_features": None,
                 }
 
+        def _lock_busy_ms() -> int:
+            if execution_deadline is not None:
+                rem = max(0.05, execution_deadline - asyncio.get_running_loop().time())
+                return min(1000, max(50, int(rem * 500)))
+            return 2000
+
         def _release_held_lock() -> None:
             if lock_repo is not None and lock_token is not None:
                 lock_repo.release_lock(
                     entity_id=valid_entity_id,
                     owner_token=lock_token,
-                    busy_timeout_ms=lock_busy_ms,
+                    busy_timeout_ms=_lock_busy_ms(),
                 )
 
         def _bound_diag_modes(modes: list[str]) -> list[str]:
@@ -2798,18 +2804,33 @@ class HomeAssistantClimateActuationService:
                 "lock_token": lock_token,
             }
         except (httpx.TimeoutException, asyncio.TimeoutError):
+            uncertain_hold_persisted = False
+            uncertain_hold_error: str | None = None
             if lock_repo is not None and lock_token is not None:
-                lock_repo.mark_uncertain_hold(
-                    entity_id=valid_entity_id,
-                    owner_token=lock_token,
-                    reason=f"Ambiguous dispatch timeout after {post_timeout}s for '{valid_entity_id}'.",
-                )
+                try:
+                    uncertain_hold_persisted = bool(
+                        lock_repo.mark_uncertain_hold(
+                            entity_id=valid_entity_id,
+                            owner_token=lock_token,
+                            reason=f"Ambiguous dispatch timeout after {post_timeout}s for '{valid_entity_id}'.",
+                            busy_timeout_ms=_lock_busy_ms(),
+                        )
+                    )
+                    if not uncertain_hold_persisted:
+                        uncertain_hold_error = "mark_uncertain_hold updated 0 rows"
+                except Exception as hold_exc:
+                    uncertain_hold_error = f"{type(hold_exc).__name__}: {str(hold_exc)[:128]}"
+                    logger.error(
+                        "Failed to persist uncertain_hold for '%s' after dispatch timeout: %s",
+                        valid_entity_id,
+                        uncertain_hold_error,
+                    )
             logger.warning(
                 "Climate fan-mode actuation dispatch timed out after %ss for %s",
                 post_timeout,
                 valid_entity_id,
             )
-            return {
+            timeout_payload: dict[str, Any] = {
                 "dispatched": True,
                 "service": "climate.set_fan_mode",
                 "entity_id": valid_entity_id,
@@ -2821,25 +2842,52 @@ class HomeAssistantClimateActuationService:
                 "fan_modes_count": len(plan.fan_modes),
                 "supported_features": plan.supported_features,
                 "lock_token": lock_token,
+                "uncertain_hold_persisted": uncertain_hold_persisted,
             }
+            if uncertain_hold_error is not None:
+                timeout_payload["uncertain_hold_error"] = uncertain_hold_error
+            return timeout_payload
         except httpx.RequestError as exc:
             if isinstance(exc, httpx.ConnectError):
-                _release_held_lock()
+                try:
+                    _release_held_lock()
+                except Exception as rel_exc:
+                    logger.error(
+                        "Failed to release lock for '%s' after ConnectError: %s",
+                        valid_entity_id,
+                        type(rel_exc).__name__,
+                    )
             elif lock_repo is not None and lock_token is not None:
-                lock_repo.mark_uncertain_hold(
-                    entity_id=valid_entity_id,
-                    owner_token=lock_token,
-                    reason=f"Ambiguous dispatch transport error ({type(exc).__name__}) for '{valid_entity_id}'.",
-                )
+                try:
+                    lock_repo.mark_uncertain_hold(
+                        entity_id=valid_entity_id,
+                        owner_token=lock_token,
+                        reason=f"Ambiguous dispatch transport error ({type(exc).__name__}) for '{valid_entity_id}'.",
+                        busy_timeout_ms=_lock_busy_ms(),
+                    )
+                except Exception as hold_exc:
+                    logger.error(
+                        "Failed to persist uncertain_hold for '%s' after transport error: %s",
+                        valid_entity_id,
+                        type(hold_exc).__name__,
+                    )
             logger.error("Climate fan-mode actuation dispatch failed: %s", type(exc).__name__)
             raise ConnectionError(f"Climate fan-mode actuation dispatch failed: {type(exc).__name__}")
         except asyncio.CancelledError:
             if lock_repo is not None and lock_token is not None:
-                lock_repo.mark_uncertain_hold(
-                    entity_id=valid_entity_id,
-                    owner_token=lock_token,
-                    reason=f"Ambiguous cancelled dispatch for '{valid_entity_id}'.",
-                )
+                try:
+                    lock_repo.mark_uncertain_hold(
+                        entity_id=valid_entity_id,
+                        owner_token=lock_token,
+                        reason=f"Ambiguous cancelled dispatch for '{valid_entity_id}'.",
+                        busy_timeout_ms=_lock_busy_ms(),
+                    )
+                except Exception as hold_exc:
+                    logger.error(
+                        "Failed to persist uncertain_hold for '%s' after cancellation: %s",
+                        valid_entity_id,
+                        type(hold_exc).__name__,
+                    )
             raise
         finally:
             if owns_client:

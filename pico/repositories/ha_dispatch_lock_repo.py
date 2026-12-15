@@ -36,6 +36,12 @@ class HomeAssistantDispatchLockRepository:
             prev_ms = None
         try:
             yield
+        except Exception:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             if prev_ms is not None:
                 try:
@@ -209,6 +215,7 @@ class HomeAssistantDispatchLockRepository:
         entity_id: str,
         owner_token: str | None = None,
         allow_dispatching: bool = False,
+        busy_timeout_ms: int | None = None,
     ) -> bool:
         """Explicitly clear an 'uncertain_hold' (or stalled 'dispatching') lock after verified reconciliation."""
         target_statuses = ("uncertain_hold", "dispatching") if allow_dispatching else ("uncertain_hold",)
@@ -218,7 +225,10 @@ class HomeAssistantDispatchLockRepository:
         ]
         if owner_token is not None:
             conditions.append(HomeAssistantEntityDispatchLock.owner_token == owner_token)
-        stmt = delete(HomeAssistantEntityDispatchLock).where(*conditions).execution_options(synchronize_session=False)
-        res = self.db.execute(stmt)
-        self.db.commit()
-        return res.rowcount == 1
+        with self._sqlite_busy_timeout(busy_timeout_ms):
+            stmt = (
+                delete(HomeAssistantEntityDispatchLock).where(*conditions).execution_options(synchronize_session=False)
+            )
+            res = self.db.execute(stmt)
+            self.db.commit()
+            return res.rowcount == 1

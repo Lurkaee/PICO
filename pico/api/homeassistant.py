@@ -1037,6 +1037,7 @@ async def reconcile_climate_fan_mode_hold(
         entity_id=clean_id,
         owner_token=lock_row.owner_token,
         allow_dispatching=True,
+        busy_timeout_ms=1000,
     )
     if not cleared:
         raise ValidationError(f"Hold for '{clean_id}' changed concurrently; reconciliation aborted.")
