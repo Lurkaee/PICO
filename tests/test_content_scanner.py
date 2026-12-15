@@ -654,3 +654,102 @@ async def test_cloud_provider_blocks_all_hardened_cases_without_leaking_raw_valu
     if label != "oversized":
         assert content not in str(captured_events)
         assert content not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 16. Oversized Input Guard Ordering & Constructor Semantics Tests
+# ---------------------------------------------------------------------------
+
+
+def test_oversized_all_whitespace_input_fails_closed_as_indeterminate() -> None:
+    scanner = ContentScanner(chunk_size=512, max_input_chars=1024)
+    whitespace_payload = "   \n\t " * 300  # 1800 chars > 1024
+    assert len(whitespace_payload) > 1024
+
+    res = scanner.scan(whitespace_payload, caller_classification="PUBLIC")
+    assert res.indeterminate is True
+    assert res.effective_classification == "SENSITIVE"
+    assert res.effective_classification != "PUBLIC"
+    assert "SCANNER_INPUT_SIZE_EXCEEDED" in res.rule_ids
+
+
+def test_oversized_input_with_leading_and_trailing_whitespace_fails_closed() -> None:
+    scanner = ContentScanner(chunk_size=512, max_input_chars=1024)
+    payload = (" " * 600) + "harmless public text" + (" " * 600)
+    assert len(payload) > 1024
+
+    res = scanner.scan(payload, caller_classification="PUBLIC")
+    assert res.indeterminate is True
+    assert res.effective_classification == "SENSITIVE"
+    assert res.effective_classification != "PUBLIC"
+    assert "SCANNER_INPUT_SIZE_EXCEEDED" in res.rule_ids
+
+
+def test_oversized_harmless_prefix_with_secret_suffix_is_indeterminate_and_bounded() -> None:
+    seen_chunks: list[str] = []
+
+    class _SpyRecognizer(BaseRecognizer):
+        rule_id = "TEST_SPY"
+        category = "pii"
+        classification = "SENSITIVE"
+        confidence = "low"
+
+        def scan(self, text: str) -> list[ScannerFinding]:
+            seen_chunks.append(text)
+            return []
+
+    scanner = ContentScanner(recognizers=[_SpyRecognizer()], chunk_size=512, max_input_chars=1024)
+    harmless_prefix = "a" * 1024
+    secret_suffix = " ghp_SyntheticSuffixSecret1234567890abcd"
+    payload = harmless_prefix + secret_suffix
+
+    res = scanner.scan(payload, caller_classification="PUBLIC")
+    assert res.indeterminate is True
+    assert res.effective_classification == "SENSITIVE"
+    assert res.effective_classification != "PUBLIC"
+    assert "SCANNER_INPUT_SIZE_EXCEEDED" in res.rule_ids
+    # Confirm only the bounded prefix reached recognizers (never the suffix)
+    assert len(seen_chunks) >= 1
+    assert all(len(c) <= 1024 for c in seen_chunks)
+    assert all("ghp_" not in c for c in seen_chunks)
+
+
+def test_constructor_respects_max_input_chars_smaller_than_chunk_size() -> None:
+    scanner = ContentScanner(chunk_size=8192, max_input_chars=1024)
+    assert scanner.max_input_chars == 1024
+    assert scanner.chunk_size <= 1024
+
+    with pytest.raises(ValueError, match="max_input_chars"):
+        ContentScanner(max_input_chars=0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        ContentScanner(chunk_size=0)
+
+
+@pytest.mark.anyio
+async def test_cloud_provider_blocks_oversized_whitespace_without_network_call() -> None:
+    captured_events: list[dict] = []
+    called_network = False
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called_network
+        called_network = True
+        return httpx.Response(status_code=200)
+
+    oversized_whitespace = " " * (ContentScanner.DEFAULT_MAX_INPUT_CHARS + 64)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+        provider = CloudProvider(
+            api_key="sk-cloud-test-key",
+            enabled=True,
+            http_client=client,
+            security_event_sink=captured_events.append,
+        )
+        with pytest.raises(ProviderConfigurationError, match="Cloud dispatch blocked"):
+            async for _ in provider.stream_chat(
+                [ChatMessage(role="user", content=oversized_whitespace, data_classification="PUBLIC")]
+            ):
+                pass
+
+    assert called_network is False
+    assert len(captured_events) == 1
+    assert captured_events[0]["indeterminate"] is True
+    assert "SCANNER_INPUT_SIZE_EXCEEDED" in captured_events[0]["rule_ids"]

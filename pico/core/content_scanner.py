@@ -698,8 +698,13 @@ class ContentScanner:
                 EmailRecognizer(),
                 PhoneNumberRecognizer(),
             ]
-        self.chunk_size = max(4_096, chunk_size)
-        self.max_input_chars = max(self.chunk_size, max_input_chars)
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than zero.")
+        if max_input_chars <= 0:
+            raise ValueError("max_input_chars must be greater than zero.")
+        self.max_input_chars = max_input_chars
+        min_chunk = 4_096 if max_input_chars >= 4_096 else 1
+        self.chunk_size = min(max(min_chunk, chunk_size), self.max_input_chars)
 
     @property
     def chunk_overlap(self) -> int:
@@ -767,22 +772,51 @@ class ContentScanner:
                 indeterminate=True,
             )
 
-        if not content.strip():
-            return ContentScanResult(
-                original_classification=norm_existing,
-                caller_classification=norm_caller,
-                detected_classification="PUBLIC",
-                effective_classification=baseline,
-                detection_category="none",
-                rule_ids=[],
-                confidence="high",
-                upgraded=False,
-                reason="Empty/whitespace content; preserved baseline classification.",
-            )
-
         try:
             oversized = len(content) > self.max_input_chars
             bounded_raw = content[: self.max_input_chars] if oversized else content
+
+            if not bounded_raw.strip():
+                if oversized:
+                    size_finding = ScannerFinding(
+                        category="uncertainty",
+                        rule_id="SCANNER_INPUT_SIZE_EXCEEDED",
+                        detected_classification="SENSITIVE",
+                        confidence="none",
+                        reason=(
+                            f"Input exceeded maximum scanner bound ({self.max_input_chars} chars); "
+                            "marked indeterminate."
+                        ),
+                    )
+                    effective = max_classification(baseline, "SENSITIVE")
+                    return ContentScanResult(
+                        original_classification=norm_existing,
+                        caller_classification=norm_caller,
+                        detected_classification="SENSITIVE",
+                        effective_classification=effective,
+                        detection_category="uncertainty",
+                        rule_ids=["SCANNER_INPUT_SIZE_EXCEEDED"],
+                        confidence="none",
+                        upgraded=CLASSIFICATION_SEVERITY[effective] > CLASSIFICATION_SEVERITY[baseline],
+                        reason=(
+                            f"Input exceeded {self.max_input_chars} char scan ceiling; "
+                            f"failed closed as indeterminate ({effective})."
+                        ),
+                        findings=[size_finding],
+                        indeterminate=True,
+                    )
+                return ContentScanResult(
+                    original_classification=norm_existing,
+                    caller_classification=norm_caller,
+                    detected_classification="PUBLIC",
+                    effective_classification=baseline,
+                    detection_category="none",
+                    rule_ids=[],
+                    confidence="high",
+                    upgraded=False,
+                    reason="Empty/whitespace content; preserved baseline classification.",
+                )
+
             normalized = self._normalize_text(bounded_raw)
 
             findings: list[ScannerFinding] = []
