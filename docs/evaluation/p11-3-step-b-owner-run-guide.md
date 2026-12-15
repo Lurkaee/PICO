@@ -88,16 +88,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/run_step_b_etw_a
   -OutputDir <LOCAL_OUTPUT_DIR>
 ```
 
-`run_step_b_etw_audit.ps1` creates a fresh, uniquely named subdirectory under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>`, enables `Microsoft-Windows-Kernel-File` (`0x1290`), `Microsoft-Windows-DNS-Client`, and `Microsoft-Windows-TCPIP`, executes `voice_bench.py`, stops the trace safely in `finally` on any error, and exports XML via `tracerpt` **only** when every preceding step succeeds.
+`run_step_b_etw_audit.ps1` creates a fresh, uniquely named subdirectory under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>`, enables `Microsoft-Windows-Kernel-File` (`0x1290`), `Microsoft-Windows-DNS-Client`, and `Microsoft-Windows-TCPIP`, executes `voice_bench.py`, stops the trace safely in `finally` on any error, and exports both `pico_step_b_events.xml` and `pico_step_b_summary.txt` (via `tracerpt ... -of XML -summary`) **only** when every preceding step succeeds. Before printing `AUDIT_COMPLETE`, the script automatically validates both `pico_step_b_summary.txt` and the `EventTrace` header in `pico_step_b_events.xml` to confirm `EventsLost = 0` and `BuffersLost = 0`, failing closed if either counter is nonzero, missing, malformed, ambiguous, or inconsistent.
 
-*(Do **not** inspect or accept zero-event evidence if provider setup, `voice_bench.py`, `logman stop`, or `tracerpt` fails. Keep benchmark outputs in `<LOCAL_OUTPUT_DIR>` outside Git. Verify `GATE-VOICE-05` thresholds: Peak Working Set `< 450 MiB` and Minimum Available System RAM `> 1536 MiB`, preserving the historical `2026-11-18` `863.1 MB` failure.)*
+*(Do **not** inspect or accept zero-event evidence if provider setup, `voice_bench.py`, `logman stop`, `tracerpt`, or trace-integrity validation fails. If `logman stop` fails, run `logman stop pico_step_b_etw -ets` to clean up any lingering session, discard the incomplete `run_<timestamp>_<id>` directory, and re-run the script. Keep benchmark outputs in `<LOCAL_OUTPUT_DIR>` outside Git. Verify `GATE-VOICE-05` thresholds: Peak Working Set `< 450 MiB` and Minimum Available System RAM `> 1536 MiB`, preserving the historical `2026-11-18` `863.1 MB` failure.)*
 
 ---
 
 ## 6. Collect Evidence & Keep Private Artifacts Out of Git
 
-- Inspect the `tracerpt` summary and run-specific `pico_step_b_events.xml` under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>\` for the benchmark/Whisper PID tree:
-  - **Trace Integrity**: Verify `Events Lost = 0` and `Buffers Lost = 0` in the `tracerpt` output; reject and re-run any trace with lost events or buffers (never treat a truncated trace as a zero-event pass).
+- Inspect `pico_step_b_summary.txt` and `pico_step_b_events.xml` under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>\` for the benchmark/Whisper PID tree:
+  - **Trace Integrity**: `run_step_b_etw_audit.ps1` enforces `Events Lost = 0` and `Buffers Lost = 0` automatically before emitting `EVENTS_LOST: 0`, `BUFFERS_LOST: 0`, `SUMMARY_PATH`, and `AUDIT_COMPLETE`. You can also verify independently by reading `pico_step_b_summary.txt` (`Total Events  Lost      0`) and checking `<Data Name="EventsLost">0</Data>` and `<Data Name="BuffersLost">0</Data>` in the `EventTrace` header of `pico_step_b_events.xml`. Missing, malformed, or nonzero counters invalidate the trace because dropped events/buffers can hide unauthorized disk writes or network egress; discard the incomplete run directory and re-run.
   - **`GATE-VOICE-06`**: Confirm **0** new raw-audio disk writes by the benchmark or Whisper runtime.
   - **`GATE-VOICE-07`**: Loopback HTTP polling from `voice_bench.py` to `127.0.0.1:11434` (`/api/ps` residency checks) is expected and permitted; confirm **0** non-loopback/external TCP or UDP connection attempts and **0** DNS queries across the benchmark and Whisper process tree.
 - After reviewing `<LOCAL_OUTPUT_DIR>\voice_bench_results.md`, copy only sanitized qualification results, timestamps, digests, and gate outcomes into `docs/evaluation/voice-qualification-results.md` and `docs/evaluation/p11-3-stage2-step-b-qualification.md`.

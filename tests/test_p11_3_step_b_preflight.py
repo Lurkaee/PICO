@@ -442,33 +442,67 @@ def test_run_step_b_etw_audit_ps1_aborts_and_stops_trace_on_provider_failure(tmp
     assert not list(audit_root.rglob("*.xml"))
 
 
-def test_run_step_b_etw_audit_ps1_creates_unique_run_dir_and_exports_on_success(tmp_path: Path) -> None:
+def _run_etw_audit_ps1(
+    tmp_path: Path,
+    *,
+    summary_text: str | None = (
+        "Files Processed:\r\n"
+        "        C:\\Temp\\pico_step_b.etl\r\n"
+        "Total Buffers Processed 8\r\n"
+        "Total Events  Processed 16\r\n"
+        "Total Events  Lost      0\r\n"
+    ),
+    xml_text: str | None = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<Events>\n'
+        '  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">\n'
+        '    <EventData>\n'
+        '      <Data Name="EventsLost">       0</Data>\n'
+        '      <Data Name="BuffersLost">       0</Data>\n'
+        '    </EventData>\n'
+        '  </Event>\n'
+        '</Events>\n'
+    ),
+    tracerpt_rc: int = 0,
+    logman_stop_rc: int = 0,
+):
     import os
     import subprocess
 
     script_path = preflight.REPO_ROOT / "tools" / "bench" / "run_step_b_etw_audit.ps1"
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     call_log = tmp_path / "calls.log"
     audit_root = tmp_path / "audit_root"
     out_dir = tmp_path / "out"
 
     (bin_dir / "logman.cmd").write_text(
         "@echo off\n"
-        f"echo logman %*>> \"{call_log}\"\n"
+        f'echo logman %*>> "{call_log}"\n'
+        f'if /i "%~1"=="stop" exit /b {logman_stop_rc}\n'
         "exit /b 0\n",
         encoding="utf-8",
     )
-    (bin_dir / "tracerpt.cmd").write_text(
-        "@echo off\n"
-        f"echo tracerpt %*>> \"{call_log}\"\n"
-        "exit /b 0\n",
-        encoding="utf-8",
-    )
+
+    tracerpt_lines = [
+        "@echo off",
+        f'echo tracerpt %*>> "{call_log}"',
+    ]
+    if summary_text is not None:
+        summary_fixture = tmp_path / "summary_fixture.txt"
+        summary_fixture.write_bytes(summary_text.encode("utf-8"))
+        tracerpt_lines.append(f'copy /y "{summary_fixture}" "%~dp1pico_step_b_summary.txt" >nul')
+    if xml_text is not None:
+        xml_fixture = tmp_path / "xml_fixture.xml"
+        xml_fixture.write_bytes(xml_text.encode("utf-8"))
+        tracerpt_lines.append(f'copy /y "{xml_fixture}" "%~dp1pico_step_b_events.xml" >nul')
+    tracerpt_lines.append(f"exit /b {tracerpt_rc}")
+    (bin_dir / "tracerpt.cmd").write_text("\n".join(tracerpt_lines) + "\n", encoding="utf-8")
+
     fake_py = bin_dir / "fake_python.cmd"
     fake_py.write_text(
         "@echo off\n"
-        f"echo python %*>> \"{call_log}\"\n"
+        f'echo python %*>> "{call_log}"\n'
         "exit /b 0\n",
         encoding="utf-8",
     )
@@ -499,15 +533,117 @@ def test_run_step_b_etw_audit_ps1_creates_unique_run_dir_and_exports_on_success(
         text=True,
         check=False,
     )
-    assert proc.returncode == 0
+    return proc, call_log, audit_root
+
+
+def test_run_step_b_etw_audit_ps1_creates_unique_run_dir_and_exports_on_success(tmp_path: Path) -> None:
+    proc, call_log, audit_root = _run_etw_audit_ps1(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "EVENTS_LOST: 0" in proc.stdout
+    assert "BUFFERS_LOST: 0" in proc.stdout
+    assert "SUMMARY_PATH:" in proc.stdout
+    assert "AUDIT_COMPLETE:" in proc.stdout
     log_text = call_log.read_text(encoding="utf-8")
     assert "--manifest-path" in log_text
     assert "--option-b-corpus-dir" in log_text
     assert "--output-json" in log_text
     assert "--output-md" in log_text
     assert "tracerpt" in log_text
+    assert "-summary" in log_text
     run_dirs = [p for p in audit_root.iterdir() if p.is_dir() and p.name.startswith("run_")]
     assert len(run_dirs) == 1
+    assert (run_dirs[0] / "pico_step_b_summary.txt").is_file()
+    assert (run_dirs[0] / "pico_step_b_events.xml").is_file()
+
+
+def test_run_step_b_etw_audit_ps1_fails_on_nonzero_events_lost(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        summary_text="Total Buffers Processed 8\r\nTotal Events  Processed 16\r\nTotal Events  Lost      3\r\n",
+        xml_text=(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>'
+            '<Data Name="EventsLost">       3</Data>'
+            '<Data Name="BuffersLost">       0</Data>'
+            '</EventData></Event></Events>\n'
+        ),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "incomplete" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_fails_on_nonzero_buffers_lost(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        xml_text=(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>'
+            '<Data Name="EventsLost">       0</Data>'
+            '<Data Name="BuffersLost">       2</Data>'
+            '</EventData></Event></Events>\n'
+        ),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "incomplete" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_fails_on_missing_events_lost_counter(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        summary_text="Total Buffers Processed 8\r\nTotal Events  Processed 16\r\n",
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "missing 'events lost'" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_fails_on_missing_buffers_lost_counter(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(
+        tmp_path,
+        xml_text=(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>'
+            '<Data Name="EventsLost">       0</Data>'
+            '</EventData></Event></Events>\n'
+        ),
+    )
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "bufferslost" in proc.stderr.lower()
+
+
+@pytest.mark.parametrize(
+    "bad_summary",
+    [
+        "Total Events  Lost      abc\r\n",
+        "Total Events  Lost      0\r\nTotal Events  Lost      0\r\n",
+        "   \r\n",
+    ],
+    ids=["malformed-non-integer", "ambiguous-duplicate", "empty-summary"],
+)
+def test_run_step_b_etw_audit_ps1_fails_on_malformed_or_ambiguous_summary(
+    tmp_path: Path, bad_summary: str
+) -> None:
+    proc, _, _ = _run_etw_audit_ps1(tmp_path, summary_text=bad_summary)
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "trace integrity validation failed" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_fails_when_tracerpt_fails(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(tmp_path, tracerpt_rc=1)
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "tracerpt" in proc.stderr.lower()
+
+
+def test_run_step_b_etw_audit_ps1_preserves_error_when_trace_stop_fails(tmp_path: Path) -> None:
+    proc, _, _ = _run_etw_audit_ps1(tmp_path, logman_stop_rc=1)
+    assert proc.returncode != 0
+    assert "AUDIT_COMPLETE:" not in proc.stdout
+    assert "logman stop failed" in proc.stderr.lower()
 
 
 def test_gate_02_overflow_duration_handled_as_blocked(tmp_path: Path) -> None:
