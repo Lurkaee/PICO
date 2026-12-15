@@ -35,22 +35,24 @@ Ollama defaults to unloading idle models after 5 minutes, and setting `$env:OLLA
    Invoke-RestMethod http://127.0.0.1:11434/api/ps | ConvertTo-Json -Depth 4
    ```
    - **If any other model is resident**, unload it first (`ollama stop <other_model>`) to preserve single-model residency.
-2. Check whether `qwen3.5:2b` is already installed locally:
+2. Start or configure the daemon **before** running `ollama list` (on Windows, `ollama list` can auto-start the desktop daemon):
+   - **Case A — Daemon NOT running:** Set `$env:OLLAMA_KEEP_ALIVE = "30m"` in the **server terminal** and run `ollama serve` first.
+   - **Case B — Daemon ALREADY running (or auto-started):** Keep it running and use the API `keep_alive` parameter in Step 4 below.
+3. Check whether `qwen3.5:2b` is already installed locally:
    ```powershell
    ollama list
    ```
    - **If `qwen3.5:2b` is missing, stop and obtain explicit owner authorization before downloading.** Do not pull models automatically.
-3. Load `qwen3.5:2b` with explicit keep-alive:
-   - **Case A — Daemon NOT running:** Set `$env:OLLAMA_KEEP_ALIVE = "30m"` in the **server terminal** before running `ollama serve`, then load `qwen3.5:2b` via API or `ollama run qwen3.5:2b --keepalive 30m`.
-   - **Case B — Daemon ALREADY running:** Preload/pin the already-installed `qwen3.5:2b` via Ollama's documented `/api/generate` `keep_alive` parameter (or `ollama run qwen3.5:2b --keepalive 30m` in a separate foreground terminal):
+4. Load `qwen3.5:2b` with explicit keep-alive:
+   - In **Case B** (or if `ollama list` auto-started the daemon), preload/pin the already-installed `qwen3.5:2b` via Ollama's documented `/api/generate` `keep_alive` parameter (or `ollama run qwen3.5:2b --keepalive 30m` in a separate foreground terminal):
      ```powershell
      Invoke-RestMethod -Method Post -Uri http://127.0.0.1:11434/api/generate -ContentType "application/json" -Body '{"model":"qwen3.5:2b","prompt":"","keep_alive":"30m"}'
      ```
-4. Confirm genuine single-model GPU residency (`qwen3.5:2b` only, `size_vram > 0`, and non-empty `digest`) via `/api/ps`:
+5. Confirm genuine single-model GPU residency (`qwen3.5:2b` only, `size_vram > 0`, and non-empty `digest`) via `/api/ps`:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:11434/api/ps | ConvertTo-Json -Depth 4
    ```
-5. After the qualification benchmark finishes, unload the model (`ollama stop qwen3.5:2b`).
+6. After the qualification benchmark finishes, unload the model (`ollama stop qwen3.5:2b`).
 
 ---
 
@@ -94,7 +96,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/run_step_b_etw_a
 
 ## 6. Collect Evidence & Keep Private Artifacts Out of Git
 
-- Inspect the run-specific `pico_step_b_events.xml` under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>\` for the benchmark/Whisper PID tree:
+- Inspect the `tracerpt` summary and run-specific `pico_step_b_events.xml` under `C:\Temp\pico-step-b-audit\run_<timestamp>_<id>\` for the benchmark/Whisper PID tree:
+  - **Trace Integrity**: Verify `Events Lost = 0` and `Buffers Lost = 0` in the `tracerpt` output; reject and re-run any trace with lost events or buffers (never treat a truncated trace as a zero-event pass).
   - **`GATE-VOICE-06`**: Confirm **0** new raw-audio disk writes by the benchmark or Whisper runtime.
   - **`GATE-VOICE-07`**: Loopback HTTP polling from `voice_bench.py` to `127.0.0.1:11434` (`/api/ps` residency checks) is expected and permitted; confirm **0** non-loopback/external TCP or UDP connection attempts and **0** DNS queries across the benchmark and Whisper process tree.
 - After reviewing `<LOCAL_OUTPUT_DIR>\voice_bench_results.md`, copy only sanitized qualification results, timestamps, digests, and gate outcomes into `docs/evaluation/voice-qualification-results.md` and `docs/evaluation/p11-3-stage2-step-b-qualification.md`.

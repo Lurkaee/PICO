@@ -68,8 +68,7 @@ try {
 
     & logman stop $traceName -ets
     if ($LASTEXITCODE -ne 0) {
-        $traceStarted = $false
-        throw "logman stop failed with exit code $LASTEXITCODE"
+        throw "logman stop failed with exit code $LASTEXITCODE (run 'logman stop $traceName -ets' manually if still active)"
     }
     $traceStarted = $false
 

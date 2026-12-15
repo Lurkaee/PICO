@@ -234,7 +234,7 @@ def check_gate_voice_02(
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     try:
         manifest_data = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return {
             "gate": "GATE-VOICE-02",
             "readiness": ReadinessState.BLOCKED.value,
