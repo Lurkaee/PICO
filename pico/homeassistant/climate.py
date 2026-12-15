@@ -773,11 +773,23 @@ def get_trusted_climate_mode_snapshot() -> TrustedClimateModeSnapshot | None:
     return _TRUSTED_CLIMATE_MODE_SNAPSHOT.get()
 
 
-def validate_fan_mode_value(mode: Any, field_name: str = "fan_mode") -> str:
+RESERVED_STATE_SENTINELS = frozenset({"unavailable", "unreachable", "unknown"})
+MAX_FAN_MODE_NAME_CHARS = 64
+MAX_FAN_MODE_NAME_BYTES = 128
+MAX_OBSERVED_FAN_MODES = 64
+
+
+def validate_fan_mode_value(
+    mode: Any,
+    field_name: str = "fan_mode",
+    *,
+    reject_sentinels: bool = False,
+) -> str:
     """Validate a single climate fan-mode string, preserving exact case-sensitive semantics.
 
-    Rejects non-strings, empty strings, leading/trailing/internal whitespace, and wildcards/special chars.
-    Does not hardcode a universal list of fan modes or lowercase custom device modes.
+    Permits legitimate internal spaces (e.g., 'medium low', 'medium high').
+    Rejects non-strings, empty strings, leading/trailing whitespace, control characters,
+    wildcards/unsafe special chars, oversized names, and (when reject_sentinels=True) reserved sentinels.
     """
     if not isinstance(mode, str):
         raise ValidationError(f"{field_name} must be a string; received {type(mode).__name__}.")
@@ -786,10 +798,18 @@ def validate_fan_mode_value(mode: Any, field_name: str = "fan_mode") -> str:
     clean_mode = mode.strip()
     if not clean_mode:
         raise ValidationError(f"{field_name} must be a non-empty string.")
-    if any(ch.isspace() for ch in clean_mode):
-        raise ValidationError(f"{field_name} '{clean_mode}' must not contain whitespace.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_mode):
+        raise ValidationError(f"Control characters in {field_name} are prohibited.")
     if any(ch in clean_mode for ch in ("*", "?", "/", "\\")):
         raise ValidationError(f"Wildcards or special characters in {field_name} '{clean_mode}' are prohibited.")
+    if len(clean_mode) > MAX_FAN_MODE_NAME_CHARS or len(clean_mode.encode("utf-8")) > MAX_FAN_MODE_NAME_BYTES:
+        raise ValidationError(
+            f"{field_name} exceeds maximum length ({MAX_FAN_MODE_NAME_CHARS} chars / {MAX_FAN_MODE_NAME_BYTES} bytes)."
+        )
+    if reject_sentinels and clean_mode.lower() in RESERVED_STATE_SENTINELS:
+        raise ValidationError(
+            f"{field_name} '{clean_mode}' is a reserved state sentinel and cannot be used as a target fan mode."
+        )
     return clean_mode
 
 
@@ -800,6 +820,10 @@ def validate_observed_fan_modes(raw_modes: Any) -> list[str]:
     """
     if not isinstance(raw_modes, (list, tuple)) or len(raw_modes) == 0:
         raise ValidationError("Entity reported missing, non-list, or empty 'fan_modes' metadata.")
+    if len(raw_modes) > MAX_OBSERVED_FAN_MODES:
+        raise ValidationError(
+            f"Entity reported {len(raw_modes)} 'fan_modes', exceeding maximum of {MAX_OBSERVED_FAN_MODES}."
+        )
     validated: list[str] = []
     seen: set[str] = set()
     for item in raw_modes:
@@ -914,7 +938,11 @@ def validate_climate_fan_mode_allowlist(
         modes_list: list[str] = []
         seen_modes: set[str] = set()
         for mode in raw_modes:
-            clean_mode = validate_fan_mode_value(mode, field_name=f"fan-mode allowlist entry for '{clean_id}'")
+            clean_mode = validate_fan_mode_value(
+                mode,
+                field_name=f"fan-mode allowlist entry for '{clean_id}'",
+                reject_sentinels=True,
+            )
             if clean_mode in seen_modes:
                 raise ValidationError(
                     f"Duplicate fan mode '{clean_mode}' for entity '{clean_id}' "
@@ -966,7 +994,9 @@ def trusted_climate_fan_mode_snapshot(
 ) -> Iterator[TrustedClimateFanModeSnapshot]:
     """Bind a server-observed climate fan-mode snapshot for the current execution submission scope only."""
     clean_entity = entity_id.strip() if isinstance(entity_id, str) else ""
-    clean_target = validate_fan_mode_value(target_fan_mode, field_name="target_fan_mode")
+    clean_target = validate_fan_mode_value(
+        target_fan_mode, field_name="target_fan_mode", reject_sentinels=True
+    )
     clean_current = validate_fan_mode_value(current_fan_mode, field_name="current_fan_mode")
     if clean_current.lower() in ("unavailable", "unreachable", "unknown"):
         raise ValidationError(f"Cannot bind untrustworthy current fan mode '{clean_current}' into snapshot.")
@@ -2607,7 +2637,7 @@ class HomeAssistantClimateService:
         allowlist_digest = compute_climate_fan_mode_allowlist_digest(clean_id, permitted_modes)
 
         try:
-            validate_fan_mode_value(target_fan_mode, field_name="target_fan_mode")
+            validate_fan_mode_value(target_fan_mode, field_name="target_fan_mode", reject_sentinels=True)
         except ValidationError as exc:
             return make_fan_mode_plan(
                 "fan_mode_not_permitted",

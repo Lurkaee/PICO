@@ -70,13 +70,14 @@ def test_database_startup_fresh_database() -> None:
         engine = create_engine(db_url)
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev == "c3d4e5f6a7b8"
+            assert rev == "d4e5f6a7b8c9"
 
         insp = inspect(engine)
         tables = insp.get_table_names()
         assert "conversations" in tables
         assert "messages" in tables
         assert "perception_events" in tables
+        assert "ha_entity_dispatch_locks" in tables
 
         indexes = [idx["name"] for idx in insp.get_indexes("perception_events")]
         assert "uq_perception_events_voice_session" in indexes
@@ -144,7 +145,7 @@ def test_database_startup_existing_database_upgrade() -> None:
         engine2 = create_engine(db_url)
         with engine2.connect() as conn:
             rev_after = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev_after == "c3d4e5f6a7b8"
+            assert rev_after == "d4e5f6a7b8c9"
 
         insp2 = inspect(engine2)
         indexes_after = [idx["name"] for idx in insp2.get_indexes("perception_events")]
@@ -338,7 +339,7 @@ def test_database_startup_legacy_unversioned_database(monkeypatch: pytest.Monkey
         engine_post = create_engine(db_url)
         with engine_post.connect() as conn:
             rev_post = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev_post == "c3d4e5f6a7b8"
+            assert rev_post == "d4e5f6a7b8c9"
 
         # 6. Confirm voice-session partial unique index exists
         insp_post = inspect(engine_post)
@@ -454,7 +455,7 @@ def test_database_startup_concurrent_migrations_safe() -> None:
         engine = create_engine(db_url)
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev == "c3d4e5f6a7b8"
+            assert rev == "d4e5f6a7b8c9"
         insp = inspect(engine)
         assert "uq_perception_events_voice_session" in [idx["name"] for idx in insp.get_indexes("perception_events")]
         engine.dispose()
@@ -1049,7 +1050,7 @@ def test_database_startup_url_with_literal_percent_sign_succeeds() -> None:
         engine = create_engine(db_url)
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev == "c3d4e5f6a7b8"
+            assert rev == "d4e5f6a7b8c9"
         engine.dispose()
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

@@ -19,6 +19,23 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _constant_time_secret_match(supplied_token: Any, configured_secret: Any) -> bool:
+    """Compare a supplied approval token against a configured secret in constant time over UTF-8 bytes."""
+    if not isinstance(supplied_token, str) or not isinstance(configured_secret, str):
+        return False
+    clean_supplied = supplied_token.strip()
+    clean_secret = configured_secret.strip()
+    if not clean_supplied or not clean_secret:
+        return False
+    try:
+        return secrets.compare_digest(
+            clean_supplied.encode("utf-8"),
+            clean_secret.encode("utf-8"),
+        )
+    except Exception:
+        return False
+
+
 def compute_input_digest(input_data: dict[str, Any]) -> str:
     """Computes a deterministic SHA-256 digest of normalized JSON input."""
     canonical_json = json.dumps(input_data, sort_keys=True, separators=(",", ":"))
@@ -198,10 +215,9 @@ class ToolExecutionEngine:
         is_consequential = bool(capability.metadata.consequential) if capability else True
 
         if is_consequential:
-            configured_secret = (settings.APPROVAL_SECRET_TOKEN or "").strip()
             if authenticated_principal == "local_operator":
                 recorded_principal = "local_operator"
-            elif not configured_secret or not approval_token or not secrets.compare_digest(approval_token, configured_secret):
+            elif not _constant_time_secret_match(approval_token, settings.APPROVAL_SECRET_TOKEN):
                 self.ledger_repo.append(
                     event_type="approval_denied",
                     execution_id=execution.id,
@@ -234,7 +250,7 @@ class ToolExecutionEngine:
                 recorded_principal = "authenticated_token_holder"
         elif authenticated_principal:
             recorded_principal = authenticated_principal
-        elif approval_token and settings.APPROVAL_SECRET_TOKEN and secrets.compare_digest(approval_token, settings.APPROVAL_SECRET_TOKEN):
+        elif _constant_time_secret_match(approval_token, settings.APPROVAL_SECRET_TOKEN):
             recorded_principal = "authenticated_token_holder"
         else:
             # Fallback for internal direct-engine non-consequential invocations
@@ -1102,6 +1118,29 @@ class ToolExecutionEngine:
         ver_res = await capability.verify(
             execution.input_json, result.output_data or {}, result.evidence, ctx
         )
+
+        # Post-verification output payload size enforcement
+        if result.output_data:
+            post_out_bytes = len(json.dumps(result.output_data).encode("utf-8"))
+            if post_out_bytes > capability.metadata.max_output_bytes:
+                bounded_err = (
+                    f"Finalized output size ({post_out_bytes} bytes) exceeded limit of "
+                    f"{capability.metadata.max_output_bytes} bytes."
+                )
+                result.output_data = {
+                    "success": False,
+                    "entity_id": result.output_data.get("entity_id"),
+                    "dispatch_status": result.output_data.get("dispatch_status"),
+                    "verification_status": "failed",
+                    "physical_device_connectivity_claimed": False,
+                    "truncated": True,
+                    "error": bounded_err,
+                }
+                ver_res = VerificationResult(
+                    passed=False,
+                    reason=bounded_err,
+                    details={"truncated": True, "max_output_bytes": capability.metadata.max_output_bytes},
+                )
 
         if ver_res.passed:
             self.ledger_repo.append(

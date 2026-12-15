@@ -1,6 +1,7 @@
 from pico.models.conversation import Conversation
 from pico.models.episodic_memory import EpisodicMemoryItem
 from pico.models.event_ledger import LedgerEvent
+from pico.models.ha_dispatch_lock import HomeAssistantEntityDispatchLock
 from pico.models.message import Message
 from pico.models.operator_session import (
     OperatorPairingChallenge,
@@ -31,6 +32,7 @@ __all__ = [
     "ProceduralMemoryItem",
     "ToolExecution",
     "LedgerEvent",
+    "HomeAssistantEntityDispatchLock",
     "PerceptionEvent",
     "StagedDiff",
     "WorkflowRun",

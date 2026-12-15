@@ -1,3 +1,4 @@
+import json
 import math
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -1734,12 +1735,45 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
         expected_current_fan_mode = validated_input.expected_current_fan_mode
         expected_fan_modes = validated_input.expected_fan_modes
         expected_supported_features = validated_input.expected_supported_features
+        expected_fan_mode_allowlist_digest = validated_input.expected_fan_mode_allowlist_digest
 
         service = self._get_service()
         validated_id, validated_mode = validate_climate_fan_mode_actuation_preconditions(
             target_entity_id=target_entity_id,
             target_fan_mode=target_fan_mode,
         )
+
+        # Pre-dispatch worst-case output envelope check: fail closed before any POST if
+        # the serialized output cannot fit within max_output_bytes.
+        worst_case_output = HomeAssistantClimateFanModeActuationOutput(
+            success=False,
+            entity_id=validated_id,
+            requested_fan_mode=validated_mode,
+            reported_fan_mode=validated_mode,
+            dispatch_status="timeout_uncertain",
+            verification_status="failed",
+            verification_details={
+                "entity_id": validated_id,
+                "expected_fan_mode": validated_mode,
+                "reported_fan_mode": validated_mode,
+                "reason": "Independent verification failed: " + ("x" * 200),
+            },
+            message=(
+                f"Climate entity '{validated_id}' fan-mode dispatch timed out (uncertain outcome) "
+                "and independent verification failed: " + ("x" * 200)
+            ),
+            physical_device_connectivity_claimed=False,
+        ).model_dump()
+        worst_case_bytes = len(json.dumps(worst_case_output).encode("utf-8"))
+        if worst_case_bytes > self.metadata.max_output_bytes:
+            return ExecutionResult(
+                success=False,
+                error_message=(
+                    f"Projected fan-mode output envelope ({worst_case_bytes} bytes) exceeds "
+                    f"max_output_bytes ({self.metadata.max_output_bytes}); aborting before dispatch."
+                ),
+                evidence={"dispatch_attempted": False, "projected_output_bytes": worst_case_bytes},
+            )
 
         try:
             dispatch_res = await service.dispatch_fan_mode_actuation(
@@ -1749,7 +1783,10 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                 expected_current_fan_mode=expected_current_fan_mode,
                 expected_fan_modes=expected_fan_modes,
                 expected_supported_features=expected_supported_features,
+                expected_fan_mode_allowlist_digest=expected_fan_mode_allowlist_digest,
                 execution_deadline=context.deadline_monotonic,
+                db=context.db,
+                release_lock_on_accept=False,
             )
         except Exception as exc:
             return ExecutionResult(
@@ -1829,16 +1866,35 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
         evidence: dict[str, Any],
         context: ExecutionContext,
     ) -> VerificationResult:
+        lock_token = (evidence or {}).get("dispatch", {}).get("lock_token")
+        dispatch_status = output_data.get("dispatch_status")
+        entity_id_for_lock = output_data.get("entity_id") or input_data.get("target_entity_id")
+
+        def _cleanup_lock(passed: bool) -> None:
+            if context.db is None or not entity_id_for_lock:
+                return
+            from pico.repositories.ha_dispatch_lock_repo import HomeAssistantDispatchLockRepository
+
+            lock_repo = HomeAssistantDispatchLockRepository(context.db)
+            if dispatch_status == "timeout_uncertain":
+                if passed:
+                    lock_repo.reconcile_uncertain_hold(entity_id=entity_id_for_lock)
+                # When verification fails after timeout_uncertain, keep uncertain_hold fail-closed.
+            elif lock_token:
+                lock_repo.release_lock(entity_id=entity_id_for_lock, owner_token=lock_token)
+
         try:
             self.output_model.model_validate(output_data)
 
             if output_data.get("physical_device_connectivity_claimed") is True:
+                _cleanup_lock(False)
                 return VerificationResult(
                     passed=False,
                     reason="Capability erroneously claimed physical device connectivity.",
                 )
 
-            if output_data.get("dispatch_status") == "blocked_precondition":
+            if dispatch_status == "blocked_precondition":
+                _cleanup_lock(False)
                 return VerificationResult(
                     passed=False,
                     reason="Capability dispatch was blocked at precondition check.",
@@ -1858,7 +1914,7 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
             output_data["reported_fan_mode"] = ver_res.details.get("reported_fan_mode")
             output_data["verification_details"] = ver_res.details
             output_data["success"] = ver_res.passed
-            if output_data.get("dispatch_status") == "timeout_uncertain" and not ver_res.passed:
+            if dispatch_status == "timeout_uncertain" and not ver_res.passed:
                 output_data["message"] = (
                     f"Climate entity '{output_data['entity_id']}' fan-mode dispatch timed out (uncertain outcome) "
                     f"and independent verification failed: {ver_res.reason}"
@@ -1873,6 +1929,16 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                     )
                 )
 
+            if len(json.dumps(output_data).encode("utf-8")) > self.metadata.max_output_bytes:
+                output_data["verification_details"] = {
+                    "reported_fan_mode": output_data.get("reported_fan_mode"),
+                    "expected_fan_mode": target_fan_mode,
+                    "truncated": True,
+                }
+                output_data["message"] = output_data["message"][:512]
+
+            _cleanup_lock(ver_res.passed)
+
             if not ver_res.passed:
                 return VerificationResult(
                     passed=False,
@@ -1885,8 +1951,20 @@ class HomeAssistantClimateFanModeActuationCapability(BaseCapability):
                 details=ver_res.details,
             )
         except Exception as exc:
+            err_summary = str(exc)[:256]
+            output_data["success"] = False
+            output_data["verification_status"] = "failed"
+            output_data["physical_device_connectivity_claimed"] = False
+            output_data["verification_details"] = {
+                "error": err_summary,
+                "dispatch_status": dispatch_status,
+            }
+            output_data["message"] = (
+                f"Climate entity '{output_data.get('entity_id', '')}' fan-mode verification failed: {err_summary}"
+            )[:512]
+            _cleanup_lock(False)
             return VerificationResult(
                 passed=False,
-                reason=f"Independent verifier failed schema or semantic check: {str(exc)}",
-                details={"error": str(exc)},
+                reason=f"Independent verifier failed schema or semantic check: {err_summary}",
+                details={"error": err_summary},
             )

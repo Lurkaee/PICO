@@ -94,8 +94,28 @@ def sanitize_entity_attributes(raw_attributes: dict[str, Any] | None) -> dict[st
         return {}
 
     sanitized: dict[str, Any] = {}
-
+    priority_order = (
+        "supported_features",
+        "temperature_unit",
+        "min_temp",
+        "max_temp",
+        "target_temp_step",
+        "hvac_modes",
+        "fan_modes",
+        "fan_mode",
+    )
+    ordered_items: list[tuple[Any, Any]] = []
+    seen_keys: set[str] = set()
+    for pkey in priority_order:
+        for k, v in raw_attributes.items():
+            if isinstance(k, str) and k.strip().lower() == pkey and k not in seen_keys:
+                ordered_items.append((k, v))
+                seen_keys.add(k)
     for k, v in raw_attributes.items():
+        if not isinstance(k, str) or k not in seen_keys:
+            ordered_items.append((k, v))
+
+    for k, v in ordered_items:
         if not isinstance(k, str):
             continue
         key_lower = k.strip().lower()
