@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import dataclasses
 import json
 import math
 import threading
@@ -675,9 +677,13 @@ async def test_bind_pico_executor_to_agent_replaces_internal_executor_and_guards
         with pytest.raises(AuthorizationError, match="middleware policy"):
             bind_pico_executor_to_agent(guarded_agent, pico_exec)
 
-    # 2. Invalid agent object fails closed
+    # 2. Invalid agent object or invalid executor type fails closed
     with pytest.raises(ValidationError, match="ToolUsingAgent contract"):
         bind_pico_executor_to_agent(object(), pico_exec)
+
+    for bad_exec in (None, object(), _DummyUpstreamExecutor()):
+        with pytest.raises(ValidationError, match="PicoOpenJarvisToolExecutor"):
+            bind_pico_executor_to_agent(_HarnessAgent(), bad_exec)  # type: ignore[arg-type]
 
     # 3. Clean agent binding replaces _executor and _tools and routes execution to PICO
     agent = _HarnessAgent()
@@ -686,10 +692,152 @@ async def test_bind_pico_executor_to_agent_replaces_internal_executor_and_guards
     assert bound._executor is pico_exec
     assert len(bound._tools) == 2
 
+    # 4. Repeated binding on the same agent or reusing a bound executor fails closed
+    second_exec = PicoOpenJarvisToolExecutor(
+        context=ctx, session_factory=SessionLocal, capability_registry=registry
+    )
+    with pytest.raises(ValidationError, match="already bound"):
+        bind_pico_executor_to_agent(bound, second_exec)
+    with pytest.raises(ValidationError, match="already bound"):
+        bind_pico_executor_to_agent(_HarnessAgent(), pico_exec)
+
     tools_schema, content = await asyncio.to_thread(bound.run, "Compute 8 * 8")
     assert upstream_exec.called is False
     assert [t["function"]["name"] for t in tools_schema] == ["pico_calculator", "pico_validate_json"]
     assert json.loads(content)["result"] == 64.0
+    eng.dispose()
+
+
+@pytest.mark.anyio
+async def test_immutable_context_lifecycle_and_cross_request_isolation(
+    tmp_path: Path,
+) -> None:
+    """Option A: executor/context are immutable; sequential and concurrent runs never leak auth or classification."""
+    db_path = tmp_path / "oj_context_isolation.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    SessionLocal = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+    ctx_allowed = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate"}),
+        context_classification="SECRET",
+        session_id="sess-ctx-a",
+        task_id="task-ctx-a",
+    )
+    ctx_denied = PicoAdapterContext(
+        caller_permissions=frozenset(),
+        context_classification="PUBLIC",
+        session_id="sess-ctx-b",
+        task_id="task-ctx-b",
+    )
+    exec_allowed = PicoOpenJarvisToolExecutor(
+        context=ctx_allowed, session_factory=SessionLocal, capability_registry=registry
+    )
+    exec_denied = PicoOpenJarvisToolExecutor(
+        context=ctx_denied, session_factory=SessionLocal, capability_registry=registry
+    )
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ctx_allowed.context_classification = "PUBLIC"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        exec_allowed.context = ctx_denied  # type: ignore[misc]
+
+    call = ToolCall(id="shared-call-1", name="pico_calculator", arguments=json.dumps({"expression": "4 + 5"}))
+
+    # Sequential and concurrent invocations across distinct contexts remain strictly isolated
+    res_a1, res_b1 = await asyncio.gather(
+        asyncio.to_thread(exec_allowed.execute, call),
+        asyncio.to_thread(exec_denied.execute, call),
+    )
+    res_b2 = await asyncio.to_thread(exec_denied.execute, call)
+
+    assert res_a1.success is True
+    assert res_a1.metadata["pico_data_classification"] == "SECRET"
+    assert res_b1.success is False
+    assert "Unauthorized" in res_b1.content
+    assert res_b2.success is False
+    assert "Unauthorized" in res_b2.content
+
+    with SessionLocal() as s:
+        rows = s.query(ToolExecution).all()
+        assert len(rows) == 1
+        assert rows[0].data_classification == "SECRET"
+        assert rows[0].session_id == "sess-ctx-a"
+
+    eng.dispose()
+
+
+@pytest.mark.anyio
+async def test_sync_agent_via_asyncio_to_thread_parallel_tools_and_honest_failures(
+    tmp_path: Path,
+) -> None:
+    """Async server invokes sync OrchestratorAgent.run via asyncio.to_thread with isolated parallel Sessions."""
+    db_path = tmp_path / "oj_parallel_agent.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    SessionLocal = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+    main_thread_id = threading.get_ident()
+    tool_thread_ids: list[int] = []
+    session_ids: list[int] = []
+    track_lock = threading.Lock()
+
+    def _tracked_session_factory() -> Session:
+        sess = SessionLocal()
+        with track_lock:
+            tool_thread_ids.append(threading.get_ident())
+            session_ids.append(id(sess))
+        return sess
+
+    class _ParallelOrchestratorHarness:
+        def __init__(self) -> None:
+            self._tools: list[Any] = []
+            self._executor: Any = object()
+
+        def run(self, input: str, context: Any = None, **kwargs: Any) -> dict[str, Any]:
+            assert context == {"request_id": "req-1"}
+            self._executor.begin_session([input])
+            calls = [
+                ToolCall(id="par-1", name="pico_calculator", arguments=json.dumps({"expression": "10 + 5"})),
+                ToolCall(id="par-2", name="pico_validate_json", arguments=json.dumps({"raw_json": '{"ok": true}'})),
+                ToolCall(id="par-err", name="pico_calculator", arguments=json.dumps({"expression": "1 / 0"})),
+            ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                results = list(pool.map(self._executor.execute, calls))
+            return {"results": results}
+
+    ctx = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate", "tools:validate"}),
+        context_classification="INTERNAL",
+        session_id="sess-parallel-1",
+    )
+    pico_exec = PicoOpenJarvisToolExecutor(
+        context=ctx, session_factory=_tracked_session_factory, capability_registry=registry
+    )
+    agent = bind_pico_executor_to_agent(_ParallelOrchestratorHarness(), pico_exec)
+
+    out = await asyncio.to_thread(agent.run, "Run parallel tools", context={"request_id": "req-1"})
+    r_calc, r_val, r_err = out["results"]
+
+    assert r_calc.success is True
+    assert json.loads(r_calc.content)["result"] == 15.0
+    assert r_val.success is True
+    assert json.loads(r_val.content)["is_valid"] is True
+    assert r_err.success is False
+    assert "Division by zero" in r_err.content
+
+    assert len(session_ids) == 3
+    assert len(set(session_ids)) == 3
+    assert all(tid != main_thread_id for tid in tool_thread_ids)
+
     eng.dispose()
 
 

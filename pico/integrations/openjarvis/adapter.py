@@ -497,6 +497,11 @@ class PicoCapabilityTool(BaseTool):
         self._session_factory = session_factory
 
     @property
+    def context(self) -> PicoAdapterContext:
+        """Immutable server-derived context bound to this tool."""
+        return self._context
+
+    @property
     def spec(self) -> ToolSpec:
         meta = self._capability.metadata
         req_caps = [meta.required_permission] if meta.required_permission else []
@@ -576,6 +581,7 @@ class PicoOpenJarvisToolExecutor:
         self._context = context
         self._db = db
         self._session_factory = session_factory
+        self._bound_agent: Any = None
 
         selected_names = (
             list(allowed_tools)
@@ -591,6 +597,11 @@ class PicoOpenJarvisToolExecutor:
                 session_factory=session_factory,
                 capability_registry=self._registry,
             )
+
+    @property
+    def context(self) -> PicoAdapterContext:
+        """Immutable server-derived context bound to this executor."""
+        return self._context
 
     @property
     def tools(self) -> list[PicoCapabilityTool]:
@@ -712,15 +723,27 @@ def bind_pico_executor_to_agent(
     agent: Any,
     executor: PicoOpenJarvisToolExecutor,
 ) -> Any:
-    """Explicitly bind a ``PicoOpenJarvisToolExecutor`` into an OpenJarvis ToolUsingAgent.
+    """Bind a ``PicoOpenJarvisToolExecutor`` into an OpenJarvis ToolUsingAgent before use.
 
     Upstream ``ToolUsingAgent.__init__()`` constructs its own ``ToolExecutor``
     without an injection parameter, and upstream ``ToolExecutor.execute()``
-    drops ``ToolCall.id``. This helper validates the agent's structural contract,
-    fails closed if the host agent's existing executor has active middleware
-    policies that OJ-PICO-01 does not inherit, and replaces ``_tools`` and
-    ``_executor`` atomically.
+    drops ``ToolCall.id``. This helper must be called at agent construction /
+    startup time before the agent is published or invoked by any request. It
+    validates ``executor``'s runtime type and the agent's structural contract,
+    rejects repeated binding, fails closed if the host agent's existing
+    executor has active middleware policies that OJ-PICO-01 does not inherit,
+    and replaces ``_tools`` and ``_executor``.
     """
+    if not isinstance(executor, PicoOpenJarvisToolExecutor):
+        raise ValidationError(
+            "executor must be a PicoOpenJarvisToolExecutor instance; "
+            f"got {type(executor).__name__}."
+        )
+    if executor._bound_agent is not None:
+        raise ValidationError(
+            "PicoOpenJarvisToolExecutor is already bound to an agent instance; "
+            "create a fresh executor per agent and request context."
+        )
     if not hasattr(agent, "_executor") or not hasattr(agent, "_tools") or not callable(
         getattr(agent, "run", None)
     ):
@@ -730,6 +753,13 @@ def bind_pico_executor_to_agent(
         )
 
     existing_exec = getattr(agent, "_executor", None)
+    if isinstance(existing_exec, PicoOpenJarvisToolExecutor) or getattr(
+        agent, "_pico_executor_bound", False
+    ):
+        raise ValidationError(
+            "Agent is already bound to a PicoOpenJarvisToolExecutor; "
+            "construct a fresh agent instance instead of rebinding."
+        )
     if existing_exec is not None:
         unsupported_policies = [
             name
@@ -749,4 +779,6 @@ def bind_pico_executor_to_agent(
 
     agent._tools = list(executor.tools)
     agent._executor = executor
+    agent._pico_executor_bound = True
+    executor._bound_agent = agent
     return agent

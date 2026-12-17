@@ -35,9 +35,36 @@ Therefore, **simply passing `PicoCapabilityTool` instances to `OrchestratorAgent
 
 The supported integration paths are:
 1. **Direct PICO Executor**: Call `PicoOpenJarvisToolExecutor.aexecute(ToolCall(...))` (async PICO event loop) or `PicoOpenJarvisToolExecutor.execute(ToolCall(...))` (worker thread with `session_factory`).
-2. **Explicit Agent Binding Helper**: Construct the OpenJarvis agent and call `bind_pico_executor_to_agent(agent, executor)` to validate the `ToolUsingAgent` contract, fail closed if host middleware would be bypassed, and replace `agent._tools` and `agent._executor` with `PicoOpenJarvisToolExecutor`.
+2. **Explicit Agent Binding Helper (Startup-Only)**: Construct a fresh OpenJarvis agent per request/context and call `bind_pico_executor_to_agent(agent, executor)` **before** the agent is published or invoked. `bind_pico_executor_to_agent()` validates `isinstance(executor, PicoOpenJarvisToolExecutor)`, rejects repeated binding, fails closed if host middleware would be bypassed, and replaces `agent._tools` and `agent._executor`.
 
-*(Note: Actual upstream `openjarvis.agents.OrchestratorAgent` instantiation was not executed in PICO's Python 3.14 environment because `openjarvis` caps `requires-python = ">=3.11,<3.14"`; compatibility is verified against a structural contract harness matching the pinned source.)*
+### Trusted Context Lifecycle (Option A — Immutable Context-Scoped Agent/Executor)
+
+- `PicoAdapterContext` is immutable (`frozen=True`) and holds server-derived `caller_permissions`, `context_classification`, `session_id`, `task_id`, `correlation_id`, `execution_timeout_seconds`, and `deadline_monotonic`.
+- Each `PicoOpenJarvisToolExecutor` and bound agent instance is **scoped to one immutable `PicoAdapterContext`**.
+- **Do not share a singleton agent or executor across requests** with different authenticated principals, permissions, classifications, sessions, or tasks; construct a fresh context, executor, and agent per request/context and discard them when the request completes.
+- OpenJarvis `AgentContext` (conversation/tools/memory_results/metadata) is treated as untrusted runtime metadata unless independently authenticated by the PICO host; authorization always comes from `PicoAdapterContext`.
+
+### Async PICO Server Invocation Pattern
+
+From an `async` FastAPI/PICO handler, invoke a synchronous OpenJarvis `OrchestratorAgent.run(input, context=...)` on a worker thread via `asyncio.to_thread` with a `session_factory`:
+
+```python
+ctx = PicoAdapterContext(
+    caller_permissions=authenticated_permissions,
+    context_classification=server_classification,
+    session_id=session_id,
+    task_id=task_id,
+    deadline_monotonic=time.monotonic() + 5.0,
+)
+executor = PicoOpenJarvisToolExecutor(context=ctx, session_factory=SessionLocal)
+agent = bind_pico_executor_to_agent(OrchestratorAgent(...), executor)
+agent_result = await asyncio.to_thread(agent.run, prompt, context=trusted_agent_context)
+```
+
+- Tools never run synchronously on PICO's event-loop thread (`RuntimeError` if attempted).
+- Each synchronous tool call (including parallel tool calls inside `OrchestratorAgent`) opens and closes its own thread-local SQLAlchemy `Session` via `session_factory`.
+
+*(Note: Actual upstream `openjarvis.agents.OrchestratorAgent` instantiation was not executed in PICO's Python 3.14 environment because `openjarvis` caps `requires-python = ">=3.11,<3.14"`; compatibility is verified against structural contract tests matching the pinned source.)*
 
 ## 5. Upstream Middleware Compatibility Matrix
 
