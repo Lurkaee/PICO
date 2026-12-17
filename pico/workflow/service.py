@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from pico.capabilities import CapabilityRegistry, registry as default_registry
 from pico.core.errors import EntityNotFoundError, ValidationError, ConflictError
 from pico.models.workflow import WorkflowRun, WorkflowStep
+from pico.observability.event_bus import EventBus, PicoEventType
 from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.workflow_repo import WorkflowRepository
 from pico.models.workflow_compensation import WorkflowCompensation
@@ -142,19 +143,153 @@ class WorkflowService:
         capability_registry: CapabilityRegistry | None = None,
         execution_engine: ToolExecutionEngine | None = None,
         scheduler: Any = None,
+        event_bus: EventBus | None = None,
     ):
         self.db = db
         self.capability_registry = capability_registry or default_registry
+        self.event_bus = event_bus
         self.repo = WorkflowRepository(db)
         self.ledger_repo = EventLedgerRepository(db)
         self.engine = execution_engine or ToolExecutionEngine(
-            db, capability_registry=self.capability_registry
+            db, capability_registry=self.capability_registry, event_bus=event_bus
         )
         self.verification_service = WorkflowVerificationService(
             db, capability_registry=self.capability_registry, scheduler=scheduler
         )
         self.compensation_service = WorkflowCompensationService(
             db, capability_registry=self.capability_registry, execution_engine=self.engine
+        )
+
+    def _obs_correlation_id(self, run: WorkflowRun) -> str:
+        """Return explicit correlation_id or a deterministic observational key for this run."""
+        return run.correlation_id or f"wf_corr_{run.id}"
+
+    def _run_span_id(self, run: WorkflowRun) -> str:
+        return f"wf:{run.id}"
+
+    def _step_span_id(self, run: WorkflowRun, step: WorkflowStep) -> str:
+        return f"wf_step:{run.id}:{step.id}"
+
+    def _emit_bus_event(
+        self,
+        event_type: PicoEventType,
+        *,
+        run: WorkflowRun,
+        span_id: str | None = None,
+        parent_span_id: str | None = None,
+        execution_id: str | None = None,
+        capability_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        if self.event_bus is None:
+            return
+        try:
+            self.event_bus.enqueue(
+                event_type,
+                data_classification=run.data_classification,
+                correlation_id=self._obs_correlation_id(run),
+                session_id=run.session_id,
+                task_id=run.task_id,
+                execution_id=execution_id,
+                workflow_run_id=run.id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                capability_id=capability_id,
+                source="workflow_service",
+                metadata=metadata,
+            )
+        except Exception:
+            pass
+
+    def _emit_step_terminal_event(
+        self,
+        event_type: PicoEventType,
+        *,
+        run: WorkflowRun,
+        step: WorkflowStep,
+        status: str,
+        execution_id: str | None = None,
+        error_type: str | None = None,
+        verification_status: str | None = None,
+    ) -> None:
+        meta: dict[str, Any] = {"step_id": step.step_key, "status": status}
+        if error_type is not None:
+            meta["error_type"] = error_type
+        if verification_status is not None:
+            meta["verification_status"] = verification_status
+        self._emit_bus_event(
+            event_type,
+            run=run,
+            span_id=self._step_span_id(run, step),
+            parent_span_id=self._run_span_id(run),
+            execution_id=execution_id or step.tool_execution_id,
+            capability_id=step.capability_id,
+            metadata=meta,
+        )
+
+    def _fail_workflow_run(
+        self,
+        run: WorkflowRun,
+        *,
+        error_message: str | None = None,
+        error_type: str = "WorkflowStepFailed",
+        increment_failed_steps: bool = False,
+        ledger_reason: str | None = None,
+    ) -> None:
+        """Shared terminal failure transition emitting WORKFLOW_FAILED exactly once."""
+        refreshed = self.repo.get_by_id(run.id)
+        if refreshed and refreshed.status == "failed":
+            return
+        steps = self.repo.get_steps_for_run(run.id)
+        for s in steps:
+            if s.status in ("pending", "ready"):
+                self.repo.update_step_status(s.id, status="blocked")
+        update_kwargs: dict[str, Any] = {"status": "failed"}
+        if error_message is not None:
+            update_kwargs["error_message"] = error_message
+        if increment_failed_steps:
+            base_failed = refreshed.failed_steps if refreshed else run.failed_steps
+            update_kwargs["failed_steps"] = base_failed + 1
+        self.repo.update_run_status(run.id, **update_kwargs)
+        self.ledger_repo.append(
+            event_type="workflow_failed",
+            task_id=run.task_id,
+            correlation_id=run.correlation_id,
+            payload_json={
+                "workflow_id": run.id,
+                "reason": ledger_reason or error_message or "One or more steps failed.",
+            },
+            data_classification=run.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.WORKFLOW_FAILED,
+            run=run,
+            span_id=self._run_span_id(run),
+            metadata={"status": "failed", "error_type": error_type},
+        )
+
+    def _complete_workflow_run(self, run: WorkflowRun, steps: list[WorkflowStep]) -> None:
+        """Shared terminal success transition emitting WORKFLOW_SUCCEEDED exactly once."""
+        refreshed = self.repo.get_by_id(run.id)
+        if refreshed and refreshed.status == "succeeded":
+            return
+        self.repo.update_run_status(
+            run.id,
+            status="succeeded",
+            completed_steps=len(steps),
+        )
+        self.ledger_repo.append(
+            event_type="workflow_succeeded",
+            task_id=run.task_id,
+            correlation_id=run.correlation_id,
+            payload_json={"workflow_id": run.id, "total_steps": len(steps)},
+            data_classification=run.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.WORKFLOW_SUCCEEDED,
+            run=run,
+            span_id=self._run_span_id(run),
+            metadata={"status": "succeeded"},
         )
 
     def _run_to_response(self, run: WorkflowRun) -> WorkflowRunResponse:
@@ -231,6 +366,12 @@ class WorkflowService:
                 "data_classification": run.data_classification,
             },
             data_classification=run.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.WORKFLOW_SUBMITTED,
+            run=run,
+            span_id=self._run_span_id(run),
+            metadata={"status": run.status},
         )
 
         self.db.commit()
@@ -311,14 +452,19 @@ class WorkflowService:
                                 status="failed",
                                 error_message=f"Execution {exec_record.status} by approver.",
                             )
-                            for down_s in steps:
-                                if down_s.status in ("pending", "ready"):
-                                    self.repo.update_step_status(down_s.id, status="blocked")
-                            self.repo.update_run_status(
-                                run.id,
+                            self._emit_step_terminal_event(
+                                PicoEventType.WORKFLOW_STEP_FAILED,
+                                run=run,
+                                step=s,
                                 status="failed",
+                                execution_id=s.tool_execution_id,
+                                error_type="ApprovalRejected",
+                            )
+                            self._fail_workflow_run(
+                                run,
                                 error_message=f"Step '{s.step_key}' execution was {exec_record.status}.",
-                                failed_steps=(run.failed_steps + 1),
+                                error_type="ApprovalRejected",
+                                increment_failed_steps=True,
                             )
                             self.db.commit()
                             refreshed_run = self.repo.get_by_id(run.id)
@@ -371,32 +517,14 @@ class WorkflowService:
                     self.repo.update_run_status(run.id, status="verifying")
                 # 4. Any step failed or blocked?
                 elif any(s.status in ("failed", "verification_failed") for s in steps):
-                    # Mark all pending/ready steps as blocked
-                    for s in steps:
-                        if s.status in ("pending", "ready"):
-                            self.repo.update_step_status(s.id, status="blocked")
-                    self.repo.update_run_status(run.id, status="failed")
-                    self.ledger_repo.append(
-                        event_type="workflow_failed",
-                        task_id=run.task_id,
-                        correlation_id=run.correlation_id,
-                        payload_json={"workflow_id": run.id, "reason": "One or more steps failed."},
-                        data_classification=run.data_classification,
+                    self._fail_workflow_run(
+                        run,
+                        error_type="WorkflowStepFailed",
+                        ledger_reason="One or more steps failed.",
                     )
                 # 5. All steps succeeded?
                 elif all(s.status == "succeeded" for s in steps):
-                    self.repo.update_run_status(
-                        run.id,
-                        status="succeeded",
-                        completed_steps=len(steps),
-                    )
-                    self.ledger_repo.append(
-                        event_type="workflow_succeeded",
-                        task_id=run.task_id,
-                        correlation_id=run.correlation_id,
-                        payload_json={"workflow_id": run.id, "total_steps": len(steps)},
-                        data_classification=run.data_classification,
-                    )
+                    self._complete_workflow_run(run, steps)
                 self.db.commit()
                 break
 
@@ -404,6 +532,14 @@ class WorkflowService:
             step = ready_step
             self.repo.update_step_status(step.id, status="running")
             self.db.commit()
+            self._emit_bus_event(
+                PicoEventType.WORKFLOW_STEP_STARTED,
+                run=run,
+                span_id=self._step_span_id(run, step),
+                parent_span_id=self._run_span_id(run),
+                capability_id=step.capability_id,
+                metadata={"step_id": step.step_key, "status": "running"},
+            )
 
             # Gather completed outputs of upstream dependencies
             completed_outputs = {
@@ -428,11 +564,18 @@ class WorkflowService:
                     status="failed",
                     error_message=f"Input resolution failed: {str(exc)}",
                 )
-                self.repo.update_run_status(
-                    run.id,
+                self._emit_step_terminal_event(
+                    PicoEventType.WORKFLOW_STEP_FAILED,
+                    run=run,
+                    step=step,
                     status="failed",
+                    error_type=type(exc).__name__,
+                )
+                self._fail_workflow_run(
+                    run,
                     error_message=f"Step '{step.step_key}' resolution failed: {str(exc)}",
-                    failed_steps=(run.failed_steps + 1),
+                    error_type=type(exc).__name__,
+                    increment_failed_steps=True,
                 )
                 self.db.commit()
                 break
@@ -445,9 +588,11 @@ class WorkflowService:
                     capability_version=step.capability_version,
                     task_id=run.task_id,
                     session_id=run.session_id,
-                    correlation_id=run.correlation_id,
+                    correlation_id=self._obs_correlation_id(run),
                     caller_permissions=effective_perms,
                     context_classification=run.data_classification,
+                    workflow_run_id=run.id,
+                    parent_span_id=self._step_span_id(run, step),
                 )
             except Exception as exc:
                 # Authorization or submission failure
@@ -457,11 +602,18 @@ class WorkflowService:
                     resolved_input=resolved_input,
                     error_message=str(exc),
                 )
-                self.repo.update_run_status(
-                    run.id,
+                self._emit_step_terminal_event(
+                    PicoEventType.WORKFLOW_STEP_FAILED,
+                    run=run,
+                    step=step,
                     status="failed",
+                    error_type=type(exc).__name__,
+                )
+                self._fail_workflow_run(
+                    run,
                     error_message=f"Step '{step.step_key}' submission failed: {str(exc)}",
-                    failed_steps=(run.failed_steps + 1),
+                    error_type=type(exc).__name__,
+                    increment_failed_steps=True,
                 )
                 self.db.commit()
                 break
@@ -504,9 +656,7 @@ class WorkflowService:
             raise EntityNotFoundError("WorkflowRun", run_id)
         steps_after = self.repo.get_steps_for_run(run.id)
         if all(s.status == "succeeded" for s in steps_after) and updated_run.status != "succeeded":
-            self.repo.update_run_status(
-                run.id, status="succeeded", completed_steps=len(steps_after)
-            )
+            self._complete_workflow_run(updated_run, steps_after)
             self.db.commit()
             updated_run = self.repo.get_by_id(run.id)
 
@@ -525,7 +675,9 @@ class WorkflowService:
         Returns True if step succeeded and passed verification, False otherwise.
         """
         exec_result = await self.engine.execute(
-            exec_record_id, caller_permissions=effective_perms
+            exec_record_id,
+            caller_permissions=effective_perms,
+            correlation_id=self._obs_correlation_id(run),
         )
 
         if exec_result.status != "succeeded":
@@ -540,17 +692,15 @@ class WorkflowService:
                 output_json=exec_result.output_json,
                 error_message=exec_result.error_message or "Execution failed.",
             )
-            # Mark all downstream pending/ready steps blocked
-            for s_item in self.repo.get_steps_for_run(run.id):
-                if s_item.status in ("pending", "ready"):
-                    self.repo.update_step_status(s_item.id, status="blocked")
-            refreshed_run = self.repo.get_by_id(run.id)
-            new_failed = (refreshed_run.failed_steps if refreshed_run else 0) + 1
-            self.repo.update_run_status(
-                run.id,
-                status="failed",
-                error_message=f"Step '{step.step_key}' {failure_status}: {exec_result.error_message}",
-                failed_steps=new_failed,
+            self._emit_step_terminal_event(
+                PicoEventType.WORKFLOW_STEP_FAILED,
+                run=run,
+                step=step,
+                status=failure_status,
+                execution_id=exec_record_id,
+                error_type=(
+                    "VerificationFailed" if failure_status == "verification_failed" else "ExecutionFailed"
+                ),
             )
             self.ledger_repo.append(
                 event_type="workflow_step_failed",
@@ -564,6 +714,14 @@ class WorkflowService:
                     "error": exec_result.error_message,
                 },
                 data_classification=run.data_classification,
+            )
+            self._fail_workflow_run(
+                run,
+                error_message=f"Step '{step.step_key}' {failure_status}: {exec_result.error_message}",
+                error_type=(
+                    "VerificationFailed" if failure_status == "verification_failed" else "ExecutionFailed"
+                ),
+                increment_failed_steps=True,
             )
             self.db.commit()
             return False
@@ -628,6 +786,14 @@ class WorkflowService:
                 step=step,
                 execution_id=exec_record_id,
             )
+            self._emit_step_terminal_event(
+                PicoEventType.WORKFLOW_STEP_SUCCEEDED,
+                run=run,
+                step=step,
+                status="succeeded",
+                execution_id=exec_record_id,
+                verification_status="passed",
+            )
             self.db.commit()
             return True
         elif v_result.status == VerificationStatus.FAILED:
@@ -638,16 +804,14 @@ class WorkflowService:
                 output_json=exec_result.output_json,
                 error_message=f"Independent verification failed: {v_result.reason}",
             )
-            for s_item in self.repo.get_steps_for_run(run.id):
-                if s_item.status in ("pending", "ready"):
-                    self.repo.update_step_status(s_item.id, status="blocked")
-            refreshed_run = self.repo.get_by_id(run.id)
-            new_failed = (refreshed_run.failed_steps if refreshed_run else 0) + 1
-            self.repo.update_run_status(
-                run.id,
-                status="failed",
-                error_message=f"Step '{step.step_key}' independent verification failed: {v_result.reason}",
-                failed_steps=new_failed,
+            self._emit_step_terminal_event(
+                PicoEventType.WORKFLOW_STEP_FAILED,
+                run=run,
+                step=step,
+                status="verification_failed",
+                execution_id=exec_record_id,
+                error_type="VerificationFailed",
+                verification_status="failed",
             )
             self.ledger_repo.append(
                 event_type="workflow_step_failed",
@@ -662,6 +826,12 @@ class WorkflowService:
                     "blockers": v_result.blockers,
                 },
                 data_classification=run.data_classification,
+            )
+            self._fail_workflow_run(
+                run,
+                error_message=f"Step '{step.step_key}' independent verification failed: {v_result.reason}",
+                error_type="VerificationFailed",
+                increment_failed_steps=True,
             )
             self.db.commit()
             return False
@@ -729,6 +899,14 @@ class WorkflowService:
                     status="cancelled",
                     error_message=cancel_reason,
                 )
+                self._emit_step_terminal_event(
+                    PicoEventType.WORKFLOW_STEP_CANCELLED,
+                    run=run,
+                    step=s,
+                    status="cancelled",
+                    execution_id=s.tool_execution_id,
+                    error_type="WorkflowCancelled",
+                )
 
         self.repo.update_run_status(
             run.id,
@@ -742,6 +920,12 @@ class WorkflowService:
             correlation_id=run.correlation_id,
             payload_json={"workflow_id": run.id, "reason": cancel_reason},
             data_classification=run.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.WORKFLOW_CANCELLED,
+            run=run,
+            span_id=self._run_span_id(run),
+            metadata={"status": "cancelled"},
         )
 
         self.db.commit()
