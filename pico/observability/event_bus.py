@@ -1,0 +1,561 @@
+"""Privacy-preserving, bounded in-process EventBus for PICO observability.
+
+This module provides non-authoritative, ephemeral event distribution for
+observability subscribers (such as ``TraceCollector``). PICO's durable
+``EventLedgerRepository`` remains the sole authoritative execution history.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+from types import MappingProxyType
+from typing import Any
+
+from pico.core.classification import VALID_CLASSIFICATIONS, classification_severity
+
+logger = logging.getLogger(__name__)
+
+_SENSITIVE_KEY_SUBSTRINGS: frozenset[str] = frozenset(
+    {
+        "password",
+        "token",
+        "secret",
+        "api_key",
+        "bearer",
+        "credential",
+        "authorization",
+        "cookie",
+        "private_key",
+        "prompt",
+        "raw_response",
+        "messages",
+        "arguments",
+        "input_data",
+        "output_data",
+        "file_content",
+        "content",
+    }
+)
+
+_STRUCTURAL_SAFE_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "verification_status",
+        "error_type",
+        "error_code",
+        "attempt",
+        "outcome",
+        "step_id",
+        "step_type",
+        "tool_name",
+        "success",
+        "duration_ms",
+        "risk_tier",
+        "consequential",
+        "reason_code",
+    }
+)
+
+_OVERFLOW_POLICIES: frozenset[str] = frozenset({"raise", "drop_oldest", "drop_newest"})
+
+
+class EventBusError(Exception):
+    """Base error for EventBus operations."""
+
+
+class EventBusClosedError(EventBusError):
+    """Raised when publishing, enqueuing, or subscribing on a shut-down EventBus."""
+
+
+class EventQueueFullError(EventBusError):
+    """Raised when the bounded EventBus queue is saturated under 'raise' policy."""
+
+
+class PicoEventType(str, Enum):
+    """Typed event taxonomy for PICO execution, workflow, and adapter lifecycles."""
+
+    # ToolExecutionEngine lifecycle
+    EXECUTION_SUBMITTED = "execution.submitted"
+    EXECUTION_IDEMPOTENT_MATCH = "execution.idempotent_match"
+    EXECUTION_APPROVAL_REQUIRED = "execution.approval_required"
+    EXECUTION_APPROVED = "execution.approved"
+    EXECUTION_APPROVAL_DENIED = "execution.approval_denied"
+    EXECUTION_AUTHORIZATION_DENIED = "execution.authorization_denied"
+    EXECUTION_VALIDATION_FAILED = "execution.validation_failed"
+    EXECUTION_STARTED = "execution.started"
+    EXECUTION_VERIFICATION_STARTED = "execution.verification_started"
+    EXECUTION_VERIFICATION_PASSED = "execution.verification_passed"
+    EXECUTION_VERIFICATION_FAILED = "execution.verification_failed"
+    EXECUTION_SUCCEEDED = "execution.succeeded"
+    EXECUTION_FAILED = "execution.failed"
+    EXECUTION_RETRY_SCHEDULED = "execution.retry_scheduled"
+    EXECUTION_TIMED_OUT = "execution.timed_out"
+    EXECUTION_CANCELLED = "execution.cancelled"
+    EXECUTION_RECOVERED = "execution.recovered"
+
+    # WorkflowService lifecycle
+    WORKFLOW_SUBMITTED = "workflow.submitted"
+    WORKFLOW_IDEMPOTENT_MATCH = "workflow.idempotent_match"
+    WORKFLOW_STARTED = "workflow.started"
+    WORKFLOW_SUCCEEDED = "workflow.succeeded"
+    WORKFLOW_FAILED = "workflow.failed"
+    WORKFLOW_CANCELLED = "workflow.cancelled"
+    WORKFLOW_STEP_STARTED = "workflow.step_started"
+    WORKFLOW_STEP_AWAITING_APPROVAL = "workflow.step_awaiting_approval"
+    WORKFLOW_STEP_VERIFYING = "workflow.step_verifying"
+    WORKFLOW_STEP_SUCCEEDED = "workflow.step_succeeded"
+    WORKFLOW_STEP_FAILED = "workflow.step_failed"
+    WORKFLOW_STEP_REVIEW_REQUIRED = "workflow.step_review_required"
+
+    # OpenJarvis-aligned observability events
+    TOOL_CALL_START = "tool_call_start"
+    TOOL_CALL_END = "tool_call_end"
+    INFERENCE_START = "inference_start"
+    INFERENCE_END = "inference_end"
+    TRACE_COMPLETE = "trace_complete"
+
+
+def validate_classification(classification: str | None) -> str:
+    """Validate and normalize canonical data classification; fail closed on invalid labels."""
+    if classification is None:
+        return "INTERNAL"
+    if not isinstance(classification, str):
+        raise ValueError(f"Invalid data classification type: {type(classification).__name__}")
+    upper = classification.strip().upper()
+    if upper not in VALID_CLASSIFICATIONS:
+        raise ValueError(f"Non-canonical data classification: {classification!r}")
+    return upper
+
+
+def _redact_and_freeze(value: Any) -> Any:
+    """Recursively redact sensitive keys and freeze containers into immutable structures."""
+    if isinstance(value, Mapping):
+        frozen_dict: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key = str(raw_k)
+            lowered = key.lower()
+            if any(sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS):
+                frozen_dict[key] = "[REDACTED]"
+            else:
+                frozen_dict[key] = _redact_and_freeze(raw_v)
+        return MappingProxyType(frozen_dict)
+    if isinstance(value, (list, tuple)):
+        return tuple(_redact_and_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_redact_and_freeze(item) for item in value)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def sanitize_event_metadata(
+    metadata: Mapping[str, Any] | None,
+    classification: str,
+) -> MappingProxyType[str, Any]:
+    """Sanitize and deep-freeze event metadata according to data classification."""
+    if not metadata:
+        return MappingProxyType({})
+    if not isinstance(metadata, Mapping):
+        raise TypeError("Event metadata must be a mapping.")
+
+    if classification in ("SENSITIVE", "SECRET"):
+        filtered = {
+            str(k): v for k, v in metadata.items() if str(k) in _STRUCTURAL_SAFE_KEYS
+        }
+        return _redact_and_freeze(filtered)
+
+    return _redact_and_freeze(metadata)
+
+
+@dataclass(frozen=True, slots=True)
+class PicoEvent:
+    """Immutable, classification-tagged observability event envelope."""
+
+    event_type: PicoEventType
+    event_id: str = field(default_factory=lambda: f"pevt_{uuid.uuid4().hex[:12]}")
+    timestamp: float = field(default_factory=time.time)
+    monotonic_ns: int = field(default_factory=time.monotonic_ns)
+    data_classification: str = "INTERNAL"
+    correlation_id: str | None = None
+    session_id: str | None = None
+    task_id: str | None = None
+    execution_id: str | None = None
+    workflow_run_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    capability_id: str | None = None
+    source: str = "pico"
+    metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.event_type, PicoEventType):
+            object.__setattr__(self, "event_type", PicoEventType(self.event_type))
+        norm_cls = validate_classification(self.data_classification)
+        object.__setattr__(self, "data_classification", norm_cls)
+        sanitized = sanitize_event_metadata(self.metadata, norm_cls)
+        object.__setattr__(self, "metadata", sanitized)
+
+
+EventCallback = Callable[[PicoEvent], Any]
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionHandle:
+    """Opaque handle returned by EventBus.subscribe() for controlled unsubscription."""
+
+    subscription_id: str
+    event_type: PicoEventType | None
+    max_classification: str
+
+
+@dataclass(slots=True)
+class _SubscriberEntry:
+    subscription_id: str
+    event_type: PicoEventType | None
+    callback: EventCallback
+    max_classification: str
+    max_severity: int
+
+
+class EventBus:
+    """Thread-safe, bounded, classification-aware pub/sub event bus."""
+
+    def __init__(
+        self,
+        *,
+        max_queue_size: int = 1024,
+        overflow_policy: str = "raise",
+        record_history: bool = False,
+        max_history: int = 512,
+    ) -> None:
+        if max_queue_size < 1:
+            raise ValueError("max_queue_size must be >= 1")
+        if max_history < 1:
+            raise ValueError("max_history must be >= 1")
+        if overflow_policy not in _OVERFLOW_POLICIES:
+            raise ValueError(
+                f"overflow_policy must be one of {sorted(_OVERFLOW_POLICIES)}, got {overflow_policy!r}"
+            )
+
+        self._lock = threading.RLock()
+        self._subscribers: list[_SubscriberEntry] = []
+        self._queue: deque[PicoEvent] = deque()
+        self._max_queue_size = max_queue_size
+        self._overflow_policy = overflow_policy
+        self._record_history = record_history
+        self._history: deque[PicoEvent] = deque(maxlen=max_history)
+        self._closed = False
+        self._dropped_count = 0
+        self._subscriber_error_count = 0
+        self._skipped_async_in_sync_count = 0
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    @property
+    def queue_size(self) -> int:
+        with self._lock:
+            return len(self._queue)
+
+    @property
+    def dropped_count(self) -> int:
+        with self._lock:
+            return self._dropped_count
+
+    @property
+    def subscriber_error_count(self) -> int:
+        with self._lock:
+            return self._subscriber_error_count
+
+    @property
+    def skipped_async_in_sync_count(self) -> int:
+        with self._lock:
+            return self._skipped_async_in_sync_count
+
+    @property
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+    @property
+    def history(self) -> tuple[PicoEvent, ...]:
+        with self._lock:
+            return tuple(self._history)
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._history.clear()
+
+    def subscribe(
+        self,
+        event_type: PicoEventType | None,
+        callback: EventCallback,
+        *,
+        max_classification: str = "INTERNAL",
+    ) -> SubscriptionHandle:
+        """Register a sync or async observer for a specific event type or all events (None)."""
+        if not callable(callback):
+            raise TypeError("EventBus subscriber callback must be callable.")
+        if event_type is not None and not isinstance(event_type, PicoEventType):
+            event_type = PicoEventType(event_type)
+        norm_cls = validate_classification(max_classification)
+        sev = classification_severity(norm_cls)
+        sub_id = f"sub_{uuid.uuid4().hex[:12]}"
+
+        with self._lock:
+            if self._closed:
+                raise EventBusClosedError("Cannot subscribe to a shut-down EventBus.")
+            self._subscribers.append(
+                _SubscriberEntry(
+                    subscription_id=sub_id,
+                    event_type=event_type,
+                    callback=callback,
+                    max_classification=norm_cls,
+                    max_severity=sev,
+                )
+            )
+        return SubscriptionHandle(
+            subscription_id=sub_id,
+            event_type=event_type,
+            max_classification=norm_cls,
+        )
+
+    def unsubscribe(
+        self,
+        target: SubscriptionHandle | PicoEventType | None,
+        callback: EventCallback | None = None,
+    ) -> bool:
+        """Idempotently remove a subscriber by SubscriptionHandle or (event_type, callback)."""
+        with self._lock:
+            before = len(self._subscribers)
+            if isinstance(target, SubscriptionHandle):
+                self._subscribers = [
+                    s for s in self._subscribers if s.subscription_id != target.subscription_id
+                ]
+            else:
+                if callback is None:
+                    raise ValueError("callback is required when unsubscribing without a handle.")
+                self._subscribers = [
+                    s
+                    for s in self._subscribers
+                    if not (s.event_type == target and s.callback == callback)
+                ]
+            return len(self._subscribers) < before
+
+    def build_event(
+        self,
+        event_type: PicoEventType,
+        *,
+        data_classification: str = "INTERNAL",
+        correlation_id: str | None = None,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        execution_id: str | None = None,
+        workflow_run_id: str | None = None,
+        span_id: str | None = None,
+        parent_span_id: str | None = None,
+        capability_id: str | None = None,
+        source: str = "pico",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> PicoEvent:
+        """Construct a validated, immutable PicoEvent envelope."""
+        return PicoEvent(
+            event_type=event_type,
+            data_classification=data_classification,
+            correlation_id=correlation_id,
+            session_id=session_id,
+            task_id=task_id,
+            execution_id=execution_id,
+            workflow_run_id=workflow_run_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            capability_id=capability_id,
+            source=source,
+            metadata=metadata if metadata is not None else MappingProxyType({}),
+        )
+
+    def _coerce_event(
+        self,
+        event_or_type: PicoEvent | PicoEventType,
+        **kwargs: Any,
+    ) -> PicoEvent:
+        if isinstance(event_or_type, PicoEvent):
+            if kwargs:
+                raise TypeError("Cannot pass keyword fields when publishing a PicoEvent instance.")
+            return event_or_type
+        return self.build_event(event_or_type, **kwargs)
+
+    def _prepare_dispatch(self, event: PicoEvent) -> list[_SubscriberEntry]:
+        event_sev = classification_severity(event.data_classification)
+        with self._lock:
+            if self._closed:
+                raise EventBusClosedError("Cannot publish to a shut-down EventBus.")
+            if self._record_history:
+                self._history.append(event)
+            return [
+                sub
+                for sub in self._subscribers
+                if (sub.event_type is None or sub.event_type == event.event_type)
+                and event_sev <= sub.max_severity
+            ]
+
+    def _record_subscriber_error(self, sub: _SubscriberEntry, event: PicoEvent) -> None:
+        with self._lock:
+            self._subscriber_error_count += 1
+        logger.exception(
+            "EventBus subscriber %s failed for %s",
+            sub.subscription_id,
+            event.event_type.value,
+        )
+
+    def publish(
+        self,
+        event_or_type: PicoEvent | PicoEventType,
+        **kwargs: Any,
+    ) -> PicoEvent:
+        """Synchronously dispatch an event to matching sync subscribers."""
+        event = self._coerce_event(event_or_type, **kwargs)
+        listeners = self._prepare_dispatch(event)
+
+        for sub in listeners:
+            if inspect.iscoroutinefunction(sub.callback):
+                with self._lock:
+                    self._skipped_async_in_sync_count += 1
+                logger.warning(
+                    "Skipping async subscriber %s during synchronous publish of %s",
+                    sub.subscription_id,
+                    event.event_type.value,
+                )
+                continue
+            try:
+                result = sub.callback(event)
+                if inspect.isawaitable(result):
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    with self._lock:
+                        self._skipped_async_in_sync_count += 1
+                    logger.warning(
+                        "Skipping awaitable returned by subscriber %s during synchronous publish of %s",
+                        sub.subscription_id,
+                        event.event_type.value,
+                    )
+            except Exception:
+                self._record_subscriber_error(sub, event)
+
+        return event
+
+    async def apublish(
+        self,
+        event_or_type: PicoEvent | PicoEventType,
+        **kwargs: Any,
+    ) -> PicoEvent:
+        """Asynchronously dispatch an event to matching sync and async subscribers."""
+        event = self._coerce_event(event_or_type, **kwargs)
+        listeners = self._prepare_dispatch(event)
+
+        for sub in listeners:
+            try:
+                result = sub.callback(event)
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._record_subscriber_error(sub, event)
+
+        return event
+
+    def enqueue(
+        self,
+        event_or_type: PicoEvent | PicoEventType,
+        **kwargs: Any,
+    ) -> PicoEvent:
+        """Enqueue an event into the bounded queue with explicit saturation semantics."""
+        event = self._coerce_event(event_or_type, **kwargs)
+        with self._lock:
+            if self._closed:
+                raise EventBusClosedError("Cannot enqueue on a shut-down EventBus.")
+            if len(self._queue) >= self._max_queue_size:
+                if self._overflow_policy == "raise":
+                    raise EventQueueFullError(
+                        f"EventBus queue saturated at max_queue_size={self._max_queue_size}."
+                    )
+                self._dropped_count += 1
+                if self._overflow_policy == "drop_oldest":
+                    self._queue.popleft()
+                    self._queue.append(event)
+                    logger.warning(
+                        "EventBus queue saturated (drop_oldest); dropped oldest event (total_dropped=%d)",
+                        self._dropped_count,
+                    )
+                    return event
+                logger.warning(
+                    "EventBus queue saturated (drop_newest); dropped %s (total_dropped=%d)",
+                    event.event_type.value,
+                    self._dropped_count,
+                )
+                return event
+            self._queue.append(event)
+            return event
+
+    def drain(self, max_items: int | None = None) -> int:
+        """Synchronously drain and dispatch queued events in FIFO order."""
+        dispatched = 0
+        while max_items is None or dispatched < max_items:
+            with self._lock:
+                if self._closed or not self._queue:
+                    break
+                event = self._queue.popleft()
+            self.publish(event)
+            dispatched += 1
+        return dispatched
+
+    async def adrain(self, max_items: int | None = None) -> int:
+        """Asynchronously drain and dispatch queued events in FIFO order."""
+        dispatched = 0
+        while max_items is None or dispatched < max_items:
+            with self._lock:
+                if self._closed or not self._queue:
+                    break
+                event = self._queue.popleft()
+            await self.apublish(event)
+            dispatched += 1
+        return dispatched
+
+    def shutdown(self, *, clear_history: bool = True) -> None:
+        """Shut down the bus, clearing active subscriptions and queued events."""
+        with self._lock:
+            self._closed = True
+            self._subscribers.clear()
+            self._queue.clear()
+            if clear_history:
+                self._history.clear()
+
+    async def ashutdown(self, *, clear_history: bool = True) -> None:
+        """Async-compatible shutdown wrapper."""
+        self.shutdown(clear_history=clear_history)
+
+
+__all__ = [
+    "EventBus",
+    "EventBusClosedError",
+    "EventBusError",
+    "EventCallback",
+    "EventQueueFullError",
+    "PicoEvent",
+    "PicoEventType",
+    "SubscriptionHandle",
+    "sanitize_event_metadata",
+    "validate_classification",
+]
