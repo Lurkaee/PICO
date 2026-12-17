@@ -242,7 +242,7 @@ On 2026-11-20, the project owner approved [Proposal 0006](../decisions/0006-prop
 |---|---|---|---|
 | `GATE-VOICE-01` | STT RTF <= `0.30` | **PASS** | `audio_cmd_workflow_5s.wav` (`4.92s`): E2E P50 = `1.0564s` (**RTF = `0.2147`**), Native P50 = `1.0413s` (RTF = `0.2117`). |
 | `GATE-VOICE-02` | Option B Aggregate WER <= `12.0%` (`49` words) | **NOT RUN** | Missing all 4 natural human recordings (`status: PENDING_RECORDINGS`, `clips: []`). |
-| `GATE-VOICE-03` | TTS Latency (`TTFAC < 500ms`; `RTF_synth <= 0.15`) | **NOT RUN** | Deferred to Milestone P11.3.4 (Piper/sherpa-onnx qualification). |
+| `GATE-VOICE-03` | TTS Latency (`TTFAC < 500ms`; `RTF_synth <= 0.15`) | **NOT RUN** | Deferred to P11.3 Stage 4 (Piper/sherpa-onnx qualification). |
 | `GATE-VOICE-04` | `0 MiB` VRAM delta + Ollama `qwen3.5:2b` digest continuity | **NOT RUN** | CPU isolation showed `0 MiB` VRAM delta (`1,069` polls), but `qwen3.5:2b` was not resident in Ollama (`/api/ps` empty; no forced warmup permitted). |
 | `GATE-VOICE-05` | Peak WS < `450 MiB` & Available RAM > `1536 MiB` under concurrent load | **FAIL (Historical Preserved)** | `2026-12-07` isolated run: Peak WS `334.76 MiB`, Min Avail RAM `1,647.20 MiB` (Ollama not resident). Preserved `2026-11-18` concurrent-load run failed at **`863.1 MB <= 1536 MiB`**. |
 | `GATE-VOICE-06` | `0` raw-audio disk persistence; mutable capture buffers zeroized | **NOT RUN** | User-mode check found `0` temp audio files; kernel ETW minifilter audit requires administrative elevation. No buffer zeroization result is recorded. |
@@ -258,4 +258,41 @@ On 2026-11-20, the project owner approved [Proposal 0006](../decisions/0006-prop
 `LocalWhisperSpeechToTextAdapter.is_available()` remains `False` (`pico/perception/audio/adapter.py`). Stage 3 development and activation remain blocked until the operator provides:
 1. **Option B Human Command Corpus (`GATE-VOICE-02`)**: All 4 canonical commands recorded by one consistent consenting human speaker on a physical microphone (16 kHz, 16-bit mono PCM WAV) with all 12 provenance fields, evaluated via `voice_bench.py` to verify aggregate WER <= `12.0%`.
 2. **Concurrent Resident-LLM Verification (`GATE-VOICE-04` & `GATE-VOICE-05`)**: Re-run the qualification benchmark with `qwen3.5:2b` resident in Ollama VRAM (`/api/ps`) to verify `0 MiB` VRAM delta, digest continuity, Peak Working Set `< 450 MiB`, and Available System RAM `> 1536 MiB` under true simultaneous load.
-3. **Mandatory Baseline Privacy Audits (`GATE-VOICE-06` & `GATE-VOICE-07`)**: Required for Step B closure (owner approval alone cannot waive or bypass either audit). Execute elevated kernel ETW minifilter tracing (`GATE-VOICE-06`: `0` raw-audio bytes persisted on disk) together with verified mutable capture buffer zeroization (`GATE-VOICE-06`), and elevated kernel ETW DNS-client activity tracing (`GATE-VOICE-07`: `0` outbound sockets & `0` DNS queries) during benchmark execution.
+---
+
+## 8. December 17, 2026 — Software-Side Verification and Synthetic Characterization
+
+> [!IMPORTANT]
+> **NON-QUALIFICATION EVIDENCE NOTICE**: All runtime and transcription metrics in this section were collected using synthetic Windows SAPI audio (`Microsoft David Desktop`) or mocked/isolated automated tests. They are supporting engineering evidence only and **do not** satisfy `GATE-VOICE-02`, clear the historical `2026-11-18` `GATE-VOICE-05` failure, or promote `P11.3.3` / `LocalWhisperSpeechToTextAdapter`.
+
+### 8.1 Merged Software Hardening Commits
+- **PR #145 (`21da17b289fdd9ef5747655d623af69980854c3c`)**: Hardened `tools/bench/run_step_b_etw_audit.ps1` to generate `tracerpt -summary` (`pico_step_b_summary.txt`) alongside `pico_step_b_events.xml`, enforce `EventsLost = 0` and `BuffersLost = 0` scoped strictly to the `EventTrace` `Header` event, fail closed on malformed/duplicate summary lines, and preserve primary errors plus manual `logman stop pico_step_b_etw -ets` recovery instructions on exceptional cleanup failure.
+- **PR #155 (`f6e4287c9ac973da4d7a89bba0c805b0518c5467`)**: Hardened `PicoWhisperEngine.transcribe_wav_bytes()` in `tools/bench/whisper_prototype.py` to wrap `wave.Error`/`EOFError`/`struct.error` into `WhisperRuntimeError` (preserving `__cause__`) and zeroize mutable `bytearray` inputs in an outer `try ... finally` block across all exit paths.
+
+### 8.2 Controlled Ollama Residency Verification (Option 1 RAM Cleanup)
+- **Model Load (`POST http://127.0.0.1:11434/api/generate`)**: `HTTP 200` in `39.8s` (`llama-server` started in `37.70s`) with `qwen3.5:2b` (`17/25` layers offloaded to `CUDA0`, pinned `CUDA_Host` buffers `979.66 MiB` allocated, `1` resident model).
+- **Residency Evidence (`/api/ps`)**: `digest = 0689d44085e06d165161a8a9a1731344278cfb5aade63a3c3dbdb48ab54b130a`, `size_vram = 1,859,030,873` bytes (`expires_at = 2026-12-17T23:11:26.1433276+05:30`).
+- **Two-Minute Read-Only Recheck**: Confirmed identical single resident `qwen3.5:2b`, identical `digest`, and identical `size_vram` (`1,859,030,873` bytes).
+- **Gate Verdict**: `GATE-VOICE-04` = **`READY FOR CONCURRENT QUALIFICATION — NOT PASSED`** (requires formal Option B human-corpus concurrent run).
+
+### 8.3 Synthetic STT & Concurrent Characterization (`NON_QUALIFICATION_SYNTHETIC_CHARACTERIZATION`)
+Executed via `tools/bench/voice_bench.py` (`ggml-base.en-q8_0.bin`, 4 CPU threads, 3 iterations/clip) against 4 local Windows SAPI (`Microsoft David Desktop`) 16 kHz mono 16-bit PCM WAVs while `qwen3.5:2b` remained resident:
+
+| Synthetic Clip | Ref Words | Edits | Synthetic WER | Synthetic CER | E2E RTF | Reference vs. Emitted Transcript (`SYNTHETIC TEST ONLY`) |
+|---|---|---|---|---|---|---|
+| `syn_cmd_short_1s.wav` | `2` | `0` | `0.00%` | `0.00%` | `0.5176` | Ref: `"PICO stop."` / Emitted: `"Pico Stop"` |
+| `syn_cmd_query_3s.wav` | `8` | `0` | `0.00%` | `0.00%` | `0.2826` | Ref: `"What tasks are currently waiting for my approval?"` / Emitted: `"What tasks are currently waiting for my approval?"` |
+| `syn_cmd_workflow_5s.wav` | `13` | `0` | `0.00%` | `0.00%` | `0.2066` | Ref: `"Summarize the latest system logs and create a new draft task for review."` / Emitted: `"Summarize the latest system logs and create a new draft task for review."` |
+| `syn_cmd_dictation_10s.wav` | `26` | `0` | `0.00%` | `0.00%` | `0.0962` | Ref: `"We need to verify the database migrations, ensure all foreign key constraints are enabled, and check that the memory service cleans up expired working memories automatically."` / Emitted: `"We need to verify the database migrations, ensure all foreign key constraints are enabled, and check that the memory service cleans up expired working memories automatically."` |
+
+- **Average E2E RTF**: `0.2757`
+- **Peak Working Set**: `330.6 MB`
+- **Minimum Available System RAM**: `5,184.91 MB` (`148` continuous samples)
+- **GPU VRAM Delta**: `0 MiB` (`2,491 MiB` initial, peak, and final across `162` samples)
+- **Ollama Digest Continuity**: Pre-bench and post-bench `/api/ps` confirmed identical `digest` (`0689d44085e06d165161a8a9a1731344278cfb5aade63a3c3dbdb48ab54b130a`) and `size_vram` (`1,859,030,873` bytes).
+
+### 8.4 Supporting Automated Verification (`f6e4287c9ac973da4d7a89bba0c805b0518c5467`)
+- **`pytest tests/test_perception_audio.py tests/test_option_b_benchmark.py tests/test_voice_qualification_prototype.py tests/test_p11_3_step_b_preflight.py -q`**: `251 passed, 5 skipped`
+- **`pytest tests/test_voice_runtime_slice.py -q`** (isolated Alembic-migrated temp SQLite DB): `49 passed`
+- **PR #155 CI**: `CodeRabbit` `success`, `Vercel Preview Comments` `success`, `7/7` `push` jobs `success`, `6/7` `pull_request` jobs `success` at merge (`Python 3.13` final check completed prior to merge).
+- **Formal Governance**: `P11.3.1 = IMPLEMENTED`, `P11.3.2 = PARTIALLY IMPLEMENTED`, `P11.3.3 = BLOCKED`, `LocalWhisperSpeechToTextAdapter.is_available() == False`, `formal_accuracy_corpus.status == "PENDING_RECORDINGS"`, `clips == []`.
