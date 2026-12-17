@@ -2073,3 +2073,75 @@ async def test_competing_sqlite_writer_bounded_lock_wait_and_failed_uncertain_ho
             assert lock_row is not None
             assert lock_row.status == "dispatching"
     eng.dispose()
+
+
+@pytest.mark.anyio
+async def test_mark_dispatching_uses_remaining_execution_budget_after_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mark_dispatching() receives busy_timeout_ms from remaining post-preflight budget, not initial lock_busy_ms."""
+    db_path = tmp_path / "budget_after_preflight.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 30.0},
+        poolclass=NullPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    S = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+    loop = asyncio.get_running_loop()
+    clock = [100.0]
+    monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+    captured_acquire_ms: list[int | None] = []
+    captured_dispatching_ms: list[int | None] = []
+    orig_acquire = HomeAssistantDispatchLockRepository.acquire_lock
+    orig_mark_dispatching = HomeAssistantDispatchLockRepository.mark_dispatching
+
+    def _spy_acquire(self, *args: Any, **kwargs: Any) -> str | None:
+        captured_acquire_ms.append(kwargs.get("busy_timeout_ms"))
+        return orig_acquire(self, *args, **kwargs)
+
+    def _spy_mark_dispatching(self, *args: Any, **kwargs: Any) -> bool:
+        captured_dispatching_ms.append(kwargs.get("busy_timeout_ms"))
+        return orig_mark_dispatching(self, *args, **kwargs)
+
+    monkeypatch.setattr(HomeAssistantDispatchLockRepository, "acquire_lock", _spy_acquire)
+    monkeypatch.setattr(HomeAssistantDispatchLockRepository, "mark_dispatching", _spy_mark_dispatching)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # Simulate 1.0s consumed during preflight (remaining budget drops from 1.5s to 0.5s)
+            clock[0] = 101.0
+            return httpx.Response(
+                200,
+                json={
+                    "entity_id": TEST_CLIMATE_A,
+                    "state": "cool",
+                    "attributes": {
+                        "fan_mode": "low",
+                        "fan_modes": ["auto", "low", "high"],
+                        "supported_features": 9,
+                    },
+                },
+            )
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+        svc = HomeAssistantClimateActuationService(
+            readonly_client=HomeAssistantClient(http_client=hc), http_client=hc
+        )
+        with S() as s:
+            res = await svc.dispatch_fan_mode_actuation(
+                target_entity_id=TEST_CLIMATE_A,
+                target_fan_mode="high",
+                execution_id="budget-after-preflight-1",
+                execution_deadline=101.5,
+                db=s,
+            )
+            assert res["dispatched"] is True
+            assert res["dispatch_status"] == "accepted"
+
+    assert captured_acquire_ms == [750]
+    assert captured_dispatching_ms == [250]
+    eng.dispose()

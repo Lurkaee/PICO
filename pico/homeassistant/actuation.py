@@ -2756,7 +2756,7 @@ class HomeAssistantClimateActuationService:
                 if not lock_repo.mark_dispatching(
                     entity_id=valid_entity_id,
                     owner_token=lock_token,
-                    busy_timeout_ms=lock_busy_ms,
+                    busy_timeout_ms=_lock_busy_ms(),
                 ):
                     if owns_client:
                         await client.aclose()
