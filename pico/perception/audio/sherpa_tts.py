@@ -1,0 +1,648 @@
+"""Internal sherpa-onnx v2.0.4 C-API TTS engine and deterministic text normalizer (P11.3 Stage 4).
+
+This module provides an isolated local CPU inference engine backed by
+``sherpa-onnx-c-api.dll``. It is NOT a production-enabled capability; public
+``SherpaOnnxTextToSpeechAdapter`` remains disabled by default until Stage 4
+qualification (GATE-VOICE-03/08/10) and explicit activation are complete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import io
+import math
+import os
+import re
+import threading
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from pico.core.errors import ValidationError
+from pico.perception.audio.capture import zeroize_bytearray
+
+MAX_TTS_TEXT_CHARS = 4096
+MIN_TTS_SPEED = 0.5
+MAX_TTS_SPEED = 2.0
+MIN_TTS_THREADS = 1
+MAX_TTS_THREADS = 4
+
+# Known acronyms whose spelled-out pronunciation avoids lexicon OOV skips.
+_SPOKEN_ACRONYMS: dict[str, str] = {
+    "API": "A P I",
+    "CPU": "C P U",
+    "DNS": "D N S",
+    "ETW": "E T W",
+    "GPU": "G P U",
+    "HTTP": "H T T P",
+    "JSON": "jay son",
+    "LLM": "L L M",
+    "ONNX": "on x",
+    "PCM": "P C M",
+    "RAM": "ram",
+    "RTF": "R T F",
+    "SQL": "S Q L",
+    "STT": "S T T",
+    "TCP": "T C P",
+    "TTS": "T T S",
+    "UDP": "U D P",
+    "VRAM": "V ram",
+    "WAV": "wave",
+    "WER": "W E R",
+}
+
+_ONES = (
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+)
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_MONTHS = (
+    "",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+
+def _int_to_words(n: int) -> str:
+    """Convert a non-negative integer (< 1,000,000,000) into English words."""
+    if n < 0:
+        return "minus " + _int_to_words(-n)
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        ten, rem = divmod(n, 10)
+        return _TENS[ten] if rem == 0 else f"{_TENS[ten]} {_ONES[rem]}"
+    if n < 1000:
+        hund, rem = divmod(n, 100)
+        return f"{_ONES[hund]} hundred" if rem == 0 else f"{_ONES[hund]} hundred {_int_to_words(rem)}"
+    if n < 1_000_000:
+        thou, rem = divmod(n, 1000)
+        return f"{_int_to_words(thou)} thousand" if rem == 0 else f"{_int_to_words(thou)} thousand {_int_to_words(rem)}"
+    if n < 1_000_000_000:
+        mil, rem = divmod(n, 1_000_000)
+        return f"{_int_to_words(mil)} million" if rem == 0 else f"{_int_to_words(mil)} million {_int_to_words(rem)}"
+    return " ".join(_ONES[int(ch)] for ch in str(n))
+
+
+def _expand_date_match(match: re.Match[str]) -> str:
+    year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return match.group(0)
+    return f"{_MONTHS[month]} {_int_to_words(day)}, {_int_to_words(year)}"
+
+
+def _expand_time_match(match: re.Match[str]) -> str:
+    hour, minute = int(match.group(1)), int(match.group(2))
+    ampm = (match.group(3) or "").strip().upper()
+    if hour > 23 or minute > 59:
+        return match.group(0)
+    min_words = "o clock" if minute == 0 else (f"oh {_int_to_words(minute)}" if minute < 10 else _int_to_words(minute))
+    suffix = ""
+    if ampm == "AM":
+        suffix = " A M"
+    elif ampm == "PM":
+        suffix = " P M"
+    return f"{_int_to_words(hour)} {min_words}{suffix}".strip()
+
+
+def _expand_number_match(match: re.Match[str]) -> str:
+    raw = match.group(0).replace(",", "")
+    if "." in raw:
+        int_part, frac_part = raw.split(".", 1)
+        frac_words = " ".join(_ONES[int(ch)] for ch in frac_part)
+        return f"{_int_to_words(int(int_part))} point {frac_words}"
+    return _int_to_words(int(raw))
+
+
+def normalize_tts_text(text: str) -> str:
+    """Deterministically normalize English text for lexicon-based sherpa-onnx TTS.
+
+    Expands ISO dates, times, integers, decimals, known acronyms, hyphenated
+    tokens, and dash punctuation without invoking eSpeak-NG.
+    """
+    if not isinstance(text, str):
+        raise ValidationError("TTS input text must be a string.")
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValidationError("TTS input text contains invalid UTF-8 surrogates.") from exc
+
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValidationError("TTS input text must be a non-empty string.")
+    if len(cleaned) > MAX_TTS_TEXT_CHARS:
+        raise ValidationError(f"TTS input text exceeds maximum length of {MAX_TTS_TEXT_CHARS} characters.")
+
+    # Normalize Unicode dashes/quotes
+    cleaned = cleaned.replace("\u2014", ", ").replace("\u2013", ", ")
+    cleaned = cleaned.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+
+    # Dates (YYYY-MM-DD) and times (HH:MM [AM|PM])
+    cleaned = re.sub(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", _expand_date_match, cleaned)
+    cleaned = re.sub(r"\b(\d{1,2}):(\d{2})(?:\s*(AM|PM|am|pm))?\b", _expand_time_match, cleaned)
+
+    # Units like Hz / kHz
+    cleaned = re.sub(r"\bHz\b", "hertz", cleaned)
+    cleaned = re.sub(r"\bkHz\b", "kilohertz", cleaned)
+
+    # Numbers with optional commas and decimals
+    cleaned = re.sub(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\b", _expand_number_match, cleaned)
+
+    # Hyphenated words -> space-separated; standalone dashes -> comma pause
+    cleaned = re.sub(r"(?<=\w)-(?=\w)", " ", cleaned)
+    cleaned = re.sub(r"\s+-\s+", ", ", cleaned)
+
+    # Known acronyms
+    for acr, spoken in _SPOKEN_ACRONYMS.items():
+        cleaned = re.sub(rf"\b{re.escape(acr)}\b", spoken, cleaned)
+
+    # Collapse whitespace
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def split_tts_clauses(text: str, max_clause_chars: int = 90) -> list[str]:
+    """Split normalized text at sentence/clause boundaries to reduce first-chunk latency."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?;:])\s+|,\s+(?=[a-zA-Z])", text) if p.strip()]
+    if not parts:
+        return [text]
+    clauses: list[str] = []
+    for part in parts:
+        if len(part) <= max_clause_chars:
+            clauses.append(part)
+            continue
+        words = part.split()
+        cur: list[str] = []
+        for w in words:
+            if cur and sum(len(x) + 1 for x in cur) + len(w) > max_clause_chars:
+                clauses.append(" ".join(cur))
+                cur = [w]
+            else:
+                cur.append(w)
+        if cur:
+            clauses.append(" ".join(cur))
+    return clauses
+
+
+# ---------------------------------------------------------------------------
+# Exact sherpa-onnx v2.0.4 C-API structures (c-api.h lines 2309-2934)
+# ---------------------------------------------------------------------------
+
+
+class SherpaOnnxOfflineTtsVitsModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("model", ctypes.c_char_p),
+        ("lexicon", ctypes.c_char_p),
+        ("tokens", ctypes.c_char_p),
+        ("data_dir", ctypes.c_char_p),
+        ("noise_scale", ctypes.c_float),
+        ("noise_scale_w", ctypes.c_float),
+        ("length_scale", ctypes.c_float),
+        ("dict_dir", ctypes.c_char_p),
+    ]
+
+
+class SherpaOnnxOfflineTtsMatchaModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("acoustic_model", ctypes.c_char_p),
+        ("vocoder", ctypes.c_char_p),
+        ("lexicon", ctypes.c_char_p),
+        ("tokens", ctypes.c_char_p),
+        ("data_dir", ctypes.c_char_p),
+        ("noise_scale", ctypes.c_float),
+        ("length_scale", ctypes.c_float),
+        ("dict_dir", ctypes.c_char_p),
+    ]
+
+
+class SherpaOnnxOfflineTtsKokoroModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("model", ctypes.c_char_p),
+        ("voices", ctypes.c_char_p),
+        ("tokens", ctypes.c_char_p),
+        ("data_dir", ctypes.c_char_p),
+        ("length_scale", ctypes.c_float),
+        ("dict_dir", ctypes.c_char_p),
+        ("lexicon", ctypes.c_char_p),
+        ("lang", ctypes.c_char_p),
+    ]
+
+
+class SherpaOnnxOfflineTtsKittenModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("model", ctypes.c_char_p),
+        ("voices", ctypes.c_char_p),
+        ("tokens", ctypes.c_char_p),
+        ("data_dir", ctypes.c_char_p),
+        ("length_scale", ctypes.c_float),
+        ("lexicon", ctypes.c_char_p),
+    ]
+
+
+class SherpaOnnxOfflineTtsZipvoiceModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("tokens", ctypes.c_char_p),
+        ("encoder", ctypes.c_char_p),
+        ("decoder", ctypes.c_char_p),
+        ("vocoder", ctypes.c_char_p),
+        ("data_dir", ctypes.c_char_p),
+        ("lexicon", ctypes.c_char_p),
+        ("feat_scale", ctypes.c_float),
+        ("t_shift", ctypes.c_float),
+        ("target_rms", ctypes.c_float),
+        ("guidance_scale", ctypes.c_float),
+    ]
+
+
+class SherpaOnnxOfflineTtsPocketModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("lm_flow", ctypes.c_char_p),
+        ("lm_main", ctypes.c_char_p),
+        ("encoder", ctypes.c_char_p),
+        ("decoder", ctypes.c_char_p),
+        ("text_conditioner", ctypes.c_char_p),
+        ("vocab_json", ctypes.c_char_p),
+        ("token_scores_json", ctypes.c_char_p),
+        ("voice_embedding_cache_capacity", ctypes.c_int32),
+    ]
+
+
+class SherpaOnnxOfflineTtsSupertonicModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("duration_predictor", ctypes.c_char_p),
+        ("text_encoder", ctypes.c_char_p),
+        ("vector_estimator", ctypes.c_char_p),
+        ("vocoder", ctypes.c_char_p),
+        ("tts_json", ctypes.c_char_p),
+        ("unicode_indexer", ctypes.c_char_p),
+        ("voice_style", ctypes.c_char_p),
+    ]
+
+
+class SherpaOnnxOfflineTtsModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("vits", SherpaOnnxOfflineTtsVitsModelConfig),
+        ("num_threads", ctypes.c_int32),
+        ("debug", ctypes.c_int32),
+        ("provider", ctypes.c_char_p),
+        ("matcha", SherpaOnnxOfflineTtsMatchaModelConfig),
+        ("kokoro", SherpaOnnxOfflineTtsKokoroModelConfig),
+        ("kitten", SherpaOnnxOfflineTtsKittenModelConfig),
+        ("zipvoice", SherpaOnnxOfflineTtsZipvoiceModelConfig),
+        ("pocket", SherpaOnnxOfflineTtsPocketModelConfig),
+        ("supertonic", SherpaOnnxOfflineTtsSupertonicModelConfig),
+    ]
+
+
+class SherpaOnnxOfflineTtsConfig(ctypes.Structure):
+    _fields_ = [
+        ("model", SherpaOnnxOfflineTtsModelConfig),
+        ("rule_fsts", ctypes.c_char_p),
+        ("max_num_sentences", ctypes.c_int32),
+        ("rule_fars", ctypes.c_char_p),
+        ("silence_scale", ctypes.c_float),
+    ]
+
+
+class SherpaOnnxGeneratedAudio(ctypes.Structure):
+    _fields_ = [
+        ("samples", ctypes.POINTER(ctypes.c_float)),
+        ("n", ctypes.c_int32),
+        ("sample_rate", ctypes.c_int32),
+    ]
+
+
+class SherpaOnnxGenerationConfig(ctypes.Structure):
+    _fields_ = [
+        ("silence_scale", ctypes.c_float),
+        ("speed", ctypes.c_float),
+        ("sid", ctypes.c_int32),
+        ("reference_audio", ctypes.POINTER(ctypes.c_float)),
+        ("reference_audio_len", ctypes.c_int32),
+        ("reference_sample_rate", ctypes.c_int32),
+        ("reference_text", ctypes.c_char_p),
+        ("num_steps", ctypes.c_int32),
+        ("extra", ctypes.c_char_p),
+        ("phoneme_codepoints", ctypes.POINTER(ctypes.c_int32)),
+        ("phoneme_codepoints_lens", ctypes.POINTER(ctypes.c_int32)),
+        ("phoneme_codepoints_num_sentences", ctypes.c_int32),
+        ("tokens", ctypes.POINTER(ctypes.c_char_p)),
+        ("tokens_lens", ctypes.POINTER(ctypes.c_int32)),
+        ("tokens_num_sentences", ctypes.c_int32),
+    ]
+
+
+SHERPA_PROGRESS_CALLBACK = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int32,
+    ctypes.c_float,
+    ctypes.c_void_p,
+)
+
+
+@dataclass(frozen=True)
+class TtsSynthesisResult:
+    """In-memory synthesis result returned by SherpaOnnxTtsEngine."""
+
+    wav_bytes: bytes
+    duration_seconds: float
+    sample_rate: int
+    n_samples: int
+    first_callback_ms: float
+    total_ms: float
+    callback_count: int
+    normalized_text: str
+
+
+def _bind_sherpa_c_api(lib: Any) -> None:
+    """Attach pointer-safe argtypes and restypes to sherpa-onnx C-API symbols."""
+    lib.SherpaOnnxCreateOfflineTts.argtypes = [ctypes.POINTER(SherpaOnnxOfflineTtsConfig)]
+    lib.SherpaOnnxCreateOfflineTts.restype = ctypes.c_void_p
+    lib.SherpaOnnxDestroyOfflineTts.argtypes = [ctypes.c_void_p]
+    lib.SherpaOnnxDestroyOfflineTts.restype = None
+    lib.SherpaOnnxOfflineTtsSampleRate.argtypes = [ctypes.c_void_p]
+    lib.SherpaOnnxOfflineTtsSampleRate.restype = ctypes.c_int32
+    lib.SherpaOnnxOfflineTtsNumSpeakers.argtypes = [ctypes.c_void_p]
+    lib.SherpaOnnxOfflineTtsNumSpeakers.restype = ctypes.c_int32
+    lib.SherpaOnnxOfflineTtsGenerateWithConfig.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(SherpaOnnxGenerationConfig),
+        SHERPA_PROGRESS_CALLBACK,
+        ctypes.c_void_p,
+    ]
+    lib.SherpaOnnxOfflineTtsGenerateWithConfig.restype = ctypes.POINTER(SherpaOnnxGeneratedAudio)
+    lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio.argtypes = [ctypes.POINTER(SherpaOnnxGeneratedAudio)]
+    lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio.restype = None
+
+
+def encode_pcm16_wav_in_memory(samples_ptr: Any, n_samples: int, sample_rate: int) -> bytes:
+    """Convert float32 samples [-1, 1] into a mono 16-bit PCM RIFF/WAVE payload in RAM.
+
+    The intermediate mutable PCM bytearray is zeroized in a finally block on all exits.
+    """
+    if n_samples <= 0 or sample_rate <= 0:
+        raise ValidationError(f"Invalid native TTS audio output: n_samples={n_samples}, sample_rate={sample_rate}.")
+
+    pcm_buf = bytearray(n_samples * 2)
+    try:
+        for i in range(n_samples):
+            val = max(-1.0, min(1.0, float(samples_ptr[i])))
+            iv = int(val * 32767.0)
+            pcm_buf[2 * i] = iv & 0xFF
+            pcm_buf[2 * i + 1] = (iv >> 8) & 0xFF
+        wav_io = io.BytesIO()
+        with wave.open(wav_io, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_buf)
+        return wav_io.getvalue()
+    finally:
+        zeroize_bytearray(pcm_buf)
+
+
+class SherpaOnnxTtsEngine:
+    """Internal CPU-only sherpa-onnx VITS TTS engine with deterministic resource lifecycle."""
+
+    def __init__(
+        self,
+        runtime_dir: str | Path,
+        model_path: str | Path,
+        lexicon_path: str | Path,
+        tokens_path: str | Path,
+        *,
+        num_threads: int = 2,
+        max_num_sentences: int = 1,
+        cdll_loader: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._runtime_dir = Path(runtime_dir)
+        self._model_path = Path(model_path)
+        self._lexicon_path = Path(lexicon_path)
+        self._tokens_path = Path(tokens_path)
+
+        if not (MIN_TTS_THREADS <= num_threads <= MAX_TTS_THREADS):
+            raise ValidationError(
+                f"num_threads must be between {MIN_TTS_THREADS} and {MAX_TTS_THREADS}, got {num_threads}."
+            )
+        self._num_threads = int(num_threads)
+        self._max_num_sentences = max(1, int(max_num_sentences))
+
+        dll_path = self._runtime_dir / "sherpa-onnx-c-api.dll"
+        for label, p in (
+            ("runtime DLL", dll_path),
+            ("model", self._model_path),
+            ("lexicon", self._lexicon_path),
+            ("tokens", self._tokens_path),
+        ):
+            if not p.is_file():
+                raise ValidationError(f"Missing sherpa-onnx {label} artifact: '{p}'.")
+
+        self._lock = threading.Lock()
+        self._dll_dir_handle: Any = None
+        if hasattr(os, "add_dll_directory"):
+            self._dll_dir_handle = os.add_dll_directory(str(self._runtime_dir))
+
+        loader = cdll_loader or ctypes.CDLL
+        try:
+            self._lib = loader(str(dll_path))
+            _bind_sherpa_c_api(self._lib)
+            # Keep encoded byte strings alive for the lifetime of the config/engine.
+            self._c_model = str(self._model_path).encode("utf-8")
+            self._c_lexicon = str(self._lexicon_path).encode("utf-8")
+            self._c_tokens = str(self._tokens_path).encode("utf-8")
+            self._c_provider = b"cpu"
+
+            cfg = SherpaOnnxOfflineTtsConfig()
+            cfg.model.vits.model = self._c_model
+            cfg.model.vits.lexicon = self._c_lexicon
+            cfg.model.vits.tokens = self._c_tokens
+            cfg.model.vits.data_dir = None
+            cfg.model.vits.noise_scale = 0.667
+            cfg.model.vits.noise_scale_w = 0.8
+            cfg.model.vits.length_scale = 1.0
+            cfg.model.num_threads = self._num_threads
+            cfg.model.debug = 0
+            cfg.model.provider = self._c_provider
+            cfg.max_num_sentences = self._max_num_sentences
+            cfg.silence_scale = 0.2
+
+            self._tts_ptr = self._lib.SherpaOnnxCreateOfflineTts(ctypes.byref(cfg))
+            if not self._tts_ptr:
+                raise ValidationError("SherpaOnnxCreateOfflineTts failed to initialize the VITS model.")
+
+            self.sample_rate = int(self._lib.SherpaOnnxOfflineTtsSampleRate(self._tts_ptr))
+            self.num_speakers = int(self._lib.SherpaOnnxOfflineTtsNumSpeakers(self._tts_ptr))
+            if self.sample_rate <= 0:
+                raise ValidationError(f"Invalid TTS sample_rate reported by native runtime: {self.sample_rate}.")
+        except Exception:
+            self.close()
+            raise
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        speaker_id: int = 0,
+        speed: float = 1.0,
+        cancel_event: threading.Event | None = None,
+        normalize: bool = True,
+    ) -> TtsSynthesisResult:
+        """Synchronously synthesize speech in memory with deterministic cleanup."""
+        if not isinstance(speaker_id, int) or isinstance(speaker_id, bool) or speaker_id < 0:
+            raise ValidationError(f"speaker_id must be a non-negative integer, got {speaker_id!r}.")
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not math.isfinite(speed):
+            raise ValidationError(f"TTS speed must be a finite number, got {speed!r}.")
+        if speed < MIN_TTS_SPEED or speed > MAX_TTS_SPEED:
+            raise ValidationError(f"TTS speed must be between {MIN_TTS_SPEED} and {MAX_TTS_SPEED}, got {speed}.")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ValidationError("TTS synthesis cancelled before execution.")
+
+        spoken_text = normalize_tts_text(text) if normalize else text.strip()
+        if not spoken_text:
+            raise ValidationError("TTS input text must be a non-empty string.")
+        text_bytes = spoken_text.encode("utf-8")
+
+        with self._lock:
+            if not self._tts_ptr:
+                raise ValidationError("SherpaOnnxTtsEngine is closed.")
+            if cancel_event is not None and cancel_event.is_set():
+                raise ValidationError("TTS synthesis cancelled before native call.")
+
+            t_start = time.perf_counter()
+            cb_state: dict[str, Any] = {"first_ms": None, "count": 0, "cancelled": False}
+
+            @SHERPA_PROGRESS_CALLBACK
+            def _progress_cb(_samples: Any, _n: int, _p: float, _arg: Any) -> int:
+                if cb_state["first_ms"] is None:
+                    cb_state["first_ms"] = (time.perf_counter() - t_start) * 1000.0
+                cb_state["count"] += 1
+                if cancel_event is not None and cancel_event.is_set():
+                    cb_state["cancelled"] = True
+                    return 0
+                return 1
+
+            gcfg = SherpaOnnxGenerationConfig()
+            gcfg.silence_scale = 0.2
+            gcfg.speed = float(speed)
+            gcfg.sid = int(speaker_id)
+
+            audio_ptr = None
+            try:
+                audio_ptr = self._lib.SherpaOnnxOfflineTtsGenerateWithConfig(
+                    self._tts_ptr,
+                    text_bytes,
+                    ctypes.byref(gcfg),
+                    _progress_cb,
+                    None,
+                )
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                if cb_state["cancelled"] or (cancel_event is not None and cancel_event.is_set()):
+                    raise ValidationError("TTS synthesis cancelled during generation.")
+                if not audio_ptr:
+                    raise ValidationError("sherpa-onnx native synthesis returned NULL.")
+
+                n_samples = int(audio_ptr.contents.n)
+                out_sr = int(audio_ptr.contents.sample_rate)
+                wav_bytes = encode_pcm16_wav_in_memory(audio_ptr.contents.samples, n_samples, out_sr)
+                first_ms = cb_state["first_ms"] if cb_state["first_ms"] is not None else total_ms
+                return TtsSynthesisResult(
+                    wav_bytes=wav_bytes,
+                    duration_seconds=n_samples / float(out_sr),
+                    sample_rate=out_sr,
+                    n_samples=n_samples,
+                    first_callback_ms=first_ms,
+                    total_ms=total_ms,
+                    callback_count=cb_state["count"],
+                    normalized_text=spoken_text,
+                )
+            finally:
+                if audio_ptr:
+                    self._lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio_ptr)
+
+    async def synthesize_async(
+        self,
+        text: str,
+        *,
+        speaker_id: int = 0,
+        speed: float = 1.0,
+        cancel_event: threading.Event | None = None,
+        normalize: bool = True,
+    ) -> TtsSynthesisResult:
+        """Run native synthesis on a worker thread and wait cleanly on cancellation."""
+        ev = cancel_event or threading.Event()
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                self.synthesize,
+                text,
+                speaker_id=speaker_id,
+                speed=speed,
+                cancel_event=ev,
+                normalize=normalize,
+            )
+        )
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            ev.set()
+            try:
+                await task
+            except Exception:
+                pass
+            raise
+
+    def close(self) -> None:
+        """Release native TTS handle and Windows DLL directory handle deterministically."""
+        with self._lock:
+            tts_ptr = getattr(self, "_tts_ptr", None)
+            self._tts_ptr = None
+            if tts_ptr and getattr(self, "_lib", None) is not None:
+                self._lib.SherpaOnnxDestroyOfflineTts(tts_ptr)
+            handle = getattr(self, "_dll_dir_handle", None)
+            self._dll_dir_handle = None
+            if handle is not None and hasattr(handle, "close"):
+                handle.close()
+
+    def __enter__(self) -> SherpaOnnxTtsEngine:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
