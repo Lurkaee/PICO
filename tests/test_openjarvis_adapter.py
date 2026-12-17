@@ -841,6 +841,44 @@ async def test_sync_agent_via_asyncio_to_thread_parallel_tools_and_honest_failur
     eng.dispose()
 
 
+@pytest.mark.anyio
+async def test_caller_permissions_collection_is_defensively_copied_and_immutable(
+    db_session: Session,
+) -> None:
+    """Mutating the original permissions set after PicoAdapterContext creation cannot alter executor policy."""
+    orig_perms = {"tools:calculate"}
+    ctx = PicoAdapterContext(
+        caller_permissions=orig_perms,  # type: ignore[arg-type]
+        context_classification="INTERNAL",
+        session_id="sess-immut-1",
+    )
+    # Mutate original collection after context construction
+    orig_perms.clear()
+    orig_perms.add("tools:validate")
+
+    assert isinstance(ctx.caller_permissions, frozenset)
+    assert ctx.caller_permissions == frozenset({"tools:calculate"})
+
+    executor = PicoOpenJarvisToolExecutor(
+        context=ctx, db=db_session, capability_registry=registry
+    )
+    assert executor.context.caller_permissions == frozenset({"tools:calculate"})
+
+    # Original permission still works despite orig_perms.clear()
+    calc_res = await executor.aexecute(
+        ToolCall(id="immut-1", name="pico_calculator", arguments=json.dumps({"expression": "2 + 3"}))
+    )
+    assert calc_res.success is True
+    assert json.loads(calc_res.content)["result"] == 5.0
+
+    # Mutated-in permission ('tools:validate') was NOT inherited by ctx
+    val_res = await executor.aexecute(
+        ToolCall(id="immut-2", name="pico_validate_json", arguments=json.dumps({"raw_json": "{}"}))
+    )
+    assert val_res.success is False
+    assert "Unauthorized" in val_res.content
+
+
 def test_deadline_precision_sub_10ms_and_non_finite_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
