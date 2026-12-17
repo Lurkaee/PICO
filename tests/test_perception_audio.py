@@ -376,3 +376,74 @@ def test_sherpa_onnx_windows_real_integration() -> None:
                 assert wf.getsampwidth() == 2
                 assert wf.getframerate() == 22050
                 assert wf.getnframes() == res.n_samples
+
+
+@pytest.mark.anyio
+async def test_sherpa_streaming_backpressure_cancellation_and_oov(tmp_path: object) -> None:
+    from pico.perception.audio.sherpa_tts import find_lexicon_oov_tokens, normalize_tts_text
+
+    # OOV detection catches unknown words while normalized prompts have zero OOV
+    lex_words = {"task", "approved", "pico", "is", "ready", "to", "assist", "you"}
+    assert find_lexicon_oov_tokens(normalize_tts_text("PICO is ready to assist you."), lex_words) == []
+    assert find_lexicon_oov_tokens("PICO xyzzytoken approved", lex_words) == ["xyzzytoken"]
+
+    engine, calls = _make_mock_sherpa_engine(tmp_path, n_samples=441)
+    try:
+        chunks = []
+        async for ch in engine.synthesize_stream_async(
+            "First clause here, and second clause follows. Third sentence!",
+            max_clause_chars=30,
+            max_queue_size=1,
+        ):
+            chunks.append(ch)
+            assert ch.consumer_available_ms >= ch.native_callback_ms
+            assert len(ch.pcm16_bytes) == 441 * 2
+        assert len(chunks) >= 2
+        assert calls["destroyed_audio"] == len(chunks)
+
+        # Early consumer break (aclose) stops worker cleanly
+        stream = engine.synthesize_stream_async(
+            "First clause here. Second clause here. Third clause here.",
+            max_clause_chars=25,
+            max_queue_size=1,
+        )
+        first = await anext(stream)
+        assert first.chunk_index == 0
+        await stream.aclose()
+    finally:
+        engine.close()
+    assert calls["destroyed_tts"] == 1
+
+
+@pytest.mark.anyio
+async def test_sherpa_onnx_ljspeech_windows_streaming_integration() -> None:
+    import os
+    from pathlib import Path
+
+    from pico.perception.audio.sherpa_tts import SherpaOnnxTtsEngine
+
+    proto_dir = Path(os.environ.get("TEMP", "")) / "PICO-P11-3-sherpa-prototype"
+    lib_dir = proto_dir / "runtime" / "sherpa-onnx-v2.0.4-win-x64-shared-MT-Release" / "lib"
+    lex = proto_dir / "models" / "vits-piper-en_US-lessac-medium" / "lexicon-en-us.txt"
+    ljs_dir = proto_dir / "alt-models" / "vits-icefall-en_US-ljspeech-medium"
+    if not (lib_dir / "sherpa-onnx-c-api.dll").is_file() or not (ljs_dir / "model.onnx").is_file() or not lex.is_file():
+        pytest.skip("Staged sherpa-onnx LJSpeech TEMP prototype assets not present on this host")
+
+    with SherpaOnnxTtsEngine(
+        runtime_dir=lib_dir,
+        model_path=ljs_dir / "model.onnx",
+        lexicon_path=lex,
+        tokens_path=ljs_dir / "tokens.txt",
+        num_threads=4,
+    ) as engine:
+        chunks = []
+        async for ch in engine.synthesize_stream_async(
+            "We verified the database migrations, enabled foreign key constraints, "
+            "and confirmed that the memory service cleans up expired working memories automatically.",
+            max_clause_chars=90,
+            max_queue_size=4,
+        ):
+            chunks.append(ch)
+        assert len(chunks) >= 2
+        assert sum(c.duration_seconds for c in chunks) > 5.0
+        assert chunks[0].consumer_available_ms < 500.0
