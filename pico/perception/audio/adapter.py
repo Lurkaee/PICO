@@ -173,6 +173,153 @@ class LocalTextToSpeechAdapter(BaseTextToSpeechAdapter):
         )
 
 
+MAX_TTS_TEXT_CHARS = 4096
+
+
+class SherpaOnnxTextToSpeechAdapter(BaseTextToSpeechAdapter):
+    """Disabled-by-default local CPU TTS adapter backed by sherpa-onnx C API (Stage 4 prototype).
+
+    Honest capability reporting: ``is_available()`` remains ``False`` by default
+    until Stage 4 qualification (GATE-VOICE-03/08/10) and activation are complete.
+    """
+
+    is_mock: bool = False
+    is_simulated: bool = False
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: str | None = None,
+        model_path: str | None = None,
+        lexicon_path: str | None = None,
+        tokens_path: str | None = None,
+        num_threads: int = 2,
+        enabled: bool = False,
+    ) -> None:
+        self._runtime_dir = runtime_dir
+        self._model_path = model_path
+        self._lexicon_path = lexicon_path
+        self._tokens_path = tokens_path
+        self._num_threads = max(1, min(4, int(num_threads)))
+        self._enabled = bool(enabled)
+
+    def is_available(self) -> bool:
+        if not self._enabled:
+            return False
+        from pathlib import Path
+
+        if not all([self._runtime_dir, self._model_path, self._lexicon_path, self._tokens_path]):
+            return False
+        dll_path = Path(self._runtime_dir) / "sherpa-onnx-c-api.dll"
+        return (
+            dll_path.is_file()
+            and Path(self._model_path).is_file()
+            and Path(self._lexicon_path).is_file()
+            and Path(self._tokens_path).is_file()
+        )
+
+    def get_provider_name(self) -> str:
+        if self.is_available():
+            return "sherpa_onnx_tts"
+        return "sherpa_onnx_tts (unavailable)"
+
+    @staticmethod
+    def _encode_pcm16_wav_in_memory(samples_ptr: Any, n_samples: int, sample_rate: int) -> bytes:
+        import io
+        import wave
+
+        pcm_buf = bytearray(n_samples * 2)
+        try:
+            for i in range(n_samples):
+                val = max(-1.0, min(1.0, float(samples_ptr[i])))
+                iv = int(val * 32767.0)
+                pcm_buf[2 * i] = iv & 0xFF
+                pcm_buf[2 * i + 1] = (iv >> 8) & 0xFF
+            wav_io = io.BytesIO()
+            with wave.open(wav_io, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(pcm_buf)
+            return wav_io.getvalue()
+        finally:
+            from pico.perception.audio.capture import zeroize_bytearray
+
+            zeroize_bytearray(pcm_buf)
+
+    async def synthesize(
+        self,
+        text: str,
+        voice_id: str | None = None,
+        speed: float = 1.0,
+        cancel_event: Any = None,
+    ) -> tuple[bytes, float]:
+        if not self.is_available():
+            raise ValidationError(
+                "Local speech synthesis runtime is unavailable. sherpa-onnx TTS "
+                "remains disabled until Stage 4 qualification is complete."
+            )
+        if not isinstance(text, str) or not text.strip():
+            raise ValidationError("TTS input text must be a non-empty string.")
+        if len(text) > MAX_TTS_TEXT_CHARS:
+            raise ValidationError(f"TTS input text exceeds maximum length of {MAX_TTS_TEXT_CHARS} characters.")
+        if speed < 0.5 or speed > 2.0:
+            raise ValidationError(f"TTS speed must be between 0.5 and 2.0, got {speed}.")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ValidationError("TTS synthesis cancelled before execution.")
+
+        import ctypes
+        import os
+
+        dll_path = os.path.join(str(self._runtime_dir), "sherpa-onnx-c-api.dll")
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(str(self._runtime_dir))
+        lib = ctypes.CDLL(dll_path)
+
+        progress_cb_type = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_int32, ctypes.c_float, ctypes.c_void_p
+        )
+        tts_ptr = None
+        audio_ptr = None
+        try:
+            tts_ptr = self._create_tts_handle(lib, ctypes)
+            if not tts_ptr:
+                raise ValidationError("Failed to initialize sherpa-onnx offline TTS runtime.")
+            sid = int(voice_id) if (voice_id is not None and str(voice_id).isdigit()) else 0
+            cancelled = {"flag": False}
+
+            @progress_cb_type
+            def _on_progress(_samples: Any, _n: int, _p: float, _arg: Any) -> int:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled["flag"] = True
+                    return 0
+                return 1
+
+            audio_ptr = self._generate_audio(lib, ctypes, tts_ptr, text, sid, float(speed), _on_progress)
+            if cancelled["flag"] or (cancel_event is not None and cancel_event.is_set()):
+                raise ValidationError("TTS synthesis cancelled.")
+            if not audio_ptr or int(audio_ptr.contents.n) <= 0:
+                raise ValidationError("sherpa-onnx offline TTS produced empty audio output.")
+            n_samples = int(audio_ptr.contents.n)
+            sample_rate = int(audio_ptr.contents.sample_rate)
+            wav_bytes = self._encode_pcm16_wav_in_memory(audio_ptr.contents.samples, n_samples, sample_rate)
+            return wav_bytes, n_samples / float(sample_rate)
+        finally:
+            if audio_ptr:
+                lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio_ptr)
+            if tts_ptr:
+                lib.SherpaOnnxDestroyOfflineTts(tts_ptr)
+
+    def _create_tts_handle(self, lib: Any, ctypes_mod: Any) -> Any:
+        # Subclasses/tests may mock _create_tts_handle or provide full C structs.
+        raise ValidationError("sherpa-onnx C-API struct initialization requires explicit Stage 4 runtime binding.")
+
+    def _generate_audio(
+        self, lib: Any, ctypes_mod: Any, tts_ptr: Any, text: str, sid: int, speed: float, cb: Any
+    ) -> Any:
+        raise ValidationError("sherpa-onnx C-API generation requires explicit Stage 4 runtime binding.")
+
+
 class AudioSession:
     """State record for a single push-to-talk audio session."""
 
