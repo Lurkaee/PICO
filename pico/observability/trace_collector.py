@@ -30,6 +30,7 @@ from pico.observability.event_bus import (
 logger = logging.getLogger(__name__)
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SAFE_STEP_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _TOKEN_VALIDATED_KEYS: frozenset[str] = frozenset(
     {
         "status",
@@ -103,6 +104,7 @@ _CANCELLED_EVENT_TYPES: frozenset[PicoEventType] = frozenset(
     {
         PicoEventType.EXECUTION_CANCELLED,
         PicoEventType.WORKFLOW_CANCELLED,
+        PicoEventType.WORKFLOW_STEP_CANCELLED,
     }
 )
 
@@ -269,6 +271,15 @@ def _validate_safe_token(value: Any) -> str | None:
     return cleaned
 
 
+def _validate_step_token(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or not _SAFE_STEP_TOKEN_RE.match(cleaned):
+        return None
+    return cleaned
+
+
 def _extract_safe_attributes(
     metadata: Mapping[str, Any],
     classification: str,
@@ -289,7 +300,8 @@ def _extract_safe_attributes(
                 safe[key] = tok
             continue
         if isinstance(val, str):
-            if len(val) <= MAX_ATTR_STR_LEN:
+            max_len = 128 if key == "step_id" else MAX_ATTR_STR_LEN
+            if len(val) <= max_len:
                 safe[key] = val
         elif isinstance(val, (int, float, bool)) or val is None:
             safe[key] = val
@@ -301,7 +313,7 @@ def _span_name_for_event(event: PicoEvent) -> str:
     if val.startswith("execution."):
         return f"execution:{event.capability_id}" if event.capability_id else "execution"
     if val.startswith("workflow.step_"):
-        step_id = _validate_safe_token(event.metadata.get("step_id"))
+        step_id = _validate_step_token(event.metadata.get("step_id"))
         return f"workflow.step:{step_id}" if step_id else "workflow.step"
     if val.startswith("workflow."):
         return "workflow"
@@ -339,6 +351,7 @@ class TraceCollector:
         self._conflicts: deque[CorrelationConflict] = deque(maxlen=MAX_CONFLICTS_RETAINED)
         self._bus: EventBus | None = None
         self._subscription: SubscriptionHandle | None = None
+        self._attachment_generation: int = 0
         self._collector_error_count = 0
         self._dropped_traces_count = 0
         self._rejected_conflicts_count = 0
@@ -371,9 +384,15 @@ class TraceCollector:
         """Subscribe this TraceCollector to an EventBus."""
         with self._lock:
             self.detach()
+            self._attachment_generation += 1
+            generation = self._attachment_generation
+
+            def _bound_on_event(event: PicoEvent) -> None:
+                self._on_event_for_generation(event, generation)
+
             handle = bus.subscribe(
                 None,
-                self.on_event,
+                _bound_on_event,
                 max_classification=self._max_classification,
             )
             self._bus = bus
@@ -383,6 +402,7 @@ class TraceCollector:
     def detach(self) -> None:
         """Unsubscribe from the currently attached EventBus (idempotent)."""
         with self._lock:
+            self._attachment_generation += 1
             if self._bus is not None and self._subscription is not None:
                 try:
                     self._bus.unsubscribe(self._subscription)
@@ -411,6 +431,23 @@ class TraceCollector:
         with self._lock:
             self.detach()
             self.clear()
+
+    def _on_event_for_generation(self, event: PicoEvent, generation: int) -> None:
+        """Fail-safe EventBus observer entrypoint bound to an attachment generation."""
+        if event.event_type == PicoEventType.TRACE_COMPLETE:
+            return
+        try:
+            with self._lock:
+                if generation != self._attachment_generation:
+                    return
+                self._process_event_locked(event)
+        except Exception:
+            with self._lock:
+                self._collector_error_count += 1
+            logger.exception(
+                "TraceCollector failed while processing event %s",
+                event.event_type.value,
+            )
 
     def on_event(self, event: PicoEvent) -> None:
         """Fail-safe EventBus observer entrypoint."""
@@ -461,7 +498,7 @@ class TraceCollector:
         if event.execution_id:
             return f"exec:{event.execution_id}"
         if event.workflow_run_id and "step_id" in event.metadata:
-            step_id = _validate_safe_token(event.metadata.get("step_id"))
+            step_id = _validate_step_token(event.metadata.get("step_id"))
             if step_id:
                 return f"wf_step:{event.workflow_run_id}:{step_id}"
         if event.workflow_run_id:
@@ -497,7 +534,7 @@ class TraceCollector:
             return None
 
         if event.execution_id and event.workflow_run_id:
-            step_id = _validate_safe_token(event.metadata.get("step_id"))
+            step_id = _validate_step_token(event.metadata.get("step_id"))
             if step_id:
                 step_key = f"wf_step:{event.workflow_run_id}:{step_id}"
                 if step_key in trace_spans:
@@ -600,9 +637,6 @@ class TraceCollector:
             if trace.task_id is None and event.task_id is not None:
                 trace.task_id = event.task_id
 
-        if event.execution_id is not None:
-            self._execution_trace_map[event.execution_id] = trace.trace_id
-
         trace_spans = self._trace_spans[trace.trace_id]
         span_key = self._span_key_for_event(event)
         span = trace_spans.get(span_key)
@@ -631,6 +665,13 @@ class TraceCollector:
                 trace.root_span_id = span_key
             trace.spans.append(span)
             trace_spans[span_key] = span
+            if trace.outcome != TraceOutcome.IN_PROGRESS:
+                trace.outcome = TraceOutcome.IN_PROGRESS
+                trace.ended_at = None
+                trace.end_monotonic_ns = None
+                trace.duration_ms = None
+            if event.execution_id is not None:
+                self._execution_trace_map[event.execution_id] = trace.trace_id
         else:
             span.data_classification = max_classification(
                 span.data_classification,
@@ -638,6 +679,11 @@ class TraceCollector:
             )
             if span.capability_id is None and event.capability_id is not None:
                 span.capability_id = event.capability_id
+            if event.execution_id is not None and (
+                span.execution_id is None or span.execution_id == event.execution_id
+            ):
+                span.execution_id = event.execution_id
+                self._execution_trace_map[event.execution_id] = trace.trace_id
 
         safe_attrs = _extract_safe_attributes(event.metadata, event.data_classification)
         if safe_attrs:

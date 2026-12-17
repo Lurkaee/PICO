@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
+import re
 import threading
 import time
 import uuid
@@ -67,6 +69,47 @@ _STRUCTURAL_SAFE_KEYS: frozenset[str] = frozenset(
 
 _OVERFLOW_POLICIES: frozenset[str] = frozenset({"raise", "drop_oldest", "drop_newest"})
 
+_SAFE_STRUCTURAL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SAFE_STRUCTURAL_EXTENDED_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
+_STRUCTURAL_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "verification_status",
+        "error_type",
+        "error_code",
+        "outcome",
+        "risk_tier",
+        "reason_code",
+        "step_type",
+    }
+)
+_STRUCTURAL_EXTENDED_TOKEN_KEYS: frozenset[str] = frozenset({"step_id", "tool_name"})
+_STRUCTURAL_INT_KEYS: frozenset[str] = frozenset({"attempt"})
+_STRUCTURAL_FLOAT_KEYS: frozenset[str] = frozenset({"duration_ms"})
+_STRUCTURAL_BOOL_KEYS: frozenset[str] = frozenset({"success", "consequential"})
+
+
+def _is_valid_structural_value(key: str, value: Any) -> bool:
+    """Strictly validate scalar type/format/bounds for SENSITIVE/SECRET structural metadata."""
+    if value is None:
+        return key in {"verification_status", "error_type", "error_code", "reason_code"}
+    if key in _STRUCTURAL_TOKEN_KEYS:
+        return isinstance(value, str) and bool(_SAFE_STRUCTURAL_TOKEN_RE.match(value))
+    if key in _STRUCTURAL_EXTENDED_TOKEN_KEYS:
+        return isinstance(value, str) and bool(_SAFE_STRUCTURAL_EXTENDED_TOKEN_RE.match(value))
+    if key in _STRUCTURAL_INT_KEYS:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10_000
+    if key in _STRUCTURAL_FLOAT_KEYS:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0.0
+        )
+    if key in _STRUCTURAL_BOOL_KEYS:
+        return isinstance(value, bool)
+    return False
+
 MAX_METADATA_DEPTH = 4
 MAX_METADATA_ENTRIES = 32
 MAX_METADATA_KEY_LEN = 64
@@ -119,6 +162,7 @@ class PicoEventType(str, Enum):
     WORKFLOW_STEP_VERIFYING = "workflow.step_verifying"
     WORKFLOW_STEP_SUCCEEDED = "workflow.step_succeeded"
     WORKFLOW_STEP_FAILED = "workflow.step_failed"
+    WORKFLOW_STEP_CANCELLED = "workflow.step_cancelled"
     WORKFLOW_STEP_REVIEW_REQUIRED = "workflow.step_review_required"
 
     # OpenJarvis-aligned observability events
@@ -210,7 +254,7 @@ def sanitize_event_metadata(
         for k, v in metadata.items():
             if not isinstance(k, str):
                 raise TypeError("Event metadata keys must be strings.")
-            if k in _STRUCTURAL_SAFE_KEYS:
+            if k in _STRUCTURAL_SAFE_KEYS and _is_valid_structural_value(k, v):
                 filtered[k] = v
         return _redact_and_freeze(filtered)
 
@@ -294,6 +338,7 @@ class EventBus:
         self._overflow_policy = overflow_policy
         self._record_history = record_history
         self._history: deque[PicoEvent] = deque(maxlen=max_history)
+        self._closing = False
         self._closed = False
         self._dropped_count = 0
         self._subscriber_error_count = 0
@@ -303,6 +348,11 @@ class EventBus:
     def is_closed(self) -> bool:
         with self._lock:
             return self._closed
+
+    @property
+    def is_closing(self) -> bool:
+        with self._lock:
+            return self._closing
 
     @property
     def queue_size(self) -> int:
@@ -355,8 +405,8 @@ class EventBus:
         sub_id = f"sub_{uuid.uuid4().hex[:12]}"
 
         with self._lock:
-            if self._closed:
-                raise EventBusClosedError("Cannot subscribe to a shut-down EventBus.")
+            if self._closed or self._closing:
+                raise EventBusClosedError("Cannot subscribe to a closing or shut-down EventBus.")
             self._subscribers.append(
                 _SubscriberEntry(
                     subscription_id=sub_id,
@@ -437,11 +487,16 @@ class EventBus:
             return event_or_type
         return self.build_event(event_or_type, **kwargs)
 
-    def _prepare_dispatch(self, event: PicoEvent) -> list[_SubscriberEntry]:
+    def _prepare_dispatch(
+        self,
+        event: PicoEvent,
+        *,
+        allow_closing: bool = False,
+    ) -> list[_SubscriberEntry]:
         event_sev = classification_severity(event.data_classification)
         with self._lock:
-            if self._closed:
-                raise EventBusClosedError("Cannot publish to a shut-down EventBus.")
+            if self._closed or (self._closing and not allow_closing):
+                raise EventBusClosedError("Cannot publish to a closing or shut-down EventBus.")
             if self._record_history:
                 self._history.append(event)
             return [
@@ -460,14 +515,8 @@ class EventBus:
             event.event_type.value,
         )
 
-    def publish(
-        self,
-        event_or_type: PicoEvent | PicoEventType,
-        **kwargs: Any,
-    ) -> PicoEvent:
-        """Synchronously dispatch an event to matching sync subscribers."""
-        event = self._coerce_event(event_or_type, **kwargs)
-        listeners = self._prepare_dispatch(event)
+    def _publish_event(self, event: PicoEvent, *, allow_closing: bool = False) -> PicoEvent:
+        listeners = self._prepare_dispatch(event, allow_closing=allow_closing)
 
         for sub in listeners:
             if inspect.iscoroutinefunction(sub.callback):
@@ -496,14 +545,17 @@ class EventBus:
 
         return event
 
-    async def apublish(
+    def publish(
         self,
         event_or_type: PicoEvent | PicoEventType,
         **kwargs: Any,
     ) -> PicoEvent:
-        """Asynchronously dispatch an event to matching sync and async subscribers."""
+        """Synchronously dispatch an event to matching sync subscribers."""
         event = self._coerce_event(event_or_type, **kwargs)
-        listeners = self._prepare_dispatch(event)
+        return self._publish_event(event)
+
+    async def _apublish_event(self, event: PicoEvent, *, allow_closing: bool = False) -> PicoEvent:
+        listeners = self._prepare_dispatch(event, allow_closing=allow_closing)
 
         for sub in listeners:
             try:
@@ -520,6 +572,15 @@ class EventBus:
 
         return event
 
+    async def apublish(
+        self,
+        event_or_type: PicoEvent | PicoEventType,
+        **kwargs: Any,
+    ) -> PicoEvent:
+        """Asynchronously dispatch an event to matching sync and async subscribers."""
+        event = self._coerce_event(event_or_type, **kwargs)
+        return await self._apublish_event(event)
+
     def enqueue(
         self,
         event_or_type: PicoEvent | PicoEventType,
@@ -527,85 +588,114 @@ class EventBus:
     ) -> PicoEvent:
         """Enqueue an event into the bounded queue with explicit saturation semantics."""
         event = self._coerce_event(event_or_type, **kwargs)
+        saturated_warning: tuple[str, tuple[Any, ...]] | None = None
+        should_raise = False
+
         with self._lock:
-            if self._closed:
-                raise EventBusClosedError("Cannot enqueue on a shut-down EventBus.")
+            if self._closed or self._closing:
+                raise EventBusClosedError("Cannot enqueue on a closing or shut-down EventBus.")
             if len(self._queue) >= self._max_queue_size:
                 self._dropped_count += 1
+                dropped = self._dropped_count
                 if self._overflow_policy == "raise":
-                    logger.warning(
+                    should_raise = True
+                    saturated_warning = (
                         "EventBus queue saturated (raise); rejected %s (total_dropped=%d)",
-                        event.event_type.value,
-                        self._dropped_count,
+                        (event.event_type.value, dropped),
                     )
-                    raise EventQueueFullError(
-                        f"EventBus queue saturated at max_queue_size={self._max_queue_size}."
-                    )
-                if self._overflow_policy == "drop_oldest":
+                elif self._overflow_policy == "drop_oldest":
                     self._queue.popleft()
                     self._queue.append(event)
-                    logger.warning(
+                    saturated_warning = (
                         "EventBus queue saturated (drop_oldest); dropped oldest event (total_dropped=%d)",
-                        self._dropped_count,
+                        (dropped,),
                     )
-                    return event
-                logger.warning(
-                    "EventBus queue saturated (drop_newest); dropped %s (total_dropped=%d)",
-                    event.event_type.value,
-                    self._dropped_count,
-                )
-                return event
-            self._queue.append(event)
-            return event
+                else:
+                    saturated_warning = (
+                        "EventBus queue saturated (drop_newest); dropped %s (total_dropped=%d)",
+                        (event.event_type.value, dropped),
+                    )
+            else:
+                self._queue.append(event)
+
+        if saturated_warning is not None:
+            logger.warning(saturated_warning[0], *saturated_warning[1])
+        if should_raise:
+            raise EventQueueFullError(
+                f"EventBus queue saturated at max_queue_size={self._max_queue_size}."
+            )
+        return event
 
     def drain(self, max_items: int | None = None) -> int:
         """Synchronously drain and dispatch queued events in FIFO order."""
+        return self._drain_impl(max_items=max_items, allow_closing=False)
+
+    def _drain_impl(self, *, max_items: int | None = None, allow_closing: bool = False) -> int:
         dispatched = 0
         while max_items is None or dispatched < max_items:
             with self._lock:
-                if self._closed or not self._queue:
+                if self._closed or (self._closing and not allow_closing) or not self._queue:
                     break
                 event = self._queue.popleft()
-            self.publish(event)
+            self._publish_event(event, allow_closing=allow_closing)
             dispatched += 1
         return dispatched
 
     async def adrain(self, max_items: int | None = None) -> int:
         """Asynchronously drain and dispatch queued events in FIFO order."""
+        return await self._adrain_impl(max_items=max_items, allow_closing=False)
+
+    async def _adrain_impl(
+        self, *, max_items: int | None = None, allow_closing: bool = False
+    ) -> int:
         dispatched = 0
         while max_items is None or dispatched < max_items:
             with self._lock:
-                if self._closed or not self._queue:
+                if self._closed or (self._closing and not allow_closing) or not self._queue:
                     break
                 event = self._queue.popleft()
-            await self.apublish(event)
+            await self._apublish_event(event, allow_closing=allow_closing)
             dispatched += 1
         return dispatched
 
     def shutdown(self, *, drain: bool = False, clear_history: bool = True) -> int:
         """Shut down the bus, optionally draining queued events first."""
-        drained = 0
-        if drain:
-            drained = self.drain()
         with self._lock:
-            self._closed = True
-            self._subscribers.clear()
-            self._queue.clear()
-            if clear_history:
-                self._history.clear()
+            if self._closed:
+                return 0
+            self._closing = True
+        drained = 0
+        try:
+            if drain:
+                drained = self._drain_impl(allow_closing=True)
+        finally:
+            with self._lock:
+                self._closed = True
+                self._closing = False
+                self._subscribers.clear()
+                self._queue.clear()
+                if clear_history:
+                    self._history.clear()
         return drained
 
     async def ashutdown(self, *, drain: bool = False, clear_history: bool = True) -> int:
         """Async-compatible shutdown wrapper, optionally draining queued events first."""
-        drained = 0
-        if drain:
-            drained = await self.adrain()
         with self._lock:
-            self._closed = True
-            self._subscribers.clear()
-            self._queue.clear()
-            if clear_history:
-                self._history.clear()
+            if self._closed:
+                return 0
+            self._closing = True
+        drained = 0
+        try:
+            if drain:
+                drained = await self._adrain_impl(allow_closing=True)
+        finally:
+            with self._lock:
+                self._closed = True
+                self._closing = False
+                self._subscribers.clear()
+                self._queue.clear()
+                if clear_history:
+                    self._history.clear()
         return drained
 
 
