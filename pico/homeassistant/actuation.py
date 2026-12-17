@@ -1,10 +1,12 @@
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+
 import httpx
 
 from pico.capabilities.base import VerificationResult
@@ -16,11 +18,17 @@ from pico.homeassistant.client import (
     HomeAssistantClient,
 )
 from pico.homeassistant.climate import (
+    HA_CLIMATE_FEATURE_FAN_MODE,
     HomeAssistantClimateService,
+    compute_climate_fan_mode_allowlist_digest,
     parse_temperature_unit,
     validate_climate_allowlist,
+    validate_climate_fan_mode_allowlist,
     validate_climate_mode_allowlist,
+    validate_fan_mode_supported_features,
+    validate_fan_mode_value,
     validate_hvac_mode_value,
+    validate_observed_fan_modes,
     validate_observed_hvac_modes,
 )
 from pico.homeassistant.contracts import (
@@ -28,6 +36,7 @@ from pico.homeassistant.contracts import (
     ClimateActuationResult,
     ClimateDualSetpointActuationPlan,
     ClimateDualSetpointActuationResult,
+    ClimateFanModeActuationPlan,
     ClimateModeActuationPlan,
     SwitchActuationPlan,
     SwitchActuationResult,
@@ -149,7 +158,7 @@ class HomeAssistantActuationService:
             access_token=access_token,
         )
         self._http_client = http_client
-        self._base_url = (base_url or settings.HOME_ASSISTANT_BASE_URL).strip().rstrip("/")
+        self._base_url = self._readonly_client._base_url
         self._access_token = access_token if access_token is not None else settings.HOME_ASSISTANT_ACCESS_TOKEN
         self._timeout = settings.HOME_ASSISTANT_ACTUATION_TIMEOUT_SECONDS
         self._dispatched_executions: set[str] = set()
@@ -529,7 +538,7 @@ class HomeAssistantSwitchActuationService:
             access_token=access_token,
         )
         self._http_client = http_client
-        self._base_url = (base_url or settings.HOME_ASSISTANT_BASE_URL).strip().rstrip("/")
+        self._base_url = self._readonly_client._base_url
         self._access_token = access_token if access_token is not None else settings.HOME_ASSISTANT_ACCESS_TOKEN
         self._timeout = settings.HOME_ASSISTANT_ACTUATION_TIMEOUT_SECONDS
         self._dispatched_executions: set[str] = set()
@@ -1141,6 +1150,97 @@ def validate_climate_mode_actuation_preconditions(
     return clean_target, clean_mode
 
 
+def validate_climate_fan_mode_actuation_preconditions(
+    target_entity_id: str | None = None,
+    target_fan_mode: str | None = None,
+) -> tuple[str, str]:
+    """Validate all preconditions required before any Stage D climate fan-mode actuation may occur.
+
+    Returns (validated_entity_id, validated_fan_mode).
+    Raises AuthorizationError or ValidationError if any invariant fails.
+    """
+    validate_approval_secret_configuration()
+
+    if not settings.HOME_ASSISTANT_ENABLED:
+        raise AuthorizationError(
+            "Home Assistant integration is disabled by configuration (HOME_ASSISTANT_ENABLED=false)."
+        )
+
+    if not settings.HOME_ASSISTANT_ACCESS_TOKEN or not settings.HOME_ASSISTANT_ACCESS_TOKEN.strip():
+        raise AuthorizationError("Home Assistant access token is missing or empty.")
+
+    if not settings.HOME_ASSISTANT_ACTUATION_ENABLED:
+        raise AuthorizationError(
+            "Physical actuation is disabled by default. Set HOME_ASSISTANT_ACTUATION_ENABLED=true to enable."
+        )
+
+    if not getattr(settings, "HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED", False):
+        raise AuthorizationError(
+            "Climate awareness is disabled by default. Set HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED=true to enable."
+        )
+
+    if not getattr(settings, "HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED", False):
+        raise AuthorizationError(
+            "Stage D climate actuation is disabled by default. Set HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED=true to enable."
+        )
+
+    if not getattr(settings, "HOME_ASSISTANT_CLIMATE_FAN_MODE_ACTUATION_ENABLED", False):
+        raise AuthorizationError(
+            "Stage D climate fan-mode actuation is disabled by default. "
+            "Set HOME_ASSISTANT_CLIMATE_FAN_MODE_ACTUATION_ENABLED=true to enable."
+        )
+
+    allowlist = validate_climate_allowlist()
+    fan_mode_allowlist = validate_climate_fan_mode_allowlist(allowlist=allowlist)
+
+    if not target_entity_id or not isinstance(target_entity_id, str):
+        raise ValidationError("Target entity ID must be a non-empty string.")
+
+    if target_entity_id != target_entity_id.strip():
+        raise ValidationError(f"Target entity ID '{target_entity_id}' contains leading or trailing whitespace.")
+
+    clean_target = target_entity_id.strip()
+
+    if any(ch in clean_target for ch in ("*", "?", "/", "\\")):
+        raise ValidationError(f"Wildcards or special characters in target entity ID '{clean_target}' are prohibited.")
+
+    if not clean_target.startswith("climate."):
+        domain = clean_target.split(".", 1)[0]
+        raise ValidationError(
+            f"Target entity '{clean_target}' is in domain '{domain}'. "
+            "Only the 'climate' domain is permitted for Stage D climate actuation."
+        )
+
+    if not ENTITY_ID_REGEX.match(clean_target):
+        raise ValidationError(f"Invalid entity ID format for target climate entity: '{clean_target}'.")
+
+    if clean_target not in allowlist:
+        raise ValidationError(
+            f"Target entity '{clean_target}' is not in the Stage D climate allowlist ({sorted(list(allowlist))})."
+        )
+
+    if clean_target not in fan_mode_allowlist:
+        raise ValidationError(
+            f"Target entity '{clean_target}' is not in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+        )
+
+    clean_mode = validate_fan_mode_value(
+        target_fan_mode, field_name="target_fan_mode", reject_sentinels=True
+    )
+    HomeAssistantClient._validate_and_sanitize_url(
+        settings.HOME_ASSISTANT_BASE_URL,
+        allow_insecure_transport=settings.HOME_ASSISTANT_ALLOW_INSECURE_TRANSPORT,
+    )
+    permitted_modes = fan_mode_allowlist[clean_target]
+    if clean_mode not in permitted_modes:
+        raise ValidationError(
+            f"Requested fan mode '{clean_mode}' is not permitted for '{clean_target}' "
+            f"in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST ({permitted_modes})."
+        )
+
+    return clean_target, clean_mode
+
+
 class HomeAssistantClimateActuationService:
     """Dedicated, narrowly scoped service for actuating explicitly allowlisted Stage D Home Assistant climate entities.
 
@@ -1167,7 +1267,7 @@ class HomeAssistantClimateActuationService:
             access_token=access_token,
         )
         self._http_client = http_client
-        self._base_url = (base_url or settings.HOME_ASSISTANT_BASE_URL).strip().rstrip("/")
+        self._base_url = self._readonly_client._base_url
         self._access_token = access_token if access_token is not None else settings.HOME_ASSISTANT_ACCESS_TOKEN
         self._timeout = settings.HOME_ASSISTANT_ACTUATION_TIMEOUT_SECONDS
         self._dispatched_executions: set[str] = set()
@@ -2265,4 +2365,671 @@ class HomeAssistantClimateActuationService:
                 "attempts": attempts,
                 "physical_device_connectivity_claimed": False,
             },
+        )
+
+
+    async def create_fan_mode_plan(
+        self,
+        target_entity_id: str,
+        target_fan_mode: str,
+    ) -> ClimateFanModeActuationPlan:
+        """Create a structured climate fan-mode actuation plan without causing any physical action."""
+        valid_entity_id, valid_mode = validate_climate_fan_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_fan_mode=target_fan_mode,
+        )
+        feasibility = await self._climate_service.assess_fan_mode_feasibility(
+            target_entity_id=valid_entity_id,
+            target_fan_mode=valid_mode,
+        )
+
+        now = datetime.now(timezone.utc)
+        expires_at = (now + timedelta(minutes=5)).isoformat()
+        plan_id = (
+            "plan_climate_fan_mode_act_"
+            f"{hashlib.sha256((valid_entity_id + valid_mode + now.isoformat()).encode('utf-8')).hexdigest()[:16]}"
+        )
+
+        return ClimateFanModeActuationPlan(
+            plan_id=plan_id,
+            entity_id=valid_entity_id,
+            requested_fan_mode=valid_mode,
+            current_fan_mode=feasibility.current_fan_mode,
+            fan_modes=feasibility.fan_modes,
+            supported_features=feasibility.supported_features,
+            service="climate.set_fan_mode",
+            state_readiness=feasibility.readiness_status,
+            is_mutation_needed=feasibility.is_mutation_needed,
+            preconditions=feasibility.preconditions,
+            expected_postconditions=feasibility.expected_postconditions,
+            input_digest=feasibility.input_digest,
+            expires_at=expires_at,
+            data_classification=feasibility.data_classification,
+            is_mutation_performed=False,
+            physical_device_connectivity_claimed=False,
+        )
+
+    async def dispatch_fan_mode_actuation(
+        self,
+        target_entity_id: str,
+        target_fan_mode: str,
+        execution_id: str | None = None,
+        expected_current_fan_mode: str | None = None,
+        expected_fan_modes: list[str] | None = None,
+        expected_supported_features: int | None = None,
+        expected_fan_mode_allowlist_digest: str | None = None,
+        skip_if_already_in_state: bool = True,
+        execution_deadline: float | None = None,
+        db: Any = None,
+        release_lock_on_accept: bool = True,
+    ) -> dict[str, Any]:
+        """Dispatch at most one authenticated mutation request to Home Assistant climate.set_fan_mode.
+
+        Retries are strictly prohibited.
+        """
+        if execution_id and execution_id in self._dispatched_executions:
+            raise AuthorizationError(
+                f"Execution '{execution_id}' has already been dispatched. Replay is strictly prohibited."
+            )
+
+        valid_entity_id, valid_mode = validate_climate_fan_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_fan_mode=target_fan_mode,
+        )
+
+        lock_repo = None
+        lock_token: str | None = None
+        lock_busy_ms: int | None = 2000
+        if db is not None:
+            from pico.repositories.ha_dispatch_lock_repo import HomeAssistantDispatchLockRepository
+
+            lock_repo = HomeAssistantDispatchLockRepository(db)
+            lease_seconds = 30.0
+            if execution_deadline is not None:
+                rem = max(0.05, execution_deadline - asyncio.get_running_loop().time())
+                lease_seconds = rem + 15.0
+                lock_busy_ms = min(1000, max(50, int(rem * 500)))
+            lock_token = lock_repo.acquire_lock(
+                entity_id=valid_entity_id,
+                execution_id=execution_id or "direct",
+                lease_seconds=lease_seconds,
+                reason=f"Fan-mode dispatch for '{valid_entity_id}' -> '{valid_mode}'",
+                busy_timeout_ms=lock_busy_ms,
+            )
+            if lock_token is None:
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": (
+                        f"Climate entity '{valid_entity_id}' is currently locked by another active dispatch "
+                        "or unresolved uncertain_hold."
+                    ),
+                    "reported_fan_mode": None,
+                    "fan_modes": [],
+                    "supported_features": None,
+                }
+
+        def _lock_busy_ms() -> int:
+            if execution_deadline is not None:
+                rem = max(0.05, execution_deadline - asyncio.get_running_loop().time())
+                return min(1000, max(50, int(rem * 500)))
+            return 2000
+
+        def _release_held_lock() -> None:
+            if lock_repo is not None and lock_token is not None:
+                lock_repo.release_lock(
+                    entity_id=valid_entity_id,
+                    owner_token=lock_token,
+                    busy_timeout_ms=_lock_busy_ms(),
+                )
+
+        def _bound_diag_modes(modes: list[str]) -> list[str]:
+            bounded: list[str] = []
+            for m in modes[:16]:
+                if len(json.dumps(bounded + [m]).encode("utf-8")) > 512:
+                    break
+                bounded.append(m)
+            return bounded
+
+        post_started = False
+        try:
+            if expected_fan_mode_allowlist_digest is not None:
+                current_allowlist = validate_climate_fan_mode_allowlist(allowlist=validate_climate_allowlist())
+                if valid_entity_id not in current_allowlist:
+                    _release_held_lock()
+                    return {
+                        "dispatched": False,
+                        "service": "climate.set_fan_mode",
+                        "entity_id": valid_entity_id,
+                        "target_fan_mode": valid_mode,
+                        "http_status": None,
+                        "dispatch_status": "blocked_precondition",
+                        "reason": (
+                            f"Target entity '{valid_entity_id}' is no longer in "
+                            "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+                        ),
+                        "reported_fan_mode": None,
+                        "fan_modes": [],
+                        "supported_features": None,
+                    }
+                current_digest = compute_climate_fan_mode_allowlist_digest(
+                    valid_entity_id, current_allowlist[valid_entity_id]
+                )
+                if not hmac.compare_digest(current_digest, expected_fan_mode_allowlist_digest):
+                    _release_held_lock()
+                    return {
+                        "dispatched": False,
+                        "service": "climate.set_fan_mode",
+                        "entity_id": valid_entity_id,
+                        "target_fan_mode": valid_mode,
+                        "http_status": None,
+                        "dispatch_status": "blocked_precondition",
+                        "reason": (
+                            f"Stale fan-mode allowlist detected before dispatch for '{valid_entity_id}': "
+                            "allowlist digest changed since approval."
+                        ),
+                        "reported_fan_mode": None,
+                        "fan_modes": [],
+                        "supported_features": None,
+                    }
+
+            min_settle = 0.05
+            # Fresh pre-dispatch authoritative feasibility inspection (performed while entity lock is held)
+            try:
+                if execution_deadline is not None:
+                    remaining_preflight = execution_deadline - asyncio.get_running_loop().time()
+                    if remaining_preflight <= min_settle:
+                        _release_held_lock()
+                        return {
+                            "dispatched": False,
+                            "service": "climate.set_fan_mode",
+                            "entity_id": valid_entity_id,
+                            "target_fan_mode": valid_mode,
+                            "http_status": None,
+                            "dispatch_status": "blocked_precondition",
+                            "reason": "Insufficient remaining execution budget before preflight inspection.",
+                            "reported_fan_mode": None,
+                            "fan_modes": [],
+                            "supported_features": None,
+                        }
+                    plan = await asyncio.wait_for(
+                        self._climate_service.assess_fan_mode_feasibility(
+                            target_entity_id=valid_entity_id,
+                            target_fan_mode=valid_mode,
+                        ),
+                        timeout=remaining_preflight,
+                    )
+                else:
+                    plan = await self._climate_service.assess_fan_mode_feasibility(
+                        target_entity_id=valid_entity_id,
+                        target_fan_mode=valid_mode,
+                    )
+            except asyncio.TimeoutError:
+                _release_held_lock()
+                logger.warning("Pre-dispatch fan-mode feasibility check timed out for '%s'", valid_entity_id)
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": (
+                        f"Pre-dispatch fan-mode feasibility assessment timed out for '{valid_entity_id}' "
+                        "before dispatch."
+                    ),
+                    "reported_fan_mode": None,
+                    "fan_modes": [],
+                    "supported_features": None,
+                }
+            except Exception as exc:
+                _release_held_lock()
+                logger.warning("Pre-dispatch check failed for climate fan-mode entity '%s': %s", valid_entity_id, exc)
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": (
+                        f"Pre-dispatch fan-mode feasibility assessment failed for '{valid_entity_id}' "
+                        f"({type(exc).__name__}): {str(exc)[:256]}"
+                    ),
+                    "reported_fan_mode": None,
+                    "fan_modes": [],
+                    "supported_features": None,
+                }
+
+            if plan.readiness_status not in ("ready", "already_satisfied"):
+                _release_held_lock()
+                reason_str = ("; ".join(plan.reasons) if plan.reasons else f"Status: {plan.readiness_status}")[:400]
+                logger.warning(
+                    "Pre-dispatch check: climate fan-mode entity '%s' feasibility check failed: %s",
+                    valid_entity_id,
+                    reason_str,
+                )
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": (
+                        f"Pre-dispatch fan-mode check failed with status '{plan.readiness_status}': {reason_str}"
+                    )[:512],
+                    "reported_fan_mode": None,
+                    "fan_modes": _bound_diag_modes(plan.fan_modes),
+                    "supported_features": plan.supported_features,
+                }
+
+            if expected_current_fan_mode is not None and plan.current_fan_mode != expected_current_fan_mode:
+                _release_held_lock()
+                reason = (
+                    f"Stale state detected before dispatch for '{valid_entity_id}': "
+                    f"expected current fan_mode '{expected_current_fan_mode}', "
+                    f"but authoritative state reports '{plan.current_fan_mode}'."
+                )[:512]
+                logger.warning(reason)
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": reason,
+                    "reported_fan_mode": None,
+                    "fan_modes": _bound_diag_modes(plan.fan_modes),
+                    "supported_features": plan.supported_features,
+                }
+
+            if expected_fan_modes is not None and set(plan.fan_modes) != set(expected_fan_modes):
+                _release_held_lock()
+                reason = (
+                    f"Stale metadata detected before dispatch for '{valid_entity_id}': "
+                    f"advertised fan_modes changed from {len(expected_fan_modes)} to {len(plan.fan_modes)} modes."
+                )
+                logger.warning(reason)
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": reason,
+                    "reported_fan_mode": None,
+                    "fan_modes": _bound_diag_modes(plan.fan_modes),
+                    "supported_features": plan.supported_features,
+                }
+
+            if expected_supported_features is not None and plan.supported_features != expected_supported_features:
+                _release_held_lock()
+                reason = (
+                    f"Stale capability metadata detected before dispatch for '{valid_entity_id}': "
+                    f"supported_features changed from {expected_supported_features} to {plan.supported_features}."
+                )
+                logger.warning(reason)
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "blocked_precondition",
+                    "reason": reason,
+                    "reported_fan_mode": None,
+                    "fan_modes": _bound_diag_modes(plan.fan_modes),
+                    "supported_features": plan.supported_features,
+                }
+
+            if skip_if_already_in_state and plan.readiness_status == "already_satisfied":
+                _release_held_lock()
+                logger.info(
+                    "Pre-dispatch check: climate entity '%s' is already in fan mode '%s'. Mutation skipped.",
+                    valid_entity_id,
+                    valid_mode,
+                )
+                return {
+                    "dispatched": False,
+                    "service": "climate.set_fan_mode",
+                    "entity_id": valid_entity_id,
+                    "target_fan_mode": valid_mode,
+                    "http_status": None,
+                    "dispatch_status": "already_satisfied",
+                    "reason": f"Target climate entity '{valid_entity_id}' is already in fan mode '{valid_mode}'.",
+                    "reported_fan_mode": plan.current_fan_mode,
+                    "fan_modes": _bound_diag_modes(plan.fan_modes),
+                    "supported_features": plan.supported_features,
+                }
+
+            if execution_deadline is not None:
+                remaining_post = execution_deadline - asyncio.get_running_loop().time()
+                settle_margin = min(0.5, max(min_settle, remaining_post * 0.15))
+                max_post_budget = remaining_post - settle_margin
+                if max_post_budget <= 0.01:
+                    _release_held_lock()
+                    return {
+                        "dispatched": False,
+                        "service": "climate.set_fan_mode",
+                        "entity_id": valid_entity_id,
+                        "target_fan_mode": valid_mode,
+                        "http_status": None,
+                        "dispatch_status": "blocked_precondition",
+                        "reason": "Insufficient remaining execution budget for dispatch.",
+                        "reported_fan_mode": None,
+                        "fan_modes": _bound_diag_modes(plan.fan_modes),
+                        "supported_features": plan.supported_features,
+                    }
+                post_timeout = min(self._timeout, max_post_budget)
+            else:
+                post_timeout = self._timeout
+
+            # Atomic replay check-and-add with no intervening await before POST
+            if execution_id:
+                if execution_id in self._dispatched_executions:
+                    _release_held_lock()
+                    raise AuthorizationError(
+                        f"Execution '{execution_id}' has already been dispatched. Replay is strictly prohibited."
+                    )
+                self._dispatched_executions.add(execution_id)
+
+            url = f"{self._base_url}/api/services/climate/set_fan_mode"
+            headers = self._get_headers()
+            payload = {
+                "entity_id": valid_entity_id,
+                "fan_mode": valid_mode,
+            }
+            owns_client = self._http_client is None
+            client = (
+                self._http_client
+                if self._http_client is not None
+                else httpx.AsyncClient(timeout=post_timeout, follow_redirects=False)
+            )
+            if lock_repo is not None and lock_token is not None:
+                if not lock_repo.mark_dispatching(
+                    entity_id=valid_entity_id,
+                    owner_token=lock_token,
+                    busy_timeout_ms=_lock_busy_ms(),
+                ):
+                    if owns_client:
+                        await client.aclose()
+                    raise AuthorizationError(
+                        f"Lost entity dispatch lock ownership for '{valid_entity_id}' before POST."
+                    )
+            post_started = True
+        except BaseException:
+            if not post_started:
+                _release_held_lock()
+            raise
+        try:
+            resp = await asyncio.wait_for(
+                client.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=post_timeout,
+                    follow_redirects=False,
+                ),
+                timeout=post_timeout,
+            )
+            if resp.status_code in (401, 403):
+                _release_held_lock()
+                raise AuthorizationError("Home Assistant rejected climate fan-mode actuation credentials (401/403).")
+            if not (200 <= resp.status_code < 300):
+                _release_held_lock()
+                raise ConnectionError(
+                    f"Home Assistant returned unexpected HTTP status on service dispatch: {resp.status_code}"
+                )
+
+            if release_lock_on_accept:
+                _release_held_lock()
+            return {
+                "dispatched": True,
+                "service": "climate.set_fan_mode",
+                "entity_id": valid_entity_id,
+                "target_fan_mode": valid_mode,
+                "http_status": resp.status_code,
+                "dispatch_status": "accepted",
+                "reported_fan_mode": None,
+                "fan_modes": plan.fan_modes[:16],
+                "fan_modes_count": len(plan.fan_modes),
+                "supported_features": plan.supported_features,
+                "lock_token": lock_token,
+            }
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            uncertain_hold_persisted = False
+            uncertain_hold_error: str | None = None
+            if lock_repo is not None and lock_token is not None:
+                try:
+                    uncertain_hold_persisted = bool(
+                        lock_repo.mark_uncertain_hold(
+                            entity_id=valid_entity_id,
+                            owner_token=lock_token,
+                            reason=f"Ambiguous dispatch timeout after {post_timeout}s for '{valid_entity_id}'.",
+                            busy_timeout_ms=_lock_busy_ms(),
+                        )
+                    )
+                    if not uncertain_hold_persisted:
+                        uncertain_hold_error = "mark_uncertain_hold updated 0 rows"
+                except Exception as hold_exc:
+                    uncertain_hold_error = f"{type(hold_exc).__name__}: {str(hold_exc)[:128]}"
+                    logger.error(
+                        "Failed to persist uncertain_hold for '%s' after dispatch timeout: %s",
+                        valid_entity_id,
+                        uncertain_hold_error,
+                    )
+            logger.warning(
+                "Climate fan-mode actuation dispatch timed out after %ss for %s",
+                post_timeout,
+                valid_entity_id,
+            )
+            timeout_payload: dict[str, Any] = {
+                "dispatched": True,
+                "service": "climate.set_fan_mode",
+                "entity_id": valid_entity_id,
+                "target_fan_mode": valid_mode,
+                "http_status": None,
+                "dispatch_status": "timeout_uncertain",
+                "reported_fan_mode": None,
+                "fan_modes": plan.fan_modes[:16],
+                "fan_modes_count": len(plan.fan_modes),
+                "supported_features": plan.supported_features,
+                "lock_token": lock_token,
+                "uncertain_hold_persisted": uncertain_hold_persisted,
+            }
+            if uncertain_hold_error is not None:
+                timeout_payload["uncertain_hold_error"] = uncertain_hold_error
+            return timeout_payload
+        except httpx.RequestError as exc:
+            if isinstance(exc, httpx.ConnectError):
+                try:
+                    _release_held_lock()
+                except Exception as rel_exc:
+                    logger.error(
+                        "Failed to release lock for '%s' after ConnectError: %s",
+                        valid_entity_id,
+                        type(rel_exc).__name__,
+                    )
+            elif lock_repo is not None and lock_token is not None:
+                try:
+                    lock_repo.mark_uncertain_hold(
+                        entity_id=valid_entity_id,
+                        owner_token=lock_token,
+                        reason=f"Ambiguous dispatch transport error ({type(exc).__name__}) for '{valid_entity_id}'.",
+                        busy_timeout_ms=_lock_busy_ms(),
+                    )
+                except Exception as hold_exc:
+                    logger.error(
+                        "Failed to persist uncertain_hold for '%s' after transport error: %s",
+                        valid_entity_id,
+                        type(hold_exc).__name__,
+                    )
+            logger.error("Climate fan-mode actuation dispatch failed: %s", type(exc).__name__)
+            raise ConnectionError(f"Climate fan-mode actuation dispatch failed: {type(exc).__name__}")
+        except asyncio.CancelledError:
+            if lock_repo is not None and lock_token is not None:
+                try:
+                    lock_repo.mark_uncertain_hold(
+                        entity_id=valid_entity_id,
+                        owner_token=lock_token,
+                        reason=f"Ambiguous cancelled dispatch for '{valid_entity_id}'.",
+                        busy_timeout_ms=_lock_busy_ms(),
+                    )
+                except Exception as hold_exc:
+                    logger.error(
+                        "Failed to persist uncertain_hold for '%s' after cancellation: %s",
+                        valid_entity_id,
+                        type(hold_exc).__name__,
+                    )
+            raise
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    async def verify_fan_mode_state(
+        self,
+        target_entity_id: str,
+        expected_fan_mode: str,
+        max_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> VerificationResult:
+        """Independently verify reported entity fan_mode using read-only path.
+
+        Bounded polling against a single monotonic deadline: stops when reported fan_mode matches or deadline expires.
+        Zero state-changing requests are made.
+        """
+        valid_entity_id, valid_mode = validate_climate_fan_mode_actuation_preconditions(
+            target_entity_id=target_entity_id,
+            target_fan_mode=expected_fan_mode,
+        )
+        timeout = max_timeout if max_timeout is not None else settings.HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS
+        interval = (
+            poll_interval
+            if poll_interval is not None
+            else settings.HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS
+        )
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValidationError(
+                f"Invalid verification max_timeout ({timeout!r}): must be a finite number > 0."
+            )
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or interval <= 0
+        ):
+            raise ValidationError(
+                f"Invalid verification poll_interval ({interval!r}): must be a finite number > 0."
+            )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_mode: str | None = None
+        diagnostic_status: str | None = None
+        attempts = 0
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+
+            attempts += 1
+            try:
+                raw = await asyncio.wait_for(
+                    self._readonly_client.get_state(valid_entity_id),
+                    timeout=remaining,
+                )
+                if loop.time() > deadline:
+                    diagnostic_status = "deadline_exceeded"
+                    break
+                if not isinstance(raw, dict):
+                    diagnostic_status = "invalid_response"
+                elif raw.get("entity_id") != valid_entity_id:
+                    diagnostic_status = "entity_mismatch"
+                else:
+                    raw_state = raw.get("state")
+                    attrs = raw.get("attributes")
+                    if not isinstance(raw_state, str) or not raw_state.strip():
+                        diagnostic_status = "missing_state"
+                    elif raw_state.strip().lower() in ("unavailable", "unreachable", "unknown"):
+                        diagnostic_status = f"entity_state:{raw_state.strip()[:32]}"
+                    elif not isinstance(attrs, dict):
+                        diagnostic_status = "missing_attributes"
+                    else:
+                        try:
+                            features = validate_fan_mode_supported_features(attrs.get("supported_features"))
+                            if (features & HA_CLIMATE_FEATURE_FAN_MODE) == 0:
+                                diagnostic_status = "unsupported_capability"
+                            else:
+                                observed_modes = validate_observed_fan_modes(attrs.get("fan_modes"))
+                                raw_fan_mode = attrs.get("fan_mode")
+                                if not isinstance(raw_fan_mode, str) or not raw_fan_mode.strip():
+                                    diagnostic_status = "missing_fan_mode"
+                                else:
+                                    reported = validate_fan_mode_value(raw_fan_mode, field_name="fan_mode")
+                                    last_mode = reported
+                                    diagnostic_status = None
+                                    if (
+                                        reported.lower() not in ("unavailable", "unreachable", "unknown")
+                                        and reported in observed_modes
+                                        and reported == valid_mode
+                                    ):
+                                        return VerificationResult(
+                                            passed=True,
+                                            details={
+                                                "entity_id": valid_entity_id,
+                                                "expected_fan_mode": valid_mode,
+                                                "reported_fan_mode": reported,
+                                                "fan_modes": observed_modes[:16],
+                                                "fan_modes_count": len(observed_modes),
+                                                "supported_features": features,
+                                                "attempts": attempts,
+                                                "physical_device_connectivity_claimed": False,
+                                            },
+                                        )
+                        except ValidationError:
+                            diagnostic_status = "metadata_invalid"
+            except asyncio.TimeoutError:
+                diagnostic_status = "verification_timeout"
+                break
+            except Exception as exc:
+                diagnostic_status = f"read_error:{type(exc).__name__}"
+
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+
+            await asyncio.sleep(min(interval, remaining))
+
+        observed_desc = last_mode if last_mode is not None else (diagnostic_status or "unknown")
+        details: dict[str, Any] = {
+            "entity_id": valid_entity_id,
+            "expected_fan_mode": valid_mode,
+            "reported_fan_mode": last_mode,
+            "attempts": attempts,
+            "physical_device_connectivity_claimed": False,
+        }
+        if diagnostic_status is not None:
+            details["diagnostic_status"] = diagnostic_status
+
+        return VerificationResult(
+            passed=False,
+            reason=(
+                f"State verification failed for climate entity '{valid_entity_id}': "
+                f"expected fan_mode '{valid_mode}', but observed '{observed_desc}' "
+                f"after {attempts} attempts ({timeout}s)."
+            ),
+            details=details,
         )

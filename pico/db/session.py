@@ -369,9 +369,12 @@ def apply_pending_migrations(target_database_url: str | None = None) -> None:
 
             # 1. If database is already tracked by Alembic, inspect current revision
             if "alembic_version" in table_names:
+                from alembic.script import ScriptDirectory
+
+                heads = ScriptDirectory.from_config(alembic_cfg).get_heads()
                 with check_engine.connect() as conn:
                     current_rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-                if current_rev == "c3d4e5f6a7b8":
+                if len(heads) == 1 and current_rev == heads[0]:
                     logger.info("Database on %s already migrated to head revision %s.", db_url, current_rev)
                     return
 

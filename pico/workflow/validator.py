@@ -14,6 +14,7 @@ MAX_INPUT_TEMPLATE_BYTES = 65536
 DEDICATED_ONLY_WORKFLOW_EXCLUDED_CAPABILITIES: frozenset[str] = frozenset(
     {
         "homeassistant.allowlisted_climate_mode_actuate",
+        "homeassistant.allowlisted_climate_fan_mode_actuate",
     }
 )
 

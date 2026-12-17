@@ -84,9 +84,14 @@ class HomeAssistantClient:
         if scheme not in ("http", "https"):
             raise ValidationError(f"Invalid Home Assistant base URL scheme '{scheme}'. Must be http or https.")
 
-        # Reject query parameters and fragments that could alter target or confuse URL resolution
+        # Reject query parameters, fragments, and unsupported path prefixes
         if parsed.query or parsed.fragment:
             raise ValidationError("Invalid Home Assistant base URL: query parameters and fragments are prohibited.")
+        if parsed.path and parsed.path not in ("/",):
+            raise ValidationError(
+                f"Invalid Home Assistant base URL path '{parsed.path}': "
+                "path prefixes are unsupported; configure a host-only base URL."
+            )
 
         # Validate port
         try:
@@ -114,9 +119,8 @@ class HomeAssistantClient:
                 )
             logger.warning("INSECURE TRANSPORT: Plaintext Home Assistant HTTP connection allowed to non-loopback host by operator opt-in.")
 
-        clean_netloc = host
-        if port:
-            clean_netloc = f"{clean_netloc}:{port}"
+        formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        clean_netloc = f"{formatted_host}:{port}" if port else formatted_host
         return f"{scheme}://{clean_netloc}"
 
 

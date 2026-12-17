@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 from sqlalchemy.orm import Session
 
-from pico.capabilities.base import BaseCapability, ExecutionContext
+from pico.capabilities.base import BaseCapability, ExecutionContext, VerificationResult
 from pico.capabilities.registry import CapabilityRegistry, registry as default_registry
 from pico.core.config import settings
 from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
@@ -17,6 +17,23 @@ from pico.repositories.tool_execution_repo import ToolExecutionRepository
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _constant_time_secret_match(supplied_token: Any, configured_secret: Any) -> bool:
+    """Compare a supplied approval token against a configured secret in constant time over UTF-8 bytes."""
+    if not isinstance(supplied_token, str) or not isinstance(configured_secret, str):
+        return False
+    clean_supplied = supplied_token.strip()
+    clean_secret = configured_secret.strip()
+    if not clean_supplied or not clean_secret:
+        return False
+    try:
+        return secrets.compare_digest(
+            clean_supplied.encode("utf-8"),
+            clean_secret.encode("utf-8"),
+        )
+    except Exception:
+        return False
 
 
 def compute_input_digest(input_data: dict[str, Any]) -> str:
@@ -198,10 +215,9 @@ class ToolExecutionEngine:
         is_consequential = bool(capability.metadata.consequential) if capability else True
 
         if is_consequential:
-            configured_secret = (settings.APPROVAL_SECRET_TOKEN or "").strip()
             if authenticated_principal == "local_operator":
                 recorded_principal = "local_operator"
-            elif not configured_secret or not approval_token or not secrets.compare_digest(approval_token, configured_secret):
+            elif not _constant_time_secret_match(approval_token, settings.APPROVAL_SECRET_TOKEN):
                 self.ledger_repo.append(
                     event_type="approval_denied",
                     execution_id=execution.id,
@@ -219,6 +235,7 @@ class ToolExecutionEngine:
                         "homeassistant.allowlisted_climate_setpoint_actuate",
                         "homeassistant.allowlisted_climate_dual_setpoint_actuate",
                         "homeassistant.allowlisted_climate_mode_actuate",
+                        "homeassistant.allowlisted_climate_fan_mode_actuate",
                     )
                     else "Application launch"
                     if execution.capability_id == "os.launch_application"
@@ -233,7 +250,7 @@ class ToolExecutionEngine:
                 recorded_principal = "authenticated_token_holder"
         elif authenticated_principal:
             recorded_principal = authenticated_principal
-        elif approval_token and settings.APPROVAL_SECRET_TOKEN and secrets.compare_digest(approval_token, settings.APPROVAL_SECRET_TOKEN):
+        elif _constant_time_secret_match(approval_token, settings.APPROVAL_SECRET_TOKEN):
             recorded_principal = "authenticated_token_holder"
         else:
             # Fallback for internal direct-engine non-consequential invocations
@@ -368,6 +385,7 @@ class ToolExecutionEngine:
                 "homeassistant.allowlisted_climate_setpoint_actuate",
                 "homeassistant.allowlisted_climate_dual_setpoint_actuate",
                 "homeassistant.allowlisted_climate_mode_actuate",
+                "homeassistant.allowlisted_climate_fan_mode_actuate",
             ):
                 from pico.homeassistant.actuation import validate_approval_secret_configuration
                 try:
@@ -612,6 +630,93 @@ class ToolExecutionEngine:
                             "target_entity_id": target_entity,
                             "bound_mode_allowlist_digest": bound_mode_digest,
                             "current_mode_allowlist_digest": curr_mode_digest,
+                        },
+                    )
+
+            elif execution.capability_id == "homeassistant.allowlisted_climate_fan_mode_actuate":
+                from pico.homeassistant.climate import (
+                    compute_climate_fan_mode_allowlist_digest,
+                    validate_climate_allowlist,
+                    validate_climate_fan_mode_allowlist,
+                )
+
+                target_entity = validated_input_snapshot.get("target_entity_id", "")
+                target_fan_mode = validated_input_snapshot.get("target_fan_mode", "")
+                bound_fan_mode_digest = validated_input_snapshot.get("expected_fan_mode_allowlist_digest")
+
+                # 1. Re-verify target entity remains in climate allowlist
+                try:
+                    current_allowlist = validate_climate_allowlist()
+                except Exception as exc:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=f"Approval invalidated: Climate allowlist is invalid or unconfigured at dispatch: {exc}",
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                if target_entity not in current_allowlist:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            f"Approval invalidated: Target climate entity '{target_entity}' "
+                            "is not allowlisted at dispatch."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                # 2. Re-verify server-side fan-mode allowlist and digest binding
+                try:
+                    current_fan_mode_allowlist = validate_climate_fan_mode_allowlist(allowlist=current_allowlist)
+                    permitted_modes = current_fan_mode_allowlist.get(target_entity)
+                    curr_fan_mode_digest = (
+                        compute_climate_fan_mode_allowlist_digest(target_entity, permitted_modes)
+                        if permitted_modes is not None
+                        else None
+                    )
+                except Exception as exc:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            "Approval invalidated: Climate fan-mode allowlist configuration "
+                            f"is invalid at dispatch: {exc}"
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={"target_entity_id": target_entity},
+                    )
+
+                if permitted_modes is None or target_fan_mode not in permitted_modes:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            f"Approval invalidated: Target fan mode '{target_fan_mode}' for entity '{target_entity}' "
+                            "is no longer permitted in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={
+                            "target_entity_id": target_entity,
+                            "target_fan_mode": target_fan_mode,
+                        },
+                    )
+
+                if curr_fan_mode_digest != bound_fan_mode_digest:
+                    self._invalidate_approval_for_policy_rejection(
+                        execution=execution,
+                        expected_digest=recomputed_digest,
+                        reason=(
+                            "Approval invalidated: Climate fan-mode allowlist configuration for entity "
+                            f"'{target_entity}' was modified after approval was granted."
+                        ),
+                        correlation_id=correlation_id,
+                        extra_payload={
+                            "target_entity_id": target_entity,
+                            "bound_fan_mode_allowlist_digest": bound_fan_mode_digest,
+                            "current_fan_mode_allowlist_digest": curr_fan_mode_digest,
                         },
                     )
 
@@ -989,8 +1094,22 @@ class ToolExecutionEngine:
                 )
 
         if not result.success:
+            bounded_failed_output = result.output_data
+            if bounded_failed_output:
+                failed_bytes = len(json.dumps(bounded_failed_output).encode("utf-8"))
+                if failed_bytes > capability.metadata.max_output_bytes:
+                    bounded_failed_output = self._build_bounded_fallback_output(
+                        bounded_failed_output,
+                        capability.metadata.max_output_bytes,
+                        error_text=result.error_message,
+                    )
             return await self._handle_execution_failure(
-                execution, capability, result.error_message or "Handler reported failure.", correlation_id, caller_permissions=effective_perms, output_json=result.output_data
+                execution,
+                capability,
+                result.error_message or "Handler reported failure.",
+                correlation_id,
+                caller_permissions=effective_perms,
+                output_json=bounded_failed_output,
             )
 
         # Transition to verifying
@@ -1013,6 +1132,25 @@ class ToolExecutionEngine:
         ver_res = await capability.verify(
             execution.input_json, result.output_data or {}, result.evidence, ctx
         )
+
+        # Post-verification output payload size enforcement
+        if result.output_data:
+            post_out_bytes = len(json.dumps(result.output_data).encode("utf-8"))
+            if post_out_bytes > capability.metadata.max_output_bytes:
+                bounded_err = (
+                    f"Finalized output size ({post_out_bytes} bytes) exceeded limit of "
+                    f"{capability.metadata.max_output_bytes} bytes."
+                )
+                result.output_data = self._build_bounded_fallback_output(
+                    result.output_data,
+                    capability.metadata.max_output_bytes,
+                    error_text=bounded_err,
+                )
+                ver_res = VerificationResult(
+                    passed=False,
+                    reason=bounded_err,
+                    details={"truncated": True, "max_output_bytes": capability.metadata.max_output_bytes},
+                )
 
         if ver_res.passed:
             self.ledger_repo.append(
@@ -1189,3 +1327,41 @@ class ToolExecutionEngine:
             )
             recovered_ids.append(item.id)
         return recovered_ids
+
+    @staticmethod
+    def _build_bounded_fallback_output(
+        raw_output: dict[str, Any],
+        max_bytes: int,
+        *,
+        error_text: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Build a bounded failure output dictionary guaranteed to fit within max_bytes."""
+        candidates: list[dict[str, Any]] = [
+            {
+                "success": False,
+                "entity_id": raw_output.get("entity_id"),
+                "dispatch_status": raw_output.get("dispatch_status"),
+                "verification_status": "failed",
+                "physical_device_connectivity_claimed": False,
+                "truncated": True,
+                **({"error": error_text[:128]} if error_text else {}),
+            },
+            {
+                "success": False,
+                "entity_id": raw_output.get("entity_id"),
+                "dispatch_status": raw_output.get("dispatch_status"),
+                "verification_status": "failed",
+                "truncated": True,
+            },
+            {
+                "success": False,
+                "dispatch_status": raw_output.get("dispatch_status"),
+                "truncated": True,
+            },
+            {"success": False, "truncated": True},
+            {"truncated": True},
+        ]
+        for candidate in candidates:
+            if len(json.dumps(candidate).encode("utf-8")) <= max_bytes:
+                return candidate
+        return None

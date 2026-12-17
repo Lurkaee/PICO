@@ -15,6 +15,7 @@ from pico.core.errors import EntityNotFoundError, ValidationError
 from pico.homeassistant.client import HomeAssistantClient
 from pico.homeassistant.contracts import (
     ClimateDualSetpointPlan,
+    ClimateFanModePlan,
     ClimateModePlan,
     ClimateObservation,
     ClimateSetpointPlan,
@@ -29,6 +30,7 @@ ENTITY_ID_REGEX = re.compile(r"^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$")
 # Home Assistant ClimateEntityFeature bit constants (verified from homeassistant.components.climate.const)
 HA_CLIMATE_FEATURE_TARGET_TEMPERATURE = 1
 HA_CLIMATE_FEATURE_TARGET_TEMPERATURE_RANGE = 2
+HA_CLIMATE_FEATURE_FAN_MODE = 8
 
 # Operating modes compatible with a single target temperature setpoint request.
 # Home Assistant ClimateEntity contract:
@@ -769,6 +771,272 @@ def trusted_climate_mode_snapshot(
 def get_trusted_climate_mode_snapshot() -> TrustedClimateModeSnapshot | None:
     """Retrieve the active server-bound HVAC mode observation snapshot, if any."""
     return _TRUSTED_CLIMATE_MODE_SNAPSHOT.get()
+
+
+RESERVED_STATE_SENTINELS = frozenset({"unavailable", "unreachable", "unknown"})
+MAX_FAN_MODE_NAME_CHARS = 64
+MAX_FAN_MODE_NAME_BYTES = 128
+MAX_OBSERVED_FAN_MODES = 64
+
+
+def validate_fan_mode_value(
+    mode: Any,
+    field_name: str = "fan_mode",
+    *,
+    reject_sentinels: bool = False,
+) -> str:
+    """Validate a single climate fan-mode string, preserving exact case-sensitive semantics.
+
+    Permits legitimate internal spaces (e.g., 'medium low', 'medium high').
+    Rejects non-strings, empty strings, leading/trailing whitespace, control characters,
+    wildcards/unsafe special chars, oversized names, and (when reject_sentinels=True) reserved sentinels.
+    """
+    if not isinstance(mode, str):
+        raise ValidationError(f"{field_name} must be a string; received {type(mode).__name__}.")
+    if mode != mode.strip():
+        raise ValidationError(f"Whitespace variations in {field_name} '{mode}' are prohibited.")
+    clean_mode = mode.strip()
+    if not clean_mode:
+        raise ValidationError(f"{field_name} must be a non-empty string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_mode):
+        raise ValidationError(f"Control characters in {field_name} are prohibited.")
+    if any(ch in clean_mode for ch in ("*", "?", "/", "\\")):
+        raise ValidationError(f"Wildcards or special characters in {field_name} '{clean_mode}' are prohibited.")
+    try:
+        encoded_len = len(clean_mode.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError(f"{field_name} contains invalid non-UTF-8 characters.") from exc
+    if len(clean_mode) > MAX_FAN_MODE_NAME_CHARS or encoded_len > MAX_FAN_MODE_NAME_BYTES:
+        raise ValidationError(
+            f"{field_name} exceeds maximum length ({MAX_FAN_MODE_NAME_CHARS} chars / {MAX_FAN_MODE_NAME_BYTES} bytes)."
+        )
+    if reject_sentinels and clean_mode.lower() in RESERVED_STATE_SENTINELS:
+        raise ValidationError(
+            f"{field_name} '{clean_mode}' is a reserved state sentinel and cannot be used as a target fan mode."
+        )
+    return clean_mode
+
+
+def validate_observed_fan_modes(raw_modes: Any) -> list[str]:
+    """Validate the fan_modes list reported by a Home Assistant climate entity.
+
+    Fails closed if missing, non-list, empty, or containing invalid/duplicate entries.
+    """
+    if not isinstance(raw_modes, (list, tuple)) or len(raw_modes) == 0:
+        raise ValidationError("Entity reported missing, non-list, or empty 'fan_modes' metadata.")
+    if len(raw_modes) > MAX_OBSERVED_FAN_MODES:
+        raise ValidationError(
+            f"Entity reported {len(raw_modes)} 'fan_modes', exceeding maximum of {MAX_OBSERVED_FAN_MODES}."
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in raw_modes:
+        clean_mode = validate_fan_mode_value(item, field_name="fan_modes entry")
+        if clean_mode in seen:
+            raise ValidationError(f"Duplicate entry '{clean_mode}' in entity 'fan_modes' metadata.")
+        seen.add(clean_mode)
+        validated.append(clean_mode)
+    return validated
+
+
+def validate_fan_mode_supported_features(raw_features: Any) -> int:
+    """Validate supported_features bitmask strictly, rejecting booleans, floats, strings, and negatives."""
+    if raw_features is None or isinstance(raw_features, bool) or not isinstance(raw_features, int):
+        raise ValidationError(
+            f"Entity 'supported_features' must be a non-negative integer; received {type(raw_features).__name__}."
+        )
+    if raw_features < 0:
+        raise ValidationError(f"Entity 'supported_features' cannot be negative ({raw_features}).")
+    return raw_features
+
+
+def validate_climate_fan_mode_allowlist(
+    raw_config: Any | None = None,
+    allowlist: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Validate and normalize operator-controlled per-entity climate fan-mode allowlist.
+
+    Invariants:
+    1. Empty or missing configuration fails closed with ValidationError.
+    2. Must map exact 'climate.*' entity IDs to non-empty lists of exact mode strings.
+    3. No wildcards, regex, prefixes, partial matching, or duplicate keys/modes.
+    4. Each configured entity must also belong to HOME_ASSISTANT_CLIMATE_ALLOWLIST.
+    """
+    if raw_config is None:
+        raw_config = getattr(settings, "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST", "{}")
+
+    if isinstance(raw_config, str):
+        clean_str = raw_config.strip()
+        if not clean_str or clean_str == "{}":
+            raise ValidationError(
+                "Climate fan-mode allowlist is empty or unconfigured (HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST)."
+            )
+
+        def check_duplicate_keys(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+            res: dict[Any, Any] = {}
+            for k, v in pairs:
+                if k in res:
+                    raise ValidationError(
+                        f"Duplicate entity ID '{k}' in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+                    )
+                res[k] = v
+            return res
+
+        try:
+            parsed = json.loads(clean_str, object_pairs_hook=check_duplicate_keys)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"Malformed JSON in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST: {exc}")
+    elif isinstance(raw_config, dict):
+        parsed = raw_config
+    else:
+        raise ValidationError(
+            "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST must be a JSON object mapping entity IDs to mode lists."
+        )
+
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValidationError(
+            "HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST must be a non-empty JSON object "
+            "mapping entity IDs to mode lists."
+        )
+
+    if allowlist is None:
+        allowlist = validate_climate_allowlist()
+
+    validated: dict[str, list[str]] = {}
+    for entity_id, raw_modes in parsed.items():
+        if not isinstance(entity_id, str):
+            raise ValidationError(
+                f"Fan-mode allowlist entity ID keys must be strings; received {type(entity_id).__name__}"
+            )
+        if entity_id != entity_id.strip():
+            raise ValidationError(
+                f"Whitespace variations in fan-mode allowlist entity ID '{entity_id}' are prohibited."
+            )
+        clean_id = entity_id.strip()
+        if not clean_id:
+            raise ValidationError("Empty entity ID string in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST.")
+        if any(ch in clean_id for ch in ("*", "?", "/", "\\")):
+            raise ValidationError(
+                f"Wildcards or special characters in fan-mode allowlist entity ID '{clean_id}' are prohibited."
+            )
+        if not clean_id.startswith("climate."):
+            domain = clean_id.split(".", 1)[0]
+            raise ValidationError(
+                f"Configured entity '{clean_id}' is in domain '{domain}'. "
+                "Climate fan-mode allowlist is strictly restricted to 'climate.*' entities."
+            )
+        if not ENTITY_ID_REGEX.match(clean_id):
+            raise ValidationError(
+                f"Invalid entity ID format '{clean_id}' in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+            )
+        if clean_id not in allowlist:
+            raise ValidationError(
+                f"Configured climate fan-mode allowlist entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_ALLOWLIST."
+            )
+
+        if not isinstance(raw_modes, (list, tuple)) or len(raw_modes) == 0:
+            raise ValidationError(
+                f"Mode list for '{clean_id}' in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST "
+                "must be a non-empty list of strings."
+            )
+
+        modes_list: list[str] = []
+        seen_modes: set[str] = set()
+        for mode in raw_modes:
+            clean_mode = validate_fan_mode_value(
+                mode,
+                field_name=f"fan-mode allowlist entry for '{clean_id}'",
+                reject_sentinels=True,
+            )
+            if clean_mode in seen_modes:
+                raise ValidationError(
+                    f"Duplicate fan mode '{clean_mode}' for entity '{clean_id}' "
+                    "in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."
+                )
+            seen_modes.add(clean_mode)
+            modes_list.append(clean_mode)
+
+        validated[clean_id] = modes_list
+
+    return validated
+
+
+def compute_climate_fan_mode_allowlist_digest(entity_id: str, permitted_modes: list[str]) -> str:
+    """Compute a deterministic SHA-256 digest of the server-side fan-mode allowlist for an entity."""
+    payload = {
+        "entity_id": entity_id,
+        "permitted_fan_modes": sorted(permitted_modes),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class TrustedClimateFanModeSnapshot:
+    """Server-only observation snapshot bound during the dedicated fan-mode actuation proposal path."""
+
+    entity_id: str
+    target_fan_mode: str
+    current_fan_mode: str
+    fan_modes: tuple[str, ...]
+    supported_features: int
+
+
+_TRUSTED_CLIMATE_FAN_MODE_SNAPSHOT: ContextVar[TrustedClimateFanModeSnapshot | None] = ContextVar(
+    "pico_trusted_climate_fan_mode_snapshot",
+    default=None,
+)
+
+
+@contextmanager
+def trusted_climate_fan_mode_snapshot(
+    *,
+    entity_id: str,
+    target_fan_mode: str,
+    current_fan_mode: str,
+    fan_modes: list[str] | tuple[str, ...],
+    supported_features: int,
+) -> Iterator[TrustedClimateFanModeSnapshot]:
+    """Bind a server-observed climate fan-mode snapshot for the current execution submission scope only."""
+    clean_entity = entity_id.strip() if isinstance(entity_id, str) else ""
+    clean_target = validate_fan_mode_value(
+        target_fan_mode, field_name="target_fan_mode", reject_sentinels=True
+    )
+    clean_current = validate_fan_mode_value(current_fan_mode, field_name="current_fan_mode")
+    if clean_current.lower() in ("unavailable", "unreachable", "unknown"):
+        raise ValidationError(f"Cannot bind untrustworthy current fan mode '{clean_current}' into snapshot.")
+    validated_modes = validate_observed_fan_modes(fan_modes)
+    validated_features = validate_fan_mode_supported_features(supported_features)
+    if (validated_features & HA_CLIMATE_FEATURE_FAN_MODE) == 0:
+        raise ValidationError(
+            f"Cannot bind fan-mode snapshot without ClimateEntityFeature.FAN_MODE ({HA_CLIMATE_FEATURE_FAN_MODE})."
+        )
+    if clean_current not in validated_modes:
+        raise ValidationError(
+            f"Observed current fan mode '{clean_current}' is not in advertised fan_modes ({validated_modes})."
+        )
+    if clean_target not in validated_modes:
+        raise ValidationError(
+            f"Requested target fan mode '{clean_target}' is not in advertised fan_modes ({validated_modes})."
+        )
+
+    snapshot = TrustedClimateFanModeSnapshot(
+        entity_id=clean_entity,
+        target_fan_mode=clean_target,
+        current_fan_mode=clean_current,
+        fan_modes=tuple(validated_modes),
+        supported_features=validated_features,
+    )
+    token = _TRUSTED_CLIMATE_FAN_MODE_SNAPSHOT.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _TRUSTED_CLIMATE_FAN_MODE_SNAPSHOT.reset(token)
+
+
+def get_trusted_climate_fan_mode_snapshot() -> TrustedClimateFanModeSnapshot | None:
+    """Retrieve the active server-bound climate fan-mode observation snapshot, if any."""
+    return _TRUSTED_CLIMATE_FAN_MODE_SNAPSHOT.get()
 
 
 class HomeAssistantClimateService:
@@ -2218,6 +2486,446 @@ class HomeAssistantClimateService:
                 (
                     f"Target HVAC mode '{clean_mode}' is permitted in HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST "
                     "and advertised in hvac_modes"
+                ),
+                "Human operator approval is required before dispatch",
+            ],
+            allowlist_digest=allowlist_digest,
+            data_classification=data_classification,
+        )
+
+
+    async def assess_fan_mode_feasibility(
+        self,
+        target_entity_id: str,
+        target_fan_mode: str,
+    ) -> ClimateFanModePlan:
+        """Assess the feasibility of a requested climate fan mode without executing mutations.
+
+        A plan is an assessment only. It is not an approval ticket, executable command,
+        or authorization to actuate the device.
+        """
+        clean_id = target_entity_id.strip() if isinstance(target_entity_id, str) else ""
+        clean_mode = target_fan_mode.strip() if isinstance(target_fan_mode, str) else ""
+        plan_id = f"plan_climate_fan_mode_{uuid.uuid4().hex[:12]}"
+
+        def make_fan_mode_plan(
+            readiness_status: str,
+            reasons: list[str],
+            *,
+            current_fan_mode: str | None = None,
+            fan_modes: list[str] | None = None,
+            supported_features: int | None = None,
+            fan_mode_authorized: bool = False,
+            fan_mode_authorization_reason: str | None = None,
+            is_feasible: bool = False,
+            is_mutation_needed: bool = False,
+            preconditions: list[str] | None = None,
+            expected_postconditions: list[str] | None = None,
+            allowlist_digest: str = "none",
+            data_classification: str = "INTERNAL",
+        ) -> ClimateFanModePlan:
+            digest_payload = {
+                "capability_id": "homeassistant.allowlisted_climate_fan_mode_actuate",
+                "capability_version": "1.0.0",
+                "entity_id": clean_id,
+                "requested_fan_mode": clean_mode,
+                "current_fan_mode": current_fan_mode,
+                "fan_modes": fan_modes or [],
+                "supported_features": supported_features,
+                "fan_mode_allowlist_digest": allowlist_digest,
+            }
+            digest_json = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"))
+            input_digest = hashlib.sha256(digest_json.encode("utf-8")).hexdigest()
+            return ClimateFanModePlan(
+                plan_id=plan_id,
+                entity_id=clean_id,
+                current_fan_mode=current_fan_mode,
+                fan_modes=fan_modes or [],
+                supported_features=supported_features,
+                requested_fan_mode=clean_mode,
+                fan_mode_authorized=fan_mode_authorized,
+                fan_mode_authorization_reason=fan_mode_authorization_reason,
+                readiness_status=readiness_status,
+                is_feasible=is_feasible,
+                is_mutation_needed=is_mutation_needed,
+                preconditions=preconditions or [],
+                expected_postconditions=expected_postconditions
+                or [
+                    f"Reported fan_mode of '{clean_id}' equals '{clean_mode}'",
+                    "Fan mode verified via independent read-only read-back",
+                ],
+                reasons=reasons,
+                input_digest=input_digest,
+                data_classification=data_classification,
+                is_mutation_performed=False,
+                physical_device_connectivity_claimed=False,
+            )
+
+        # 1. Integration, climate awareness, actuation, climate actuation, and fan-mode actuation gates
+        if not settings.HOME_ASSISTANT_ENABLED:
+            return make_fan_mode_plan(
+                "disabled",
+                ["Home Assistant integration is disabled by policy (HOME_ASSISTANT_ENABLED=false)."],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED", False):
+            return make_fan_mode_plan(
+                "disabled",
+                ["Climate awareness is disabled by policy (HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED=false)."],
+            )
+
+        if not settings.HOME_ASSISTANT_ACTUATION_ENABLED:
+            return make_fan_mode_plan(
+                "disabled",
+                ["Physical actuation is disabled by policy (HOME_ASSISTANT_ACTUATION_ENABLED=false)."],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED", False):
+            return make_fan_mode_plan(
+                "disabled",
+                [
+                    "Stage D climate actuation is disabled by policy "
+                    "(HOME_ASSISTANT_CLIMATE_ACTUATION_ENABLED=false)."
+                ],
+            )
+
+        if not getattr(settings, "HOME_ASSISTANT_CLIMATE_FAN_MODE_ACTUATION_ENABLED", False):
+            return make_fan_mode_plan(
+                "disabled",
+                [
+                    "Climate fan-mode actuation is disabled by policy "
+                    "(HOME_ASSISTANT_CLIMATE_FAN_MODE_ACTUATION_ENABLED=false)."
+                ],
+            )
+
+        # 2. Target entity syntax & Stage D climate allowlist check
+        if (
+            not isinstance(target_entity_id, str)
+            or not clean_id
+            or target_entity_id != clean_id
+            or any(ch in clean_id for ch in ("*", "?", "/", "\\"))
+            or not clean_id.startswith("climate.")
+            or not ENTITY_ID_REGEX.match(clean_id)
+        ):
+            return make_fan_mode_plan(
+                "not_allowlisted",
+                [f"Target entity '{target_entity_id}' is not a valid exact 'climate.*' entity ID."],
+            )
+
+        try:
+            climate_allowlist = validate_climate_allowlist()
+        except ValidationError as exc:
+            return make_fan_mode_plan("not_allowlisted", [str(exc)])
+
+        if clean_id not in climate_allowlist:
+            return make_fan_mode_plan(
+                "not_allowlisted",
+                [f"Target entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_ALLOWLIST."],
+            )
+
+        # 3. Server-side per-entity fan-mode allowlist check
+        try:
+            fan_mode_allowlist = validate_climate_fan_mode_allowlist(allowlist=climate_allowlist)
+        except ValidationError as exc:
+            msg = str(exc)
+            if "empty" in msg.lower() or "unconfigured" in msg.lower():
+                return make_fan_mode_plan("not_allowlisted", [msg])
+            return make_fan_mode_plan("metadata_invalid", [msg])
+
+        if clean_id not in fan_mode_allowlist:
+            return make_fan_mode_plan(
+                "not_allowlisted",
+                [f"Target entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST."],
+            )
+
+        permitted_modes = fan_mode_allowlist[clean_id]
+        allowlist_digest = compute_climate_fan_mode_allowlist_digest(clean_id, permitted_modes)
+
+        try:
+            validate_fan_mode_value(target_fan_mode, field_name="target_fan_mode", reject_sentinels=True)
+        except ValidationError as exc:
+            return make_fan_mode_plan(
+                "fan_mode_not_permitted",
+                [str(exc)],
+                fan_mode_authorized=False,
+                fan_mode_authorization_reason=str(exc),
+                allowlist_digest=allowlist_digest,
+            )
+
+        if clean_mode not in permitted_modes:
+            reason = (
+                f"Requested fan mode '{clean_mode}' is not permitted for '{clean_id}' "
+                f"in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST ({permitted_modes})."
+            )
+            return make_fan_mode_plan(
+                "fan_mode_not_permitted",
+                [reason],
+                fan_mode_authorized=False,
+                fan_mode_authorization_reason=reason,
+                allowlist_digest=allowlist_digest,
+            )
+
+        # 4. Authoritative read-only state inspection
+        try:
+            if self._client is not None:
+                raw = await self._client.get_state(clean_id)
+                entity_state = self._service._normalize_entity(raw)
+                data_classification = entity_state.data_classification
+            else:
+                entity_state = await self._service.get_entity_state(clean_id)
+                raw = {
+                    "entity_id": entity_state.entity_id,
+                    "state": entity_state.state,
+                    "attributes": entity_state.attributes,
+                }
+                data_classification = entity_state.data_classification
+        except EntityNotFoundError:
+            return make_fan_mode_plan(
+                "state_unavailable",
+                [f"Entity '{clean_id}' not found in Home Assistant."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+            )
+        except Exception as exc:
+            return make_fan_mode_plan(
+                "state_unavailable",
+                [f"Authoritative climate state read failed: {type(exc).__name__}"],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+            )
+
+        if not isinstance(raw, dict):
+            return make_fan_mode_plan(
+                "metadata_invalid",
+                ["Home Assistant returned malformed non-object entity state."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        reported_entity_id = raw.get("entity_id")
+        if reported_entity_id != clean_id:
+            return make_fan_mode_plan(
+                "state_unknown",
+                [f"Response entity ID mismatch: expected '{clean_id}', got '{reported_entity_id}'."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        raw_state = raw.get("state")
+        if not isinstance(raw_state, str) or not raw_state.strip():
+            return make_fan_mode_plan(
+                "state_unknown",
+                ["Entity state is missing or non-string."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        state_str = raw_state.strip()
+        if state_str.lower() in ("unavailable", "unreachable"):
+            return make_fan_mode_plan(
+                "state_unavailable",
+                [f"Entity state is reported as '{state_str}'."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if state_str.lower() == "unknown":
+            return make_fan_mode_plan(
+                "state_unknown",
+                ["Entity state is reported as 'unknown'."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        attrs = raw.get("attributes")
+        if not isinstance(attrs, dict):
+            return make_fan_mode_plan(
+                "metadata_invalid",
+                ["Entity attributes are missing or malformed."],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        # 5. Capability bitmask check: ClimateEntityFeature.FAN_MODE (bit 8)
+        try:
+            supported_features = validate_fan_mode_supported_features(attrs.get("supported_features"))
+        except ValidationError as exc:
+            return make_fan_mode_plan(
+                "capability_unknown",
+                [str(exc)],
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if (supported_features & HA_CLIMATE_FEATURE_FAN_MODE) == 0:
+            return make_fan_mode_plan(
+                "unsupported_capability",
+                [
+                    f"Entity '{clean_id}' supported_features ({supported_features}) does not advertise "
+                    f"ClimateEntityFeature.FAN_MODE ({HA_CLIMATE_FEATURE_FAN_MODE})."
+                ],
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        # 6. Validate advertised fan_modes and current fan_mode attribute
+        try:
+            observed_fan_modes = validate_observed_fan_modes(attrs.get("fan_modes"))
+        except ValidationError as exc:
+            return make_fan_mode_plan(
+                "metadata_invalid",
+                [str(exc)],
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        raw_fan_mode = attrs.get("fan_mode")
+        if not isinstance(raw_fan_mode, str) or not raw_fan_mode.strip():
+            return make_fan_mode_plan(
+                "metadata_invalid",
+                ["Entity 'fan_mode' attribute is missing or empty."],
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        try:
+            current_fan_mode = validate_fan_mode_value(raw_fan_mode, field_name="fan_mode")
+        except ValidationError as exc:
+            return make_fan_mode_plan(
+                "metadata_invalid",
+                [str(exc)],
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_fan_mode.lower() in ("unavailable", "unreachable"):
+            return make_fan_mode_plan(
+                "state_unavailable",
+                [f"Entity fan_mode is reported as '{current_fan_mode}'."],
+                current_fan_mode=current_fan_mode,
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_fan_mode.lower() == "unknown":
+            return make_fan_mode_plan(
+                "state_unknown",
+                ["Entity fan_mode is reported as 'unknown'."],
+                current_fan_mode=current_fan_mode,
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_fan_mode not in observed_fan_modes:
+            return make_fan_mode_plan(
+                "metadata_invalid",
+                [
+                    f"Inconsistent fan-mode metadata: reported current fan_mode '{current_fan_mode}' "
+                    f"is not in advertised fan_modes ({observed_fan_modes})."
+                ],
+                current_fan_mode=current_fan_mode,
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if clean_mode not in observed_fan_modes:
+            return make_fan_mode_plan(
+                "fan_mode_unsupported",
+                [
+                    f"Requested fan mode '{clean_mode}' is not advertised by entity '{clean_id}' "
+                    f"(advertised fan_modes: {observed_fan_modes})."
+                ],
+                current_fan_mode=current_fan_mode,
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        if current_fan_mode == clean_mode:
+            return make_fan_mode_plan(
+                "already_satisfied",
+                [f"Entity '{clean_id}' is already in requested fan mode '{clean_mode}'. No mutation needed."],
+                current_fan_mode=current_fan_mode,
+                fan_modes=observed_fan_modes,
+                supported_features=supported_features,
+                fan_mode_authorized=True,
+                fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+                is_feasible=True,
+                is_mutation_needed=False,
+                preconditions=[
+                    f"Entity '{clean_id}' is allowlisted, reachable, and supports FAN_MODE",
+                    f"Current fan_mode is already '{clean_mode}'",
+                    "No physical mutation is required",
+                ],
+                allowlist_digest=allowlist_digest,
+                data_classification=data_classification,
+            )
+
+        return make_fan_mode_plan(
+            "ready",
+            [
+                f"Requested fan mode '{clean_mode}' is authorized by server allowlist and advertised by '{clean_id}' "
+                f"(current fan_mode: '{current_fan_mode}'). "
+                "Guarantees metadata feasibility only; does not claim physical device connectivity or authorization."
+            ],
+            current_fan_mode=current_fan_mode,
+            fan_modes=observed_fan_modes,
+            supported_features=supported_features,
+            fan_mode_authorized=True,
+            fan_mode_authorization_reason="Fan mode is permitted by server-side allowlist.",
+            is_feasible=True,
+            is_mutation_needed=True,
+            preconditions=[
+                f"Configured climate entity '{clean_id}' is allowlisted, reachable, and supports FAN_MODE",
+                f"Current fan_mode is '{current_fan_mode}'",
+                (
+                    f"Target fan mode '{clean_mode}' is permitted in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST "
+                    "and advertised in fan_modes"
                 ),
                 "Human operator approval is required before dispatch",
             ],

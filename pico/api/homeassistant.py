@@ -21,15 +21,18 @@ from pico.homeassistant.actuation import (
     HomeAssistantActuationService,
     HomeAssistantClimateActuationService,
     HomeAssistantSwitchActuationService,
+    validate_climate_fan_mode_actuation_preconditions,
     validate_climate_mode_actuation_preconditions,
 )
 from pico.homeassistant.climate import (
     HomeAssistantClimateService,
+    trusted_climate_fan_mode_snapshot,
     trusted_climate_mode_snapshot,
 )
 from pico.homeassistant.contracts import (
     ActuationReadinessReport,
     ClimateDualSetpointPlan,
+    ClimateFanModePlan,
     ClimateModePlan,
     ClimateObservation,
     ClimateReadinessReport,
@@ -802,3 +805,247 @@ def get_climate_mode_actuation_status(
     if not execution or execution.capability_id != "homeassistant.allowlisted_climate_mode_actuate":
         raise EntityNotFoundError("ClimateModeActuationExecution", execution_id)
     return ToolExecutionResponse.model_validate(execution)
+
+
+
+# --- Milestone P7.4.2.6 Stage D Allowlisted Climate Fan-Mode Planning & Actuation ---
+
+class ClimateFanModePlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_entity_id: str = Field(
+        description="Exact climate entity ID. Must belong to Stage D climate and fan-mode allowlists.",
+    )
+    target_fan_mode: str = Field(
+        description="Explicit target fan mode to assess for feasibility.",
+    )
+
+
+@router.post(
+    "/climate/fan-mode/plan",
+    response_model=ClimateFanModePlan,
+    summary="Assess feasibility of a requested climate fan mode (read-only, no mutation)",
+)
+async def plan_climate_fan_mode(
+    payload: ClimateFanModePlanRequest,
+) -> ClimateFanModePlan:
+    """Create a structured read-only feasibility assessment plan for a climate fan-mode change.
+
+    Strictly read-only: never modifies thermostat state or dispatches physical actuation.
+    """
+    service = HomeAssistantClimateService()
+    return await service.assess_fan_mode_feasibility(
+        target_entity_id=payload.target_entity_id,
+        target_fan_mode=payload.target_fan_mode,
+    )
+
+
+class ClimateFanModeProposeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_entity_id: str = Field(
+        description="Exact climate entity ID in Stage D climate and fan-mode allowlists.",
+    )
+    target_fan_mode: str = Field(
+        description="Explicit target fan mode permitted by server configuration.",
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Optional human-readable reason for climate fan-mode actuation proposal.",
+    )
+
+
+@router.post(
+    "/climate/fan-mode/propose",
+    response_model=ToolExecutionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Propose a climate fan-mode actuation execution (created in awaiting_approval status)",
+)
+async def propose_climate_fan_mode_actuation(
+    payload: ClimateFanModeProposeRequest,
+    auth_ctx: AuthorizationContext = Depends(require_consequential_authorization),
+    db: Session = Depends(get_db),
+) -> ToolExecutionResponse:
+    """Propose a fan-mode change on an allowlisted climate entity.
+
+    Creates an execution record in 'awaiting_approval' status bound to a SHA-256 digest.
+    Physical actuation fails closed without a valid local operator session or approval token.
+    """
+    validate_climate_fan_mode_actuation_preconditions(
+        target_entity_id=payload.target_entity_id,
+        target_fan_mode=payload.target_fan_mode,
+    )
+    climate_service = HomeAssistantClimateService()
+    feasibility = await climate_service.assess_fan_mode_feasibility(
+        target_entity_id=payload.target_entity_id,
+        target_fan_mode=payload.target_fan_mode,
+    )
+
+    if feasibility.readiness_status == "disabled":
+        raise AuthorizationError("; ".join(feasibility.reasons) or "Climate fan-mode actuation is disabled.")
+
+    if feasibility.readiness_status not in ("ready", "already_satisfied"):
+        raise ValidationError(
+            "; ".join(feasibility.reasons)
+            or (
+                f"Climate entity '{payload.target_entity_id}' is not ready "
+                f"for fan-mode actuation ({feasibility.readiness_status})."
+            )
+        )
+
+    if (
+        not feasibility.current_fan_mode
+        or not feasibility.fan_modes
+        or feasibility.supported_features is None
+    ):
+        raise ValidationError(
+            f"Trustworthy fan-mode observation snapshot is unavailable for '{payload.target_entity_id}'."
+        )
+
+    engine = ToolExecutionEngine(db, registry)
+    with trusted_climate_fan_mode_snapshot(
+        entity_id=feasibility.entity_id,
+        target_fan_mode=feasibility.requested_fan_mode,
+        current_fan_mode=feasibility.current_fan_mode,
+        fan_modes=feasibility.fan_modes,
+        supported_features=feasibility.supported_features,
+    ):
+        execution = engine.submit(
+            capability_id="homeassistant.allowlisted_climate_fan_mode_actuate",
+            input_data={
+                "target_entity_id": payload.target_entity_id,
+                "target_fan_mode": payload.target_fan_mode,
+                "reason": payload.reason,
+            },
+            caller_permissions={"homeassistant:actuate", "admin:consequential"},
+        )
+    return ToolExecutionResponse.model_validate(execution)
+
+
+@router.get(
+    "/climate/fan-mode/execution/{execution_id}",
+    response_model=ToolExecutionResponse,
+    summary="Inspect approval and verification status of a climate fan-mode actuation execution",
+)
+def get_climate_fan_mode_actuation_status(
+    execution_id: str,
+    auth_ctx: AuthorizationContext = Depends(require_history_authorization),
+    db: Session = Depends(get_db),
+) -> ToolExecutionResponse:
+    """Inspect the execution record, human approval ticket, and independent verification outcome
+    for a climate fan-mode actuation."""
+    repo = ToolExecutionRepository(db)
+    execution = repo.get_by_id(execution_id)
+    if not execution or execution.capability_id != "homeassistant.allowlisted_climate_fan_mode_actuate":
+        raise EntityNotFoundError("ClimateFanModeActuationExecution", execution_id)
+    return ToolExecutionResponse.model_validate(execution)
+
+
+class ClimateFanModeReconcileHoldRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str = Field(
+        description="Exact climate entity ID whose unresolved uncertain_hold/dispatching lock should be reconciled.",
+    )
+    confirm_no_pending_request: bool = Field(
+        description="Operator confirmation that the earlier Home Assistant request is no longer pending.",
+    )
+    expected_owner_execution_id: str | None = Field(
+        default=None,
+        description="Optional execution ID filter to ensure only a specific execution's hold is cleared.",
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Optional human-readable reconciliation note.",
+    )
+
+
+class ClimateFanModeReconcileHoldResponse(BaseModel):
+    reconciled: bool
+    entity_id: str
+    cleared_status: str
+    owner_execution_id: str
+    observed_fan_mode: str
+
+
+@router.post(
+    "/climate/fan-mode/reconcile-hold",
+    response_model=ClimateFanModeReconcileHoldResponse,
+    summary="Reconcile and clear an unresolved fan-mode uncertain_hold after confirming Home Assistant state",
+)
+async def reconcile_climate_fan_mode_hold(
+    payload: ClimateFanModeReconcileHoldRequest,
+    auth_ctx: AuthorizationContext = Depends(require_consequential_authorization),
+    x_pico_approval_token: str | None = Header(default=None, alias="X-Pico-Approval-Token"),
+    db: Session = Depends(get_db),
+) -> ClimateFanModeReconcileHoldResponse:
+    """Clear a fail-closed 'uncertain_hold' (or stalled 'dispatching') lock for an allowlisted climate entity.
+
+    Requires operator consequential authorization, valid X-Pico-Approval-Token, explicit confirmation that
+    the earlier request is no longer pending, and a live read-only Home Assistant state check confirming
+    the entity is currently readable before clearing the specific lock record.
+    """
+    if not constant_time_token_match(x_pico_approval_token, settings.APPROVAL_SECRET_TOKEN):
+        raise AuthorizationError("Valid X-Pico-Approval-Token is required to reconcile a dispatch hold.")
+
+    if payload.confirm_no_pending_request is not True:
+        raise ValidationError(
+            "Operator must explicitly confirm confirm_no_pending_request=true before reconciling a hold."
+        )
+
+    from pico.homeassistant.climate import validate_climate_allowlist, validate_climate_fan_mode_allowlist
+    from pico.repositories.ha_dispatch_lock_repo import HomeAssistantDispatchLockRepository
+
+    climate_allowlist = validate_climate_allowlist()
+    fan_mode_allowlist = validate_climate_fan_mode_allowlist(allowlist=climate_allowlist)
+    clean_id = payload.entity_id.strip() if isinstance(payload.entity_id, str) else ""
+    if clean_id not in fan_mode_allowlist:
+        raise ValidationError(f"Entity '{clean_id}' is not in HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST.")
+
+    lock_repo = HomeAssistantDispatchLockRepository(db)
+    lock_row = lock_repo.get_lock(clean_id)
+    if lock_row is None:
+        raise EntityNotFoundError("HomeAssistantEntityDispatchLock", clean_id)
+
+    if lock_row.status not in ("uncertain_hold", "dispatching"):
+        raise ValidationError(
+            f"Lock for '{clean_id}' is in status '{lock_row.status}'; only 'uncertain_hold' or "
+            "'dispatching' locks can be reconciled."
+        )
+
+    if payload.expected_owner_execution_id and lock_row.owner_execution_id != payload.expected_owner_execution_id:
+        raise ValidationError(
+            f"Lock owner mismatch for '{clean_id}': expected '{payload.expected_owner_execution_id}', "
+            f"found '{lock_row.owner_execution_id}'."
+        )
+
+    # Confirm via read-only Home Assistant GET that the entity is currently reachable and readable
+    climate_service = HomeAssistantClimateService()
+    feasibility = await climate_service.assess_fan_mode_feasibility(
+        target_entity_id=clean_id,
+        target_fan_mode=fan_mode_allowlist[clean_id][0],
+    )
+    if feasibility.readiness_status not in ("ready", "already_satisfied") or not feasibility.current_fan_mode:
+        raise ValidationError(
+            f"Cannot reconcile hold for '{clean_id}': Home Assistant read-only check returned "
+            f"'{feasibility.readiness_status}'."
+        )
+
+    cleared_status = lock_row.status
+    owner_exec_id = lock_row.owner_execution_id
+    cleared = lock_repo.reconcile_uncertain_hold(
+        entity_id=clean_id,
+        owner_token=lock_row.owner_token,
+        allow_dispatching=True,
+        busy_timeout_ms=1000,
+    )
+    if not cleared:
+        raise ValidationError(f"Hold for '{clean_id}' changed concurrently; reconciliation aborted.")
+
+    return ClimateFanModeReconcileHoldResponse(
+        reconciled=True,
+        entity_id=clean_id,
+        cleared_status=cleared_status,
+        owner_execution_id=owner_exec_id,
+        observed_fan_mode=feasibility.current_fan_mode,
+    )

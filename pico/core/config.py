@@ -1,4 +1,5 @@
 import json
+import math
 from typing import Any
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -88,7 +89,7 @@ class Settings(BaseSettings):
     HOME_ASSISTANT_SWITCH_ACTUATION_ENABLED: bool = False
     HOME_ASSISTANT_SWITCH_ALLOWLIST: str = "[]"
 
-    # Home Assistant Stage D Climate Awareness & Actuation Settings (Milestones P7.4.2.1, P7.4.2.2, P7.4.2.4, P7.4.2.5)
+    # Home Assistant Stage D Climate Awareness & Actuation Settings (Milestones P7.4.2.1–P7.4.2.6)
     HOME_ASSISTANT_CLIMATE_AWARENESS_ENABLED: bool = False
     HOME_ASSISTANT_CLIMATE_ALLOWLIST: str = "[]"
     HOME_ASSISTANT_CLIMATE_GRID_ORIGINS: str = "{}"
@@ -96,6 +97,8 @@ class Settings(BaseSettings):
     HOME_ASSISTANT_CLIMATE_DUAL_SETPOINT_ACTUATION_ENABLED: bool = False
     HOME_ASSISTANT_CLIMATE_MODE_ACTUATION_ENABLED: bool = False
     HOME_ASSISTANT_CLIMATE_MODE_ALLOWLIST: str = "{}"
+    HOME_ASSISTANT_CLIMATE_FAN_MODE_ACTUATION_ENABLED: bool = False
+    HOME_ASSISTANT_CLIMATE_FAN_MODE_ALLOWLIST: str = "{}"
 
     # OS & Desktop Application Automation Settings (Milestone P8.1)
     OS_AUTOMATION_ENABLED: bool = True
@@ -151,6 +154,25 @@ class Settings(BaseSettings):
         if isinstance(v, (list, tuple, set)):
             return [str(x).strip() for x in v if str(x).strip()]
         return []
+
+    @field_validator(
+        "HOME_ASSISTANT_VERIFICATION_TIMEOUT_SECONDS",
+        "HOME_ASSISTANT_VERIFICATION_POLL_INTERVAL_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def validate_positive_finite_verification_timing(cls, v: Any) -> float:
+        if isinstance(v, bool):
+            raise ValueError("Home Assistant verification timing setting cannot be a boolean.")
+        try:
+            num = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Home Assistant verification timing setting must be a finite number: {v!r}") from exc
+        if not math.isfinite(num) or num <= 0:
+            raise ValueError(
+                f"Home Assistant verification timing setting must be finite and > 0; received {num!r}."
+            )
+        return num
 
     model_config = SettingsConfigDict(
         env_file=".env",
