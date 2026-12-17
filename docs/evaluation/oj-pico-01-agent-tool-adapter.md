@@ -22,7 +22,7 @@ Instead, OJ-PICO-01 provides thin, zero-dependency, Apache-2.0-compatible struct
 - **PICO behavior**: `ToolExecutionEngine.submit()` is synchronous, `ToolExecutionEngine.execute()` is `async def`, and both operate on a SQLAlchemy `Session` (not thread-safe across threads on SQLite).
 - **OJ-PICO-01 boundary**:
   - **Async-native path (`PicoOpenJarvisToolExecutor.aexecute()` / `PicoCapabilityTool.aexecute()`)**: Runs directly on PICO's active `asyncio` event loop, binds `ToolCall.id` to PICO's `idempotency_key`, enforces bounded timeouts/deadlines, cancels non-terminal executions on `TimeoutError` or `CancelledError`, and re-raises `CancelledError`.
-  - **Sync compatibility path (`PicoOpenJarvisToolExecutor.execute()` / `PicoCapabilityTool.execute()`)**: Refuses to run on an active `asyncio` event loop thread (`RuntimeError`) to prevent nested `asyncio.run()` or event-loop deadlocks. When invoked from a worker thread (e.g., `await asyncio.to_thread(...)`) with `session_factory`, opens a thread-local SQLAlchemy `Session` and executes `asyncio.run(...)` cleanly.
+  - **Sync compatibility path (`PicoOpenJarvisToolExecutor.execute()` / `PicoCapabilityTool.execute()`)**: Refuses to run on an active `asyncio` event loop thread (`RuntimeError`) to prevent nested `asyncio.run()` or event-loop deadlocks, and requires `session_factory` (rejecting caller-owned `db` Sessions) so every worker-thread invocation opens and closes its own thread-local SQLAlchemy `Session` around `asyncio.run(...)`.
 
 ## 4. Exposed Capabilities & Security Boundaries
 
@@ -34,7 +34,8 @@ Instead, OJ-PICO-01 provides thin, zero-dependency, Apache-2.0-compatible struct
   - All executions route exclusively through `ToolExecutionEngine.submit()` and `ToolExecutionEngine.execute()`; `BaseCapability.execute()` is never called directly.
   - `ToolResult(success=True, ...)` is returned only when `execution.status == "succeeded"` and `execution.verification_status == "passed"`.
   - Caller arguments cannot supply or forge `capability_id`, `caller_permissions`, `approver`, `approval_token`, `context_classification`, `data_classification`, `status`, `verification_status`, or undeclared keys.
-  - Duplicate `ToolCall.id` values map to PICO's `idempotency_key` (`oj:{session_id}:{id}` or `oj:{id}`).
+  - Duplicate `ToolCall.id` values map to PICO's `idempotency_key` (`oj:{session_id}:{id}` or `oj:{id}`), and replayed executions are bound to the current invocation's capability ID/version, sanitized/prepared input digest, and `PicoAdapterContext.caller_permissions`.
+  - Only PICO's canonical classifications (`PUBLIC`, `INTERNAL`, `SENSITIVE`, `SECRET`) are accepted by `PicoAdapterContext`; non-canonical labels are rejected fail-closed.
 
 ## 5. Known Limitations & Deferred Workstreams
 

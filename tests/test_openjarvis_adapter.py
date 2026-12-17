@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +17,9 @@ from sqlalchemy.pool import NullPool
 
 from pico.capabilities.base import RiskTier, VerificationResult
 from pico.capabilities.core.calculator import CalculatorCapability
+from pico.capabilities.core.validate_json import ValidateJsonCapability
 from pico.capabilities.registry import registry
-from pico.core.errors import AuthorizationError, EntityNotFoundError
+from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.db.base import Base
 from pico.integrations.openjarvis import (
     OPENJARVIS_ALLOWED_CAPABILITIES,
@@ -25,6 +29,7 @@ from pico.integrations.openjarvis import (
     ToolCall,
     build_openjarvis_tools,
 )
+from pico.integrations.openjarvis.adapter import _compute_effective_timeout
 from pico.models.event_ledger import LedgerEvent
 from pico.models.tool_execution import ToolExecution
 from pico.services.execution_engine import ToolExecutionEngine
@@ -192,7 +197,7 @@ async def test_forged_policy_fields_cannot_escalate_or_override_context(
     executor = _make_executor(
         db_session,
         permissions=frozenset(),  # caller actually lacks tools:calculate
-        classification="CONFIDENTIAL",
+        classification="SENSITIVE",
     )
     payload = {"expression": "1 + 1", forged_field: forged_value}
     res = await executor.aexecute(ToolCall(id="call-forged", name="pico_calculator", arguments=json.dumps(payload)))
@@ -289,13 +294,13 @@ async def test_output_size_and_classification_remain_governed_by_pico(
 
     monkeypatch.setattr(CalculatorCapability, "execute", _oversized_execute)
 
-    executor = _make_executor(db_session, classification="CONFIDENTIAL")
+    executor = _make_executor(db_session, classification="SENSITIVE")
     res = await executor.aexecute(
         ToolCall(id="call-oversized", name="pico_calculator", arguments=json.dumps({"expression": "1 + 1"}))
     )
     assert res.success is False
     assert "exceeded limit" in res.content
-    assert res.metadata["pico_data_classification"] == "CONFIDENTIAL"
+    assert res.metadata["pico_data_classification"] == "SENSITIVE"
 
 
 @pytest.mark.anyio
@@ -336,9 +341,9 @@ def test_fixed_allowlist_contains_only_safe_read_only_capabilities() -> None:
 
 @pytest.mark.anyio
 async def test_sync_async_boundary_blocks_loop_thread_and_works_on_worker_thread(
-    tmp_path: Path,
+    tmp_path: Path, db_session: Session
 ) -> None:
-    """Sync execute() fails closed on an active event loop and succeeds on a worker thread with session_factory."""
+    """Sync execute() requires session_factory, blocks loop thread, and isolates Sessions across worker threads."""
     db_path = tmp_path / "oj_sync_boundary.db"
     eng = create_engine(
         f"sqlite:///{db_path}",
@@ -348,29 +353,216 @@ async def test_sync_async_boundary_blocks_loop_thread_and_works_on_worker_thread
     Base.metadata.create_all(bind=eng)
     SessionLocal = sessionmaker(bind=eng, autocommit=False, autoflush=False)
 
+    # 1. Caller-owned db Session without session_factory must fail closed on sync execute()
+    db_only_ctx = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate"}),
+        context_classification="INTERNAL",
+        session_id="sess-db-only",
+    )
+    db_only_executor = PicoOpenJarvisToolExecutor(
+        context=db_only_ctx, db=db_session, capability_registry=registry
+    )
+    with pytest.raises(ValidationError, match="requires session_factory"):
+        await asyncio.to_thread(
+            db_only_executor.execute,
+            ToolCall(id="call-db-only", name="pico_calculator", arguments=json.dumps({"expression": "1 + 1"})),
+        )
+    with pytest.raises(ValidationError, match="requires session_factory"):
+        await asyncio.to_thread(db_only_executor.tools[0].execute, expression="1 + 1")
+
+    seen_sessions: list[tuple[int, int]] = []
+    seen_lock = threading.Lock()
+
+    def _tracking_session_factory() -> Session:
+        sess = SessionLocal()
+        with seen_lock:
+            seen_sessions.append((threading.get_ident(), id(sess)))
+        return sess
+
     ctx = PicoAdapterContext(
         caller_permissions=frozenset({"tools:calculate"}),
         context_classification="INTERNAL",
         session_id="sess-sync-1",
     )
-    executor = PicoOpenJarvisToolExecutor(context=ctx, session_factory=SessionLocal, capability_registry=registry)
+    executor = PicoOpenJarvisToolExecutor(
+        context=ctx, session_factory=_tracking_session_factory, capability_registry=registry
+    )
     call = ToolCall(id="call-sync-1", name="pico_calculator", arguments=json.dumps({"expression": "9 + 10"}))
 
-    # 1. Calling sync execute() directly on the active event-loop thread must fail closed
+    # 2. Calling sync execute() directly on the active event-loop thread must fail closed
     with pytest.raises(RuntimeError, match="active asyncio event loop"):
         executor.execute(call)
 
     with pytest.raises(RuntimeError, match="active asyncio event loop"):
         executor.tools[0].execute(expression="9 + 10")
 
-    # 2. Running sync execute() on a worker thread via asyncio.to_thread succeeds cleanly
-    res = await asyncio.to_thread(executor.execute, call)
-    assert res.success is True
-    assert json.loads(res.content)["result"] == 19.0
-    assert res.metadata["pico_status"] == "succeeded"
+    # 3. Concurrent sync calls on worker threads obtain independent Sessions and succeed
+    call_a = ToolCall(id="call-sync-a", name="pico_calculator", arguments=json.dumps({"expression": "9 + 10"}))
+    call_b = ToolCall(id="call-sync-b", name="pico_calculator", arguments=json.dumps({"expression": "20 + 22"}))
+    res_a, res_b = await asyncio.gather(
+        asyncio.to_thread(executor.execute, call_a),
+        asyncio.to_thread(executor.execute, call_b),
+    )
+    assert res_a.success is True
+    assert res_b.success is True
+    assert json.loads(res_a.content)["result"] == 19.0
+    assert json.loads(res_b.content)["result"] == 42.0
+    assert len(seen_sessions) == 2
+    assert len({sess_id for _, sess_id in seen_sessions}) == 2
 
     with SessionLocal() as s:
-        assert s.query(ToolExecution).count() == 1
-        assert s.query(LedgerEvent).filter(LedgerEvent.event_type == "execution_succeeded").count() == 1
+        assert s.query(ToolExecution).count() == 2
+        assert s.query(LedgerEvent).filter(LedgerEvent.event_type == "execution_succeeded").count() == 2
 
     eng.dispose()
+
+
+@pytest.mark.anyio
+async def test_upstream_orchestrator_executor_contract_and_discovery(tmp_path: Path) -> None:
+    """Executor exposes every method/attribute required by upstream OrchestratorAgent and executes end-to-end."""
+    db_path = tmp_path / "oj_contract.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    SessionLocal = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+    ctx = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate", "tools:validate"}),
+        context_classification="INTERNAL",
+        session_id="sess-contract-1",
+    )
+    executor = PicoOpenJarvisToolExecutor(
+        context=ctx, session_factory=SessionLocal, capability_registry=registry
+    )
+
+    # Contract attributes/methods used by upstream ToolUsingAgent & OrchestratorAgent
+    for attr in ("begin_session", "get_openai_tools", "execute", "tools"):
+        assert hasattr(executor, attr)
+
+    def _run_orchestrator_contract() -> tuple[list[dict[str, Any]], str]:
+        executor.begin_session(["Compute 3 * 7"])
+        openai_tools = executor.get_openai_tools()
+        assert openai_tools == executor.openai_tools()
+        tool_names = [t["function"]["name"] for t in openai_tools]
+        assert tool_names == ["pico_calculator", "pico_validate_json"]
+        res = executor.execute(
+            ToolCall(id="orch_1", name="pico_calculator", arguments=json.dumps({"expression": "3 * 7"}))
+        )
+        assert res.success is True
+        return openai_tools, res.content
+
+    tools_schema, content = await asyncio.to_thread(_run_orchestrator_contract)
+    assert len(tools_schema) == 2
+    assert json.loads(content)["result"] == 21.0
+    eng.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("classification", ["PUBLIC", "INTERNAL", "SENSITIVE", "SECRET"])
+async def test_canonical_classifications_accepted_and_non_canonical_rejected(
+    db_session: Session, classification: str
+) -> None:
+    """All four canonical PICO classifications are preserved; non-canonical labels are rejected."""
+    executor = _make_executor(db_session, classification=classification)
+    res = await executor.aexecute(
+        ToolCall(
+            id=f"call-cls-{classification}",
+            name="pico_calculator",
+            arguments=json.dumps({"expression": "1 + 2"}),
+        )
+    )
+    assert res.success is True
+    assert res.metadata["pico_data_classification"] == classification
+    row = db_session.query(ToolExecution).filter(ToolExecution.id == res.metadata["pico_execution_id"]).one()
+    assert row.data_classification == classification
+
+
+@pytest.mark.parametrize("bad_cls", ["CONFIDENTIAL", "RESTRICTED", "TOP_SECRET", "", "public"])
+def test_non_canonical_classifications_rejected(bad_cls: str) -> None:
+    """Non-canonical classification labels fail closed in PicoAdapterContext."""
+    with pytest.raises(ValidationError, match="Invalid context_classification"):
+        PicoAdapterContext(context_classification=bad_cls)
+
+
+@pytest.mark.anyio
+async def test_idempotency_replay_binding_and_adversarial_mismatches(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Idempotency replays require matching capability, input digest, and current caller permissions."""
+    calc_exec_count = 0
+    val_exec_count = 0
+    orig_calc_execute = CalculatorCapability.execute
+    orig_val_execute = ValidateJsonCapability.execute
+
+    async def _count_calc(self: CalculatorCapability, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calc_exec_count
+        calc_exec_count += 1
+        return await orig_calc_execute(self, *args, **kwargs)
+
+    async def _count_val(self: ValidateJsonCapability, *args: Any, **kwargs: Any) -> Any:
+        nonlocal val_exec_count
+        val_exec_count += 1
+        return await orig_val_execute(self, *args, **kwargs)
+
+    monkeypatch.setattr(CalculatorCapability, "execute", _count_calc)
+    monkeypatch.setattr(ValidateJsonCapability, "execute", _count_val)
+
+    executor = _make_executor(db_session, session_id="sess-replay-1")
+    same_call = ToolCall(
+        id="replay-id-1", name="pico_calculator", arguments=json.dumps({"expression": "5 + 5"})
+    )
+
+    # 1. Identical ID + identical arguments returns verified execution
+    first = await executor.aexecute(same_call)
+    second = await executor.aexecute(same_call)
+    assert first.success is True
+    assert second.success is True
+    assert first.metadata["pico_execution_id"] == second.metadata["pico_execution_id"]
+    assert calc_exec_count == 1
+
+    # 2. Same ID + changed arguments is rejected
+    changed_args_res = await executor.aexecute(
+        ToolCall(id="replay-id-1", name="pico_calculator", arguments=json.dumps({"expression": "9 + 9"}))
+    )
+    assert changed_args_res.success is False
+    assert "mismatch" in changed_args_res.content.lower()
+    assert calc_exec_count == 1
+
+    # 3. Same ID reused for the other allowlisted tool is rejected
+    wrong_tool_res = await executor.aexecute(
+        ToolCall(id="replay-id-1", name="pico_validate_json", arguments=json.dumps({"raw_json": "{}"}))
+    )
+    assert wrong_tool_res.success is False
+    assert "mismatch" in wrong_tool_res.content.lower()
+    assert calc_exec_count == 1
+    assert val_exec_count == 0
+
+    # 4. Same ID replayed after required permission removal is rejected
+    revoked_executor = _make_executor(
+        db_session, permissions=frozenset(), session_id="sess-replay-1"
+    )
+    revoked_res = await revoked_executor.aexecute(same_call)
+    assert revoked_res.success is False
+    assert "Unauthorized" in revoked_res.content
+    assert calc_exec_count == 1
+
+
+def test_deadline_precision_sub_10ms_and_non_finite_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remaining deadlines < 10 ms are never rounded up; NaN/inf deadlines are rejected."""
+    for bad_val in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValidationError, match="deadline_monotonic must be finite"):
+            PicoAdapterContext(deadline_monotonic=bad_val)
+        with pytest.raises(ValidationError, match="execution_timeout_seconds must be finite"):
+            PicoAdapterContext(execution_timeout_seconds=bad_val)
+
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    cap = registry.get("core.calculator")
+    ctx = PicoAdapterContext(deadline_monotonic=100.004)
+    effective = _compute_effective_timeout(cap, ctx)
+    assert 0 < effective < 0.01
+    assert math.isclose(effective, 0.004, rel_tol=1e-9)

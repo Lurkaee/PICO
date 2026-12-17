@@ -24,7 +24,7 @@ from pico.capabilities.registry import registry as default_registry
 from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.integrations.openjarvis.types import BaseTool, ToolCall, ToolResult, ToolSpec
 from pico.models.tool_execution import ToolExecution
-from pico.services.execution_engine import ToolExecutionEngine
+from pico.services.execution_engine import ToolExecutionEngine, compute_input_digest
 
 # Fixed server-controlled allowlist of safe read-only PICO capabilities.
 OPENJARVIS_ALLOWED_CAPABILITIES: dict[str, str] = {
@@ -32,8 +32,9 @@ OPENJARVIS_ALLOWED_CAPABILITIES: dict[str, str] = {
     "pico_validate_json": "core.validate_json",
 }
 
-_ALLOWED_CLASSIFICATIONS: frozenset[str] = frozenset(
-    {"PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED"}
+# PICO's canonical data classification labels (never accept/persist non-canonical labels).
+CANONICAL_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {"PUBLIC", "INTERNAL", "SENSITIVE", "SECRET"}
 )
 
 _FORBIDDEN_CALLER_KEYS: frozenset[str] = frozenset(
@@ -75,15 +76,20 @@ class PicoAdapterContext:
             object.__setattr__(
                 self, "caller_permissions", frozenset(self.caller_permissions)
             )
-        if self.context_classification not in _ALLOWED_CLASSIFICATIONS:
+        if self.context_classification not in CANONICAL_CLASSIFICATIONS:
             raise ValidationError(
-                f"Invalid context_classification '{self.context_classification}'."
+                f"Invalid context_classification '{self.context_classification}'. "
+                f"Must be one of {sorted(CANONICAL_CLASSIFICATIONS)}."
             )
         if self.execution_timeout_seconds is not None and (
             not math.isfinite(self.execution_timeout_seconds)
             or self.execution_timeout_seconds <= 0
         ):
             raise ValidationError("execution_timeout_seconds must be finite and > 0.")
+        if self.deadline_monotonic is not None and not math.isfinite(
+            self.deadline_monotonic
+        ):
+            raise ValidationError("deadline_monotonic must be finite.")
 
 
 def _resolve_allowed_capability(
@@ -145,7 +151,7 @@ def _compute_effective_timeout(
     capability: BaseCapability,
     context: PicoAdapterContext,
 ) -> float:
-    """Compute bounded execution timeout from capability metadata and caller deadline."""
+    """Compute strictly positive timeout bounded by capability and remaining deadline."""
     candidates: list[float] = [float(capability.metadata.timeout_seconds)]
     if context.execution_timeout_seconds is not None:
         candidates.append(float(context.execution_timeout_seconds))
@@ -154,7 +160,7 @@ def _compute_effective_timeout(
         if remaining <= 0:
             raise asyncio.TimeoutError("Adapter execution deadline already expired.")
         candidates.append(remaining)
-    return max(0.01, min(candidates))
+    return min(candidates)
 
 
 def _execution_to_tool_result(
@@ -225,6 +231,37 @@ def _cancel_non_terminal_execution(
         )
 
 
+def _verify_replay_binding(
+    *,
+    capability: BaseCapability,
+    prepared_input: dict[str, Any],
+    execution: ToolExecution,
+    context: PicoAdapterContext,
+) -> None:
+    """Ensure a submitted/replayed execution matches the current request and permissions."""
+    required_perm = capability.metadata.required_permission
+    if required_perm and required_perm not in context.caller_permissions:
+        raise AuthorizationError(
+            f"Unauthorized: Caller lacks required permission '{required_perm}' "
+            f"for capability '{capability.metadata.capability_id}'."
+        )
+    if (
+        execution.capability_id != capability.metadata.capability_id
+        or execution.capability_version != capability.metadata.version
+    ):
+        raise ValidationError(
+            f"Idempotency replay mismatch: existing execution '{execution.id}' is bound to "
+            f"'{execution.capability_id}@{execution.capability_version}', not "
+            f"'{capability.metadata.capability_id}@{capability.metadata.version}'."
+        )
+    expected_digest = compute_input_digest(prepared_input)
+    if execution.input_digest != expected_digest:
+        raise ValidationError(
+            f"Idempotency replay mismatch: input digest for tool_call_id does not match "
+            f"existing execution '{execution.id}'."
+        )
+
+
 async def _execute_via_engine(
     *,
     tool_name: str,
@@ -241,10 +278,25 @@ async def _execute_via_engine(
             tool_name, capability_registry
         )
         sanitized_params = _sanitize_tool_params(raw_params, capability)
+        required_perm = capability.metadata.required_permission
+        if required_perm and required_perm not in context.caller_permissions:
+            raise AuthorizationError(
+                f"Unauthorized: Caller lacks required permission '{required_perm}' "
+                f"for capability '{capability_id}'."
+            )
+        prepared_input = capability.prepare_input(dict(sanitized_params), db=db)
+        capability.input_model.model_validate(prepared_input)
     except (EntityNotFoundError, AuthorizationError, ValidationError) as exc:
         return ToolResult(
             tool_name=tool_name,
             content=str(exc),
+            success=False,
+            latency_seconds=time.perf_counter() - t0,
+        )
+    except Exception as exc:
+        return ToolResult(
+            tool_name=tool_name,
+            content=f"Invalid input for capability '{capability_id}': {exc}",
             success=False,
             latency_seconds=time.perf_counter() - t0,
         )
@@ -268,6 +320,12 @@ async def _execute_via_engine(
                 "openjarvis_tool_name": tool_name,
                 "openjarvis_tool_call_id": tool_call_id,
             },
+        )
+        _verify_replay_binding(
+            capability=capability,
+            prepared_input=prepared_input,
+            execution=execution,
+            context=context,
         )
     except (AuthorizationError, ValidationError, EntityNotFoundError) as exc:
         return ToolResult(
@@ -351,6 +409,20 @@ def _assert_no_running_loop(caller: str) -> None:
     )
 
 
+def _require_session_factory(
+    session_factory: Callable[[], Session] | None,
+    caller: str,
+) -> Callable[[], Session]:
+    """Require an isolated session_factory for synchronous worker-thread execution."""
+    if session_factory is None:
+        raise ValidationError(
+            f"Synchronous {caller}() requires session_factory so each thread owns an "
+            "isolated SQLAlchemy Session; caller-owned db Session is only supported "
+            "for async aexecute()."
+        )
+    return session_factory
+
+
 class PicoCapabilityTool(BaseTool):
     """OpenJarvis BaseTool adapter backed by a single allowlisted PICO capability."""
 
@@ -398,30 +470,45 @@ class PicoCapabilityTool(BaseTool):
 
     async def aexecute(self, **params: Any) -> ToolResult:
         """Asynchronously execute this tool through PICO's ToolExecutionEngine."""
-        if self._db is not None:
-            return await _execute_via_engine(
-                tool_name=self._tool_name,
-                raw_params=params,
-                tool_call_id=None,
-                db=self._db,
-                context=self._context,
-                capability_registry=self._registry,
-            )
-        assert self._session_factory is not None
-        with self._session_factory() as db:
-            return await _execute_via_engine(
-                tool_name=self._tool_name,
-                raw_params=params,
-                tool_call_id=None,
-                db=db,
-                context=self._context,
-                capability_registry=self._registry,
-            )
+        if self._session_factory is not None:
+            with self._session_factory() as db:
+                return await _execute_via_engine(
+                    tool_name=self._tool_name,
+                    raw_params=params,
+                    tool_call_id=None,
+                    db=db,
+                    context=self._context,
+                    capability_registry=self._registry,
+                )
+        assert self._db is not None
+        return await _execute_via_engine(
+            tool_name=self._tool_name,
+            raw_params=params,
+            tool_call_id=None,
+            db=self._db,
+            context=self._context,
+            capability_registry=self._registry,
+        )
 
     def execute(self, **params: Any) -> ToolResult:
         """Synchronous OpenJarvis BaseTool entrypoint for non-event-loop threads."""
         _assert_no_running_loop("PicoCapabilityTool.execute")
-        return asyncio.run(self.aexecute(**params))
+        factory = _require_session_factory(
+            self._session_factory, "PicoCapabilityTool.execute"
+        )
+
+        async def _run_with_owned_session() -> ToolResult:
+            with factory() as db:
+                return await _execute_via_engine(
+                    tool_name=self._tool_name,
+                    raw_params=params,
+                    tool_call_id=None,
+                    db=db,
+                    context=self._context,
+                    capability_registry=self._registry,
+                )
+
+        return asyncio.run(_run_with_owned_session())
 
 
 class PicoOpenJarvisToolExecutor:
@@ -462,8 +549,17 @@ class PicoOpenJarvisToolExecutor:
     def tools(self) -> list[PicoCapabilityTool]:
         return list(self._tools.values())
 
-    def openai_tools(self) -> list[dict[str, Any]]:
+    def begin_session(self, content: list[str] | None = None) -> None:
+        """OpenJarvis ToolExecutor session-boundary hook (no-op; PICO governs state)."""
+        return None
+
+    def get_openai_tools(self) -> list[dict[str, Any]]:
+        """Return allowlisted tools in OpenAI function-calling format."""
         return [tool.to_openai_function() for tool in self._tools.values()]
+
+    def openai_tools(self) -> list[dict[str, Any]]:
+        """Alias for ``get_openai_tools()``."""
+        return self.get_openai_tools()
 
     @staticmethod
     def _parse_arguments(tool_call: ToolCall) -> dict[str, Any]:
@@ -476,47 +572,74 @@ class PicoOpenJarvisToolExecutor:
             )
         return parsed
 
-    async def aexecute(self, tool_call: ToolCall) -> ToolResult:
-        """Execute an OpenJarvis ToolCall asynchronously on PICO's event loop."""
+    def _validate_and_parse_call(
+        self, tool_call: ToolCall
+    ) -> tuple[dict[str, Any] | None, ToolResult | None]:
         if tool_call.name not in self._tools:
-            return ToolResult(
+            return None, ToolResult(
                 tool_name=tool_call.name,
                 content=f"Unknown or disallowed tool: {tool_call.name}",
                 success=False,
             )
         try:
-            params = self._parse_arguments(tool_call)
+            return self._parse_arguments(tool_call), None
         except (json.JSONDecodeError, ValidationError, TypeError) as exc:
-            return ToolResult(
+            return None, ToolResult(
                 tool_name=tool_call.name,
                 content=f"Invalid arguments JSON: {exc}",
                 success=False,
             )
 
-        if self._db is not None:
-            return await _execute_via_engine(
-                tool_name=tool_call.name,
-                raw_params=params,
-                tool_call_id=tool_call.id,
-                db=self._db,
-                context=self._context,
-                capability_registry=self._registry,
-            )
-        assert self._session_factory is not None
-        with self._session_factory() as db:
-            return await _execute_via_engine(
-                tool_name=tool_call.name,
-                raw_params=params,
-                tool_call_id=tool_call.id,
-                db=db,
-                context=self._context,
-                capability_registry=self._registry,
-            )
+    async def aexecute(self, tool_call: ToolCall) -> ToolResult:
+        """Execute an OpenJarvis ToolCall asynchronously on PICO's event loop."""
+        params, err_result = self._validate_and_parse_call(tool_call)
+        if err_result is not None:
+            return err_result
+        assert params is not None
+
+        if self._session_factory is not None:
+            with self._session_factory() as db:
+                return await _execute_via_engine(
+                    tool_name=tool_call.name,
+                    raw_params=params,
+                    tool_call_id=tool_call.id,
+                    db=db,
+                    context=self._context,
+                    capability_registry=self._registry,
+                )
+        assert self._db is not None
+        return await _execute_via_engine(
+            tool_name=tool_call.name,
+            raw_params=params,
+            tool_call_id=tool_call.id,
+            db=self._db,
+            context=self._context,
+            capability_registry=self._registry,
+        )
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
         """Execute an OpenJarvis ToolCall synchronously from a worker/CLI thread."""
         _assert_no_running_loop("PicoOpenJarvisToolExecutor.execute")
-        return asyncio.run(self.aexecute(tool_call))
+        factory = _require_session_factory(
+            self._session_factory, "PicoOpenJarvisToolExecutor.execute"
+        )
+        params, err_result = self._validate_and_parse_call(tool_call)
+        if err_result is not None:
+            return err_result
+        assert params is not None
+
+        async def _run_with_owned_session() -> ToolResult:
+            with factory() as db:
+                return await _execute_via_engine(
+                    tool_name=tool_call.name,
+                    raw_params=params,
+                    tool_call_id=tool_call.id,
+                    db=db,
+                    context=self._context,
+                    capability_registry=self._registry,
+                )
+
+        return asyncio.run(_run_with_owned_session())
 
 
 def build_openjarvis_tools(
