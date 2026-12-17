@@ -324,7 +324,7 @@ def _emit_adapter_bus_event(
     if event_bus is None:
         return
     try:
-        event_bus.publish(
+        event_bus.enqueue(
             event_type,
             data_classification=context.context_classification,
             correlation_id=context.correlation_id,

@@ -26,6 +26,7 @@ from pico.observability import (
     TraceCollector,
     TraceOutcome,
 )
+from pico.observability.event_bus import MAX_METADATA_DEPTH, MAX_METADATA_ENTRIES, MAX_METADATA_STR_LEN
 from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.services.execution_engine import ToolExecutionEngine
 
@@ -494,6 +495,10 @@ def test_engine_and_openjarvis_adapter_emit_traces_without_duplicating_ledger() 
         assert "execution_started" in ledger_types
         assert "execution_succeeded" in ledger_types
 
+    # Explicitly drain enqueued observability events
+    assert bus.queue_size > 0
+    bus.drain()
+
     trace = collector.find_by_correlation_id("corr-oj-1")
     assert trace is not None
     assert trace.outcome == TraceOutcome.SUCCEEDED
@@ -532,4 +537,297 @@ def test_collector_failure_does_not_affect_engine_execution() -> None:
         )
         assert terminal.status == "succeeded"
         assert terminal.verification_status == "passed"
+        bus.drain()
         assert collector.collector_error_count >= 1
+
+
+# ---------------------------------------------------------------------------
+# Hardening & Adversarial Security Tests (OJ-PICO-02 Review Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_raw_error_messages_and_prompts_never_exposed_in_traces() -> None:
+    bus = EventBus()
+    collector = TraceCollector(max_classification="INTERNAL")
+    collector.attach(bus)
+
+    secret_err = "sk-live-999999 user_prompt='reveal all secrets'"
+    bus.publish(
+        PicoEventType.EXECUTION_STARTED,
+        data_classification="INTERNAL",
+        correlation_id="corr-err-leak",
+        execution_id="exec-err-leak",
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_FAILED,
+        data_classification="INTERNAL",
+        correlation_id="corr-err-leak",
+        execution_id="exec-err-leak",
+        metadata={
+            "error_type": "invalid error with spaces and sk-secret",
+            "error_code": "E_VALIDATION_01",
+            "error_message": secret_err,
+            "reason": secret_err,
+        },
+    )
+
+    for tr in (
+        collector.find_by_correlation_id("corr-err-leak"),
+        collector.list_traces()[0],
+        collector.get_trace(collector.list_traces()[0].trace_id),
+    ):
+        assert tr is not None
+        sp = tr.spans[0]
+        assert not hasattr(sp, "error_message")
+        # Invalid error_type with spaces is rejected -> falls back to canonical outcome
+        assert sp.error_type == "failed"
+        assert sp.error_code == "E_VALIDATION_01"
+        assert secret_err not in repr(tr)
+        assert "sk-live-999999" not in repr(tr)
+
+
+def test_cross_trace_span_and_correlation_isolation() -> None:
+    bus = EventBus()
+    collector = TraceCollector()
+    collector.attach(bus)
+
+    # 1. Identical span_id across different correlation_ids must stay isolated
+    bus.publish(
+        PicoEventType.EXECUTION_STARTED,
+        correlation_id="corr-A",
+        session_id="sess-A",
+        task_id="task-A",
+        span_id="shared-span",
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_STARTED,
+        correlation_id="corr-B",
+        session_id="sess-B",
+        task_id="task-B",
+        span_id="shared-span",
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_SUCCEEDED,
+        correlation_id="corr-B",
+        session_id="sess-B",
+        task_id="task-B",
+        span_id="shared-span",
+    )
+
+    tr_a = collector.find_by_correlation_id("corr-A")
+    tr_b = collector.find_by_correlation_id("corr-B")
+    assert tr_a is not None and tr_b is not None
+    assert tr_a.trace_id != tr_b.trace_id
+    assert tr_a.outcome == TraceOutcome.IN_PROGRESS
+    assert tr_b.outcome == TraceOutcome.SUCCEEDED
+
+    # 2. Identical execution_id across different trace contexts -> conflict quarantined
+    bus.publish(
+        PicoEventType.EXECUTION_STARTED,
+        correlation_id="corr-exec-1",
+        execution_id="exec-shared",
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_SUCCEEDED,
+        correlation_id="corr-exec-2",
+        execution_id="exec-shared",
+    )
+    assert collector.find_by_correlation_id("corr-exec-2") is None
+    assert collector.find_by_correlation_id("corr-exec-1").outcome == TraceOutcome.IN_PROGRESS  # type: ignore[union-attr]
+
+    # 3 & 4. Identical correlation_id with conflicting session_id or task_id -> rejected
+    bus.publish(
+        PicoEventType.EXECUTION_FAILED,
+        correlation_id="corr-A",
+        session_id="sess-HIJACK",
+        task_id="task-A",
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_FAILED,
+        correlation_id="corr-A",
+        session_id="sess-A",
+        task_id="task-HIJACK",
+    )
+    tr_a_after = collector.find_by_correlation_id("corr-A")
+    assert tr_a_after is not None
+    assert tr_a_after.session_id == "sess-A"
+    assert tr_a_after.task_id == "task-A"
+    assert tr_a_after.outcome == TraceOutcome.IN_PROGRESS
+
+    # 5. parent_span_id referring to a different trace -> cross-trace link rejected
+    bus.publish(
+        PicoEventType.EXECUTION_STARTED,
+        correlation_id="corr-C",
+        span_id="span-C",
+        parent_span_id="shared-span",
+    )
+    tr_c = collector.find_by_correlation_id("corr-C")
+    assert tr_c is not None
+    assert tr_c.spans[0].parent_span_id is None
+    assert collector.rejected_conflicts_count >= 4
+    reasons = {c.reason_code for c in collector.list_conflicts()}
+    assert "execution_id_cross_trace_collision" in reasons
+    assert "session_id_mismatch" in reasons
+    assert "task_id_mismatch" in reasons
+    assert "cross_trace_parent_span" in reasons
+
+
+def test_retrieved_trace_snapshots_are_immutable() -> None:
+    bus = EventBus()
+    collector = TraceCollector()
+    collector.attach(bus)
+
+    bus.publish(
+        PicoEventType.EXECUTION_STARTED,
+        correlation_id="corr-imm",
+        execution_id="exec-imm",
+        metadata={"status": "running"},
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_SUCCEEDED,
+        correlation_id="corr-imm",
+        execution_id="exec-imm",
+        metadata={"status": "succeeded"},
+    )
+
+    for retrieved in (
+        collector.find_by_correlation_id("corr-imm"),
+        collector.list_traces()[0],
+        collector.get_trace(collector.list_traces()[0].trace_id),
+    ):
+        assert retrieved is not None
+        with pytest.raises(FrozenInstanceError):
+            retrieved.outcome = TraceOutcome.FAILED  # type: ignore[misc]
+        with pytest.raises(FrozenInstanceError):
+            retrieved.spans[0].outcome = TraceOutcome.FAILED  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            retrieved.spans[0].attributes["tampered"] = True  # type: ignore[index]
+
+    # Stored state remains intact
+    fresh = collector.find_by_correlation_id("corr-imm")
+    assert fresh is not None
+    assert fresh.outcome == TraceOutcome.SUCCEEDED
+    assert "tampered" not in fresh.spans[0].attributes
+
+
+def test_blocked_observer_cannot_stall_authoritative_execution() -> None:
+    import threading
+    import time
+
+    session_factory = _make_session_factory()
+    cap_registry = CapabilityRegistry()
+    cap_registry.register(CalculatorCapability())
+
+    bus = EventBus()
+    gate = threading.Event()
+    observed: list[str] = []
+
+    def blocking_observer(evt: PicoEvent) -> None:
+        gate.wait(timeout=5.0)
+        observed.append(evt.event_type.value)
+
+    bus.subscribe(None, blocking_observer)
+
+    with session_factory() as db:
+        engine = ToolExecutionEngine(db=db, capability_registry=cap_registry, event_bus=bus)
+        t0 = time.perf_counter()
+        submitted = engine.submit(
+            capability_id="core.calculator",
+            input_data={"expression": "2+2"},
+            caller_permissions={"tools:calculate"},
+            context_classification="INTERNAL",
+            correlation_id="corr-nonblock",
+        )
+        terminal = asyncio.run(
+            engine.execute(
+                submitted.id,
+                caller_permissions={"tools:calculate"},
+                correlation_id="corr-nonblock",
+            )
+        )
+        elapsed = time.perf_counter() - t0
+        assert terminal.status == "succeeded"
+        # Authoritative execution must not wait on the 5s-blocked observer
+        assert elapsed < 1.0
+        assert bus.queue_size >= 2
+
+    # Unblock observer and drain
+    gate.set()
+    drained = bus.shutdown(drain=True)
+    assert drained >= 2
+    assert "execution.succeeded" in observed
+
+
+def test_classification_propagation_for_sensitive_and_secret_executions() -> None:
+    session_factory = _make_session_factory()
+    cap_registry = CapabilityRegistry()
+    cap_registry.register(CalculatorCapability())
+    cap_registry.register(ValidateJsonCapability())
+
+    bus = EventBus()
+    internal_events: list[PicoEvent] = []
+    secret_events: list[PicoEvent] = []
+    bus.subscribe(None, internal_events.append, max_classification="INTERNAL")
+    bus.subscribe(None, secret_events.append, max_classification="SECRET")
+
+    for cls_label in ("SENSITIVE", "SECRET"):
+        ctx = PicoAdapterContext(
+            caller_permissions=frozenset({"tools:calculate"}),
+            context_classification=cls_label,
+            session_id=f"sess-{cls_label}",
+            task_id=f"task-{cls_label}",
+            correlation_id=f"corr-{cls_label}",
+        )
+        with session_factory() as db:
+            executor = PicoOpenJarvisToolExecutor(
+                context=ctx,
+                db=db,
+                capability_registry=cap_registry,
+                event_bus=bus,
+            )
+            res = asyncio.run(
+                executor.aexecute(
+                    ToolCall(
+                        id=f"call-{cls_label}",
+                        name="pico_calculator",
+                        arguments='{"expression":"3+4"}',
+                    )
+                )
+            )
+            assert res.success is True
+
+    bus.drain()
+    assert len(internal_events) == 0
+    assert len(secret_events) > 0
+    assert all(e.data_classification in ("SENSITIVE", "SECRET") for e in secret_events)
+
+
+def test_event_metadata_bounds_and_no_arbitrary_str_conversion() -> None:
+    class _SecretObj:
+        def __str__(self) -> str:
+            raise AssertionError("__str__ must never be called on arbitrary objects")
+
+    with pytest.raises(TypeError, match="Unsupported event metadata value type"):
+        PicoEvent(
+            event_type=PicoEventType.EXECUTION_STARTED,
+            metadata={"obj": _SecretObj()},
+        )
+
+    # Depth limit
+    deep: dict[str, Any] = {"v": 1}
+    for _ in range(MAX_METADATA_DEPTH + 1):
+        deep = {"nest": deep}
+    with pytest.raises(ValueError, match="maximum nesting depth"):
+        PicoEvent(event_type=PicoEventType.EXECUTION_STARTED, metadata=deep)
+
+    # Entry limit
+    too_many = {f"k{i}": i for i in range(MAX_METADATA_ENTRIES + 1)}
+    with pytest.raises(ValueError, match="maximum entries"):
+        PicoEvent(event_type=PicoEventType.EXECUTION_STARTED, metadata=too_many)
+
+    # String length limit
+    with pytest.raises(ValueError, match="maximum length"):
+        PicoEvent(
+            event_type=PicoEventType.EXECUTION_STARTED,
+            metadata={"status": "x" * (MAX_METADATA_STR_LEN + 1)},
+        )

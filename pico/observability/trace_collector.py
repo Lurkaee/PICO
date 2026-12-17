@@ -1,19 +1,21 @@
 """Privacy-preserving, bounded in-memory TraceCollector for PICO observability.
 
-Consumes safe event metadata from ``EventBus`` and builds correlated
-``ExecutionTrace`` and ``TraceSpan`` trees without duplicating PICO's
-authoritative ``EventLedgerRepository`` or altering execution outcomes.
+Consumes safe event metadata from ``EventBus`` and builds correlated,
+immutable ``ExecutionTrace`` and ``TraceSpan`` snapshots without duplicating
+PICO's authoritative ``EventLedgerRepository`` or altering execution outcomes.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from pico.core.classification import max_classification
@@ -26,6 +28,19 @@ from pico.observability.event_bus import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_TOKEN_VALIDATED_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "verification_status",
+        "error_type",
+        "error_code",
+        "outcome",
+        "risk_tier",
+        "reason_code",
+    }
+)
 
 _TRACE_ATTRIBUTE_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -46,6 +61,10 @@ _TRACE_ATTRIBUTE_ALLOWLIST: frozenset[str] = frozenset(
         "reason_code",
     }
 )
+
+MAX_ATTR_STR_LEN = 64
+MAX_ATTRIBUTES_PER_SPAN = 32
+MAX_CONFLICTS_RETAINED = 128
 
 _START_EVENT_TYPES: frozenset[PicoEventType] = frozenset(
     {
@@ -93,8 +112,6 @@ _TIMED_OUT_EVENT_TYPES: frozenset[PicoEventType] = frozenset(
     }
 )
 
-_MAX_ERROR_MSG_LEN = 256
-
 
 class TraceOutcome(str, Enum):
     """Explicit outcome states for spans and traces."""
@@ -106,9 +123,9 @@ class TraceOutcome(str, Enum):
     TIMED_OUT = "timed_out"
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class TraceSpan:
-    """A single correlated unit of execution within an ExecutionTrace."""
+    """Immutable snapshot of a correlated execution span."""
 
     span_id: str
     trace_id: str
@@ -128,13 +145,13 @@ class TraceSpan:
     duration_ms: float | None = None
     outcome: TraceOutcome = TraceOutcome.IN_PROGRESS
     error_type: str | None = None
-    error_message: str | None = None
-    attributes: dict[str, Any] = field(default_factory=dict)
+    error_code: str | None = None
+    attributes: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ExecutionTrace:
-    """Correlated tree of TraceSpans for an execution or workflow flow."""
+    """Immutable snapshot of a correlated ExecutionTrace and its spans."""
 
     trace_id: str
     started_at: float
@@ -144,40 +161,139 @@ class ExecutionTrace:
     session_id: str | None = None
     task_id: str | None = None
     root_span_id: str | None = None
-    spans: list[TraceSpan] = field(default_factory=list)
+    spans: tuple[TraceSpan, ...] = ()
     ended_at: float | None = None
     end_monotonic_ns: int | None = None
     duration_ms: float | None = None
     outcome: TraceOutcome = TraceOutcome.IN_PROGRESS
 
 
+@dataclass(frozen=True, slots=True)
+class CorrelationConflict:
+    """Structural record of a rejected correlation/span identity conflict."""
+
+    reason_code: str
+    trace_id: str | None
+    correlation_id: str | None
+    timestamp: float
+
+
+@dataclass(slots=True)
+class _MutableSpan:
+    span_id: str
+    trace_id: str
+    parent_span_id: str | None
+    name: str
+    started_at: float
+    start_monotonic_ns: int
+    data_classification: str = "INTERNAL"
+    correlation_id: str | None = None
+    session_id: str | None = None
+    task_id: str | None = None
+    execution_id: str | None = None
+    workflow_run_id: str | None = None
+    capability_id: str | None = None
+    ended_at: float | None = None
+    end_monotonic_ns: int | None = None
+    duration_ms: float | None = None
+    outcome: TraceOutcome = TraceOutcome.IN_PROGRESS
+    error_type: str | None = None
+    error_code: str | None = None
+    attributes: dict[str, Any] = field(default_factory=dict)
+
+    def to_snapshot(self) -> TraceSpan:
+        return TraceSpan(
+            span_id=self.span_id,
+            trace_id=self.trace_id,
+            parent_span_id=self.parent_span_id,
+            name=self.name,
+            started_at=self.started_at,
+            start_monotonic_ns=self.start_monotonic_ns,
+            data_classification=self.data_classification,
+            correlation_id=self.correlation_id,
+            session_id=self.session_id,
+            task_id=self.task_id,
+            execution_id=self.execution_id,
+            workflow_run_id=self.workflow_run_id,
+            capability_id=self.capability_id,
+            ended_at=self.ended_at,
+            end_monotonic_ns=self.end_monotonic_ns,
+            duration_ms=self.duration_ms,
+            outcome=self.outcome,
+            error_type=self.error_type,
+            error_code=self.error_code,
+            attributes=MappingProxyType(dict(self.attributes)),
+        )
+
+
+@dataclass(slots=True)
+class _MutableTrace:
+    trace_id: str
+    started_at: float
+    start_monotonic_ns: int
+    data_classification: str = "INTERNAL"
+    correlation_id: str | None = None
+    session_id: str | None = None
+    task_id: str | None = None
+    root_span_id: str | None = None
+    spans: list[_MutableSpan] = field(default_factory=list)
+    ended_at: float | None = None
+    end_monotonic_ns: int | None = None
+    duration_ms: float | None = None
+    outcome: TraceOutcome = TraceOutcome.IN_PROGRESS
+
+    def to_snapshot(self) -> ExecutionTrace:
+        return ExecutionTrace(
+            trace_id=self.trace_id,
+            started_at=self.started_at,
+            start_monotonic_ns=self.start_monotonic_ns,
+            data_classification=self.data_classification,
+            correlation_id=self.correlation_id,
+            session_id=self.session_id,
+            task_id=self.task_id,
+            root_span_id=self.root_span_id,
+            spans=tuple(sp.to_snapshot() for sp in self.spans),
+            ended_at=self.ended_at,
+            end_monotonic_ns=self.end_monotonic_ns,
+            duration_ms=self.duration_ms,
+            outcome=self.outcome,
+        )
+
+
+def _validate_safe_token(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or not _SAFE_TOKEN_RE.match(cleaned):
+        return None
+    return cleaned
+
+
 def _extract_safe_attributes(
     metadata: Mapping[str, Any],
     classification: str,
 ) -> dict[str, Any]:
-    """Extract only allowlisted, privacy-safe structural attributes for traces."""
+    """Extract only allowlisted, type-checked, bounded structural attributes for traces."""
     if classification in ("SENSITIVE", "SECRET"):
         return {}
     safe: dict[str, Any] = {}
     for key in _TRACE_ATTRIBUTE_ALLOWLIST:
-        if key in metadata:
-            val = metadata[key]
-            if isinstance(val, (str, int, float, bool)) or val is None:
+        if key not in metadata:
+            continue
+        if len(safe) >= MAX_ATTRIBUTES_PER_SPAN:
+            break
+        val = metadata[key]
+        if key in _TOKEN_VALIDATED_KEYS:
+            tok = _validate_safe_token(val)
+            if tok is not None:
+                safe[key] = tok
+            continue
+        if isinstance(val, str):
+            if len(val) <= MAX_ATTR_STR_LEN:
                 safe[key] = val
-            else:
-                safe[key] = str(val)
+        elif isinstance(val, (int, float, bool)) or val is None:
+            safe[key] = val
     return safe
-
-
-def _truncate_error(msg: Any) -> str | None:
-    if msg is None:
-        return None
-    text = str(msg).strip()
-    if not text:
-        return None
-    if len(text) > _MAX_ERROR_MSG_LEN:
-        return text[: _MAX_ERROR_MSG_LEN - 3] + "..."
-    return text
 
 
 def _span_name_for_event(event: PicoEvent) -> str:
@@ -185,12 +301,12 @@ def _span_name_for_event(event: PicoEvent) -> str:
     if val.startswith("execution."):
         return f"execution:{event.capability_id}" if event.capability_id else "execution"
     if val.startswith("workflow.step_"):
-        step_id = event.metadata.get("step_id")
+        step_id = _validate_safe_token(event.metadata.get("step_id"))
         return f"workflow.step:{step_id}" if step_id else "workflow.step"
     if val.startswith("workflow."):
         return "workflow"
     if event.event_type in (PicoEventType.TOOL_CALL_START, PicoEventType.TOOL_CALL_END):
-        tool_name = event.metadata.get("tool_name") or event.capability_id
+        tool_name = _validate_safe_token(event.metadata.get("tool_name")) or event.capability_id
         return f"tool_call:{tool_name}" if tool_name else "tool_call"
     if event.event_type in (PicoEventType.INFERENCE_START, PicoEventType.INFERENCE_END):
         return "inference"
@@ -216,13 +332,16 @@ class TraceCollector:
         self._max_classification = validate_classification(max_classification)
 
         self._lock = threading.RLock()
-        self._traces: OrderedDict[str, ExecutionTrace] = OrderedDict()
+        self._traces: OrderedDict[str, _MutableTrace] = OrderedDict()
         self._correlation_index: dict[str, str] = {}
-        self._span_index: dict[str, TraceSpan] = {}
+        self._trace_spans: dict[str, dict[str, _MutableSpan]] = {}
+        self._execution_trace_map: dict[str, str] = {}
+        self._conflicts: deque[CorrelationConflict] = deque(maxlen=MAX_CONFLICTS_RETAINED)
         self._bus: EventBus | None = None
         self._subscription: SubscriptionHandle | None = None
         self._collector_error_count = 0
         self._dropped_traces_count = 0
+        self._rejected_conflicts_count = 0
 
     @property
     def max_classification(self) -> str:
@@ -242,6 +361,11 @@ class TraceCollector:
     def dropped_traces_count(self) -> int:
         with self._lock:
             return self._dropped_traces_count
+
+    @property
+    def rejected_conflicts_count(self) -> int:
+        with self._lock:
+            return self._rejected_conflicts_count
 
     def attach(self, bus: EventBus) -> SubscriptionHandle:
         """Subscribe this TraceCollector to an EventBus."""
@@ -274,11 +398,13 @@ class TraceCollector:
         self.detach()
 
     def clear(self) -> None:
-        """Clear all in-memory traces and span indices."""
+        """Clear all in-memory traces, span indices, and conflict records."""
         with self._lock:
             self._traces.clear()
             self._correlation_index.clear()
-            self._span_index.clear()
+            self._trace_spans.clear()
+            self._execution_trace_map.clear()
+            self._conflicts.clear()
 
     def shutdown(self) -> None:
         """Detach from EventBus and release retained traces."""
@@ -301,6 +427,24 @@ class TraceCollector:
                 event.event_type.value,
             )
 
+    def _record_conflict_locked(
+        self,
+        *,
+        reason_code: str,
+        trace_id: str | None,
+        correlation_id: str | None,
+        timestamp: float,
+    ) -> None:
+        self._rejected_conflicts_count += 1
+        self._conflicts.append(
+            CorrelationConflict(
+                reason_code=reason_code,
+                trace_id=trace_id,
+                correlation_id=correlation_id,
+                timestamp=timestamp,
+            )
+        )
+
     def _trace_key_for_event(self, event: PicoEvent) -> str:
         return (
             event.correlation_id
@@ -317,28 +461,51 @@ class TraceCollector:
         if event.execution_id:
             return f"exec:{event.execution_id}"
         if event.workflow_run_id and "step_id" in event.metadata:
-            return f"wf_step:{event.workflow_run_id}:{event.metadata['step_id']}"
+            step_id = _validate_safe_token(event.metadata.get("step_id"))
+            if step_id:
+                return f"wf_step:{event.workflow_run_id}:{step_id}"
         if event.workflow_run_id:
             return f"wf:{event.workflow_run_id}"
         return event.event_id
 
-    def _resolve_parent_span_id(
+    def _resolve_parent_span_id_locked(
         self,
         event: PicoEvent,
-        trace: ExecutionTrace,
+        trace: _MutableTrace,
         span_key: str,
+        trace_spans: dict[str, _MutableSpan],
     ) -> str | None:
         if event.parent_span_id:
-            return event.parent_span_id
+            if event.parent_span_id in trace_spans and event.parent_span_id != span_key:
+                return event.parent_span_id
+            # Reject cross-trace or unknown parent span link
+            other_trace_has = any(
+                event.parent_span_id in spans
+                for tid, spans in self._trace_spans.items()
+                if tid != trace.trace_id
+            )
+            self._record_conflict_locked(
+                reason_code=(
+                    "cross_trace_parent_span"
+                    if other_trace_has
+                    else "unknown_parent_span"
+                ),
+                trace_id=trace.trace_id,
+                correlation_id=event.correlation_id,
+                timestamp=event.timestamp,
+            )
+            return None
+
         if event.execution_id and event.workflow_run_id:
-            step_id = event.metadata.get("step_id")
+            step_id = _validate_safe_token(event.metadata.get("step_id"))
             if step_id:
                 step_key = f"wf_step:{event.workflow_run_id}:{step_id}"
-                if step_key in self._span_index:
+                if step_key in trace_spans:
                     return step_key
             wf_key = f"wf:{event.workflow_run_id}"
-            if wf_key in self._span_index:
+            if wf_key in trace_spans:
                 return wf_key
+
         if trace.root_span_id and trace.root_span_id != span_key:
             return trace.root_span_id
         return None
@@ -352,22 +519,64 @@ class TraceCollector:
                     break
             if evict_id is None:
                 evict_id = next(iter(self._traces))
-            evicted = self._traces.pop(evict_id)
+            self._traces.pop(evict_id)
+            self._trace_spans.pop(evict_id, None)
             self._dropped_traces_count += 1
-            for sp in evicted.spans:
-                self._span_index.pop(sp.span_id, None)
-            stale_keys = [k for k, v in self._correlation_index.items() if v == evict_id]
-            for k in stale_keys:
+
+            stale_corr = [k for k, v in self._correlation_index.items() if v == evict_id]
+            for k in stale_corr:
                 self._correlation_index.pop(k, None)
+
+            stale_exec = [k for k, v in self._execution_trace_map.items() if v == evict_id]
+            for k in stale_exec:
+                self._execution_trace_map.pop(k, None)
 
     def _process_event_locked(self, event: PicoEvent) -> None:
         trace_key = self._trace_key_for_event(event)
         trace_id = self._correlation_index.get(trace_key)
         trace = self._traces.get(trace_id) if trace_id else None
 
+        if trace is not None:
+            # Fail-closed identity conflict checks on existing trace
+            if (
+                trace.session_id is not None
+                and event.session_id is not None
+                and event.session_id != trace.session_id
+            ):
+                self._record_conflict_locked(
+                    reason_code="session_id_mismatch",
+                    trace_id=trace.trace_id,
+                    correlation_id=event.correlation_id,
+                    timestamp=event.timestamp,
+                )
+                return
+            if (
+                trace.task_id is not None
+                and event.task_id is not None
+                and event.task_id != trace.task_id
+            ):
+                self._record_conflict_locked(
+                    reason_code="task_id_mismatch",
+                    trace_id=trace.trace_id,
+                    correlation_id=event.correlation_id,
+                    timestamp=event.timestamp,
+                )
+                return
+
+        if event.execution_id is not None:
+            bound_trace_id = self._execution_trace_map.get(event.execution_id)
+            if bound_trace_id is not None and (trace is None or bound_trace_id != trace.trace_id):
+                self._record_conflict_locked(
+                    reason_code="execution_id_cross_trace_collision",
+                    trace_id=trace.trace_id if trace else None,
+                    correlation_id=event.correlation_id,
+                    timestamp=event.timestamp,
+                )
+                return
+
         if trace is None:
             trace_id = f"trc_{uuid.uuid4().hex[:12]}"
-            trace = ExecutionTrace(
+            trace = _MutableTrace(
                 trace_id=trace_id,
                 started_at=event.timestamp,
                 start_monotonic_ns=event.monotonic_ns,
@@ -377,6 +586,7 @@ class TraceCollector:
                 task_id=event.task_id,
             )
             self._traces[trace_id] = trace
+            self._trace_spans[trace_id] = {}
             self._correlation_index[trace_key] = trace_id
             self._evict_if_needed_locked()
         else:
@@ -390,13 +600,19 @@ class TraceCollector:
             if trace.task_id is None and event.task_id is not None:
                 trace.task_id = event.task_id
 
+        if event.execution_id is not None:
+            self._execution_trace_map[event.execution_id] = trace.trace_id
+
+        trace_spans = self._trace_spans[trace.trace_id]
         span_key = self._span_key_for_event(event)
-        span = self._span_index.get(span_key)
+        span = trace_spans.get(span_key)
         if span is None:
             if len(trace.spans) >= self._max_spans_per_trace:
                 return
-            parent_span_id = self._resolve_parent_span_id(event, trace, span_key)
-            span = TraceSpan(
+            parent_span_id = self._resolve_parent_span_id_locked(
+                event, trace, span_key, trace_spans
+            )
+            span = _MutableSpan(
                 span_id=span_key,
                 trace_id=trace.trace_id,
                 parent_span_id=parent_span_id,
@@ -414,7 +630,7 @@ class TraceCollector:
             if trace.root_span_id is None:
                 trace.root_span_id = span_key
             trace.spans.append(span)
-            self._span_index[span_key] = span
+            trace_spans[span_key] = span
         else:
             span.data_classification = max_classification(
                 span.data_classification,
@@ -425,10 +641,15 @@ class TraceCollector:
 
         safe_attrs = _extract_safe_attributes(event.metadata, event.data_classification)
         if safe_attrs:
-            span.attributes.update(safe_attrs)
+            remaining = MAX_ATTRIBUTES_PER_SPAN - len(span.attributes)
+            for k, v in safe_attrs.items():
+                if k in span.attributes:
+                    span.attributes[k] = v
+                elif remaining > 0:
+                    span.attributes[k] = v
+                    remaining -= 1
 
         if event.event_type in _START_EVENT_TYPES and span.outcome == TraceOutcome.IN_PROGRESS:
-            # Keep earliest start monotonic timestamp if already started
             return
 
         outcome: TraceOutcome | None = None
@@ -453,16 +674,14 @@ class TraceCollector:
                 (event.monotonic_ns - span.start_monotonic_ns) / 1_000_000.0,
             )
             if outcome in (TraceOutcome.FAILED, TraceOutcome.CANCELLED, TraceOutcome.TIMED_OUT):
-                err_type = event.metadata.get("error_type")
-                span.error_type = str(err_type) if err_type is not None else outcome.value
-                if event.data_classification not in ("SENSITIVE", "SECRET"):
-                    span.error_message = _truncate_error(
-                        event.metadata.get("error_message") or event.metadata.get("reason")
-                    )
+                span.error_type = (
+                    _validate_safe_token(event.metadata.get("error_type")) or outcome.value
+                )
+                span.error_code = _validate_safe_token(event.metadata.get("error_code"))
 
             self._finalize_trace_if_complete_locked(trace)
 
-    def _finalize_trace_if_complete_locked(self, trace: ExecutionTrace) -> None:
+    def _finalize_trace_if_complete_locked(self, trace: _MutableTrace) -> None:
         if not trace.spans:
             return
         if any(sp.outcome == TraceOutcome.IN_PROGRESS for sp in trace.spans):
@@ -484,25 +703,37 @@ class TraceCollector:
 
     def get_trace(self, trace_id: str) -> ExecutionTrace | None:
         with self._lock:
-            return self._traces.get(trace_id)
+            tr = self._traces.get(trace_id)
+            return tr.to_snapshot() if tr is not None else None
 
     def find_by_correlation_id(self, correlation_id: str) -> ExecutionTrace | None:
         with self._lock:
             trace_id = self._correlation_index.get(correlation_id)
             if trace_id is None:
                 return None
-            return self._traces.get(trace_id)
+            tr = self._traces.get(trace_id)
+            return tr.to_snapshot() if tr is not None else None
 
     def list_traces(self, limit: int = 50) -> list[ExecutionTrace]:
         with self._lock:
             items = list(self._traces.values())
             if limit <= 0:
                 return []
-            return items[-limit:]
+            return [tr.to_snapshot() for tr in items[-limit:]]
+
+    def list_conflicts(self, limit: int = 50) -> list[CorrelationConflict]:
+        with self._lock:
+            if limit <= 0:
+                return []
+            return list(self._conflicts)[-limit:]
 
 
 __all__ = [
+    "CorrelationConflict",
     "ExecutionTrace",
+    "MAX_ATTRIBUTES_PER_SPAN",
+    "MAX_ATTR_STR_LEN",
+    "MAX_CONFLICTS_RETAINED",
     "TraceCollector",
     "TraceOutcome",
     "TraceSpan",

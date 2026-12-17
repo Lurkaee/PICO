@@ -171,7 +171,7 @@ class WorkflowService:
         if self.event_bus is None:
             return
         try:
-            self.event_bus.publish(
+            self.event_bus.enqueue(
                 event_type,
                 data_classification=run.data_classification,
                 correlation_id=run.correlation_id,

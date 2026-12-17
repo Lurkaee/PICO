@@ -13,6 +13,7 @@ from pico.observability.event_bus import (
     validate_classification,
 )
 from pico.observability.trace_collector import (
+    CorrelationConflict,
     ExecutionTrace,
     TraceCollector,
     TraceOutcome,
@@ -20,6 +21,7 @@ from pico.observability.trace_collector import (
 )
 
 __all__ = [
+    "CorrelationConflict",
     "EventBus",
     "EventBusClosedError",
     "EventBusError",

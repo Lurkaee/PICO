@@ -67,6 +67,11 @@ _STRUCTURAL_SAFE_KEYS: frozenset[str] = frozenset(
 
 _OVERFLOW_POLICIES: frozenset[str] = frozenset({"raise", "drop_oldest", "drop_newest"})
 
+MAX_METADATA_DEPTH = 4
+MAX_METADATA_ENTRIES = 32
+MAX_METADATA_KEY_LEN = 64
+MAX_METADATA_STR_LEN = 512
+
 
 class EventBusError(Exception):
     """Base error for EventBus operations."""
@@ -136,25 +141,54 @@ def validate_classification(classification: str | None) -> str:
     return upper
 
 
-def _redact_and_freeze(value: Any) -> Any:
-    """Recursively redact sensitive keys and freeze containers into immutable structures."""
+def _redact_and_freeze(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively redact sensitive keys, enforce bounds, and freeze containers."""
+    if _depth > MAX_METADATA_DEPTH:
+        raise ValueError(f"Event metadata exceeds maximum nesting depth ({MAX_METADATA_DEPTH}).")
+
     if isinstance(value, Mapping):
+        if len(value) > MAX_METADATA_ENTRIES:
+            raise ValueError(
+                f"Event metadata mapping exceeds maximum entries ({MAX_METADATA_ENTRIES})."
+            )
         frozen_dict: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
-            key = str(raw_k)
-            lowered = key.lower()
+            if not isinstance(raw_k, str):
+                raise TypeError("Event metadata keys must be strings.")
+            if len(raw_k) > MAX_METADATA_KEY_LEN:
+                raise ValueError(
+                    f"Event metadata key exceeds maximum length ({MAX_METADATA_KEY_LEN})."
+                )
+            lowered = raw_k.lower()
             if any(sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS):
-                frozen_dict[key] = "[REDACTED]"
+                frozen_dict[raw_k] = "[REDACTED]"
             else:
-                frozen_dict[key] = _redact_and_freeze(raw_v)
+                frozen_dict[raw_k] = _redact_and_freeze(raw_v, _depth=_depth + 1)
         return MappingProxyType(frozen_dict)
     if isinstance(value, (list, tuple)):
-        return tuple(_redact_and_freeze(item) for item in value)
+        if len(value) > MAX_METADATA_ENTRIES:
+            raise ValueError(
+                f"Event metadata sequence exceeds maximum entries ({MAX_METADATA_ENTRIES})."
+            )
+        return tuple(_redact_and_freeze(item, _depth=_depth + 1) for item in value)
     if isinstance(value, (set, frozenset)):
-        return frozenset(_redact_and_freeze(item) for item in value)
-    if isinstance(value, (str, int, float, bool)) or value is None:
+        if len(value) > MAX_METADATA_ENTRIES:
+            raise ValueError(
+                f"Event metadata set exceeds maximum entries ({MAX_METADATA_ENTRIES})."
+            )
+        return frozenset(_redact_and_freeze(item, _depth=_depth + 1) for item in value)
+    if isinstance(value, str):
+        if len(value) > MAX_METADATA_STR_LEN:
+            raise ValueError(
+                f"Event metadata string exceeds maximum length ({MAX_METADATA_STR_LEN})."
+            )
         return value
-    return str(value)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    raise TypeError(
+        f"Unsupported event metadata value type: {type(value).__name__} "
+        "(arbitrary objects cannot be serialized into events)."
+    )
 
 
 def sanitize_event_metadata(
@@ -166,11 +200,18 @@ def sanitize_event_metadata(
         return MappingProxyType({})
     if not isinstance(metadata, Mapping):
         raise TypeError("Event metadata must be a mapping.")
+    if len(metadata) > MAX_METADATA_ENTRIES:
+        raise ValueError(
+            f"Event metadata exceeds maximum entries ({MAX_METADATA_ENTRIES})."
+        )
 
     if classification in ("SENSITIVE", "SECRET"):
-        filtered = {
-            str(k): v for k, v in metadata.items() if str(k) in _STRUCTURAL_SAFE_KEYS
-        }
+        filtered: dict[str, Any] = {}
+        for k, v in metadata.items():
+            if not isinstance(k, str):
+                raise TypeError("Event metadata keys must be strings.")
+            if k in _STRUCTURAL_SAFE_KEYS:
+                filtered[k] = v
         return _redact_and_freeze(filtered)
 
     return _redact_and_freeze(metadata)
@@ -533,18 +574,31 @@ class EventBus:
             dispatched += 1
         return dispatched
 
-    def shutdown(self, *, clear_history: bool = True) -> None:
-        """Shut down the bus, clearing active subscriptions and queued events."""
+    def shutdown(self, *, drain: bool = False, clear_history: bool = True) -> int:
+        """Shut down the bus, optionally draining queued events first."""
+        drained = 0
+        if drain:
+            drained = self.drain()
         with self._lock:
             self._closed = True
             self._subscribers.clear()
             self._queue.clear()
             if clear_history:
                 self._history.clear()
+        return drained
 
-    async def ashutdown(self, *, clear_history: bool = True) -> None:
-        """Async-compatible shutdown wrapper."""
-        self.shutdown(clear_history=clear_history)
+    async def ashutdown(self, *, drain: bool = False, clear_history: bool = True) -> int:
+        """Async-compatible shutdown wrapper, optionally draining queued events first."""
+        drained = 0
+        if drain:
+            drained = await self.adrain()
+        with self._lock:
+            self._closed = True
+            self._subscribers.clear()
+            self._queue.clear()
+            if clear_history:
+                self._history.clear()
+        return drained
 
 
 __all__ = [
@@ -553,6 +607,10 @@ __all__ = [
     "EventBusError",
     "EventCallback",
     "EventQueueFullError",
+    "MAX_METADATA_DEPTH",
+    "MAX_METADATA_ENTRIES",
+    "MAX_METADATA_KEY_LEN",
+    "MAX_METADATA_STR_LEN",
     "PicoEvent",
     "PicoEventType",
     "SubscriptionHandle",

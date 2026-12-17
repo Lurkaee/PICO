@@ -60,7 +60,7 @@ class ToolExecutionEngine:
         self,
         event_type: PicoEventType,
         *,
-        data_classification: str = "INTERNAL",
+        data_classification: str,
         correlation_id: str | None = None,
         session_id: str | None = None,
         task_id: str | None = None,
@@ -68,11 +68,11 @@ class ToolExecutionEngine:
         capability_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        """Emit an observational EventBus event without ever affecting execution outcomes."""
+        """Enqueue an observational EventBus event without blocking or altering execution."""
         if self.event_bus is None:
             return
         try:
-            self.event_bus.publish(
+            self.event_bus.enqueue(
                 event_type,
                 data_classification=data_classification,
                 correlation_id=correlation_id,
@@ -358,6 +358,16 @@ class ToolExecutionEngine:
                 "notes": notes,
             },
             data_classification=execution.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.EXECUTION_APPROVED,
+            data_classification=execution.data_classification,
+            correlation_id=correlation_id,
+            session_id=execution.session_id,
+            task_id=execution.task_id,
+            execution_id=execution.id,
+            capability_id=execution.capability_id,
+            metadata={"status": "queued"},
         )
         return approved_item
 

@@ -77,12 +77,15 @@ OpenJarvis caps `requires-python = ">=3.11,<3.14"` because of transitive ML depe
 - Outcomes: `in_progress`, `succeeded`, `failed`, `cancelled`, `timed_out`.
 - Retention is bounded by `max_traces` (default `256`) and `max_spans_per_trace` (default `128`).
 
-### Privacy & Security Boundaries
+### Privacy, Isolation & Snapshot Guarantees
 
 - Canonical classifications (`PUBLIC`, `INTERNAL`, `SENSITIVE`, `SECRET`) are enforced; invalid classification strings are rejected fail-closed (`ValueError`), and `None` defaults to `INTERNAL`.
 - Classification-aware filtering: Subscribers and `TraceCollector` default to `max_classification="INTERNAL"`, preventing `SENSITIVE` or `SECRET` events from reaching lower-clearance observers.
-- Payload scrubbing: Sensitive keys (`password`, `token`, `secret`, `api_key`, `bearer`, `credential`, `prompt`, `raw_response`, `messages`, `arguments`, `input_data`, `output_data`, `file_content`, etc.) are redacted/stripped. For `SENSITIVE` and `SECRET` events, only safe structural metadata is retained.
-- `TraceSpan.attributes` uses an explicit allowlist of structural keys (`capability_id`, `status`, `verification_status`, `error_type`, `attempt`, `outcome`, `step_id`, `step_type`, `tool_name`, `success`).
+- Payload & metadata bounds: Sensitive keys (`password`, `token`, `secret`, `api_key`, `bearer`, `credential`, `prompt`, `raw_response`, `messages`, `arguments`, `input_data`, `output_data`, `file_content`, etc.) are redacted/stripped. Metadata enforces `MAX_METADATA_DEPTH=4`, `MAX_METADATA_ENTRIES=32`, `MAX_METADATA_KEY_LEN=64`, `MAX_METADATA_STR_LEN=512`, and rejects arbitrary non-primitive objects (`TypeError`) without calling `str()`.
+- Zero raw error exposure: `TraceSpan` stores only token-validated `error_type` and `error_code` (`^[A-Za-z0-9_.:/-]{1,64}$`), never raw `error_message` or exception text.
+- Trace-scoped span & correlation isolation: Spans are indexed per `trace_id` (`_trace_spans[trace_id]`), cross-trace `parent_span_id` links and `execution_id` collisions are rejected fail-closed, and conflicting `session_id`/`task_id` on an existing `correlation_id` are quarantined in `CorrelationConflict` records without mutating the trace.
+- Immutable snapshots: `get_trace()`, `find_by_correlation_id()`, and `list_traces()` return frozen `ExecutionTrace` / `TraceSpan` snapshots with `tuple` spans and `MappingProxyType` attributes.
+- Non-blocking lifecycle hooks: `ToolExecutionEngine`, `WorkflowService`, and `PicoOpenJarvisToolExecutor` use `EventBus.enqueue()` so a blocked or slow observer cannot stall authoritative execution; owners explicitly drain via `bus.drain()` / `await bus.adrain()` or `bus.shutdown(drain=True)`.
 - All processing is strictly local with zero external network transmission or cloud telemetry.
 
 ### Integration Points
@@ -99,9 +102,10 @@ OpenJarvis caps `requires-python = ">=3.11,<3.14"` because of transitive ML depe
 
 ## 5. Local Verification & Test Evidence
 
-- `python -m compileall -q pico tests tools` -> exited 0
-- `python -m ruff check pico/observability/__init__.py pico/observability/event_bus.py pico/observability/trace_collector.py pico/integrations/openjarvis/adapter.py tests/test_eventbus_tracecollector.py` -> `All checks passed!`
-- `git diff --check` -> exited 0
-- `python -m pytest tests/test_eventbus_tracecollector.py -v` -> `14 passed in 0.26s` (Python 3.14.7)
-- `python -m pytest tests/test_eventbus_tracecollector.py tests/test_openjarvis_adapter.py tests/test_event_ledger.py tests/test_tool_execution_engine.py tests/test_workflow_coordination.py tests/test_workflow_authorization.py tests/test_workflow_verification.py -q` -> `106 passed in 62.41s` (Python 3.14.7)
-- Python 3.12 / 3.13 / 3.14 Windows matrix compatibility is verified via GitHub Actions CI on the draft PR.
+*(Note: Local checks below were run on Windows Python 3.14.7 only; Python 3.12 and 3.13 compatibility requires GitHub Actions CI verification.)*
+
+- `python -m compileall -q pico tests tools`
+- `python -m ruff check` on all changed Python files
+- `git diff --check`
+- `python -m pytest tests/test_eventbus_tracecollector.py -v`
+- `python -m pytest tests/test_eventbus_tracecollector.py tests/test_openjarvis_adapter.py tests/test_event_ledger.py tests/test_tool_execution_engine.py tests/test_workflow_coordination.py tests/test_workflow_authorization.py tests/test_workflow_verification.py -q`
