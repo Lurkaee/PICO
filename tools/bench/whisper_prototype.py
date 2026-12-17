@@ -312,31 +312,40 @@ class PicoWhisperEngine:
             raise ValueError(f"n_threads must be strictly between 1 and 4 (inclusive), got {effective_threads}.")
 
         t_entry = time.perf_counter()
-        t0 = time.perf_counter()
-        with wave.open(io.BytesIO(bytes(wav_bytes)), "rb") as wf:
-            channels = wf.getnchannels()
-            sample_rate = wf.getframerate()
-            sampwidth = wf.getsampwidth()
-            n_frames = wf.getnframes()
-            raw_pcm = wf.readframes(n_frames)
-        wav_parse_seconds = time.perf_counter() - t0
-
-        if channels != 1 or sample_rate != 16000 or sampwidth != 2:
-            raise WhisperRuntimeError(
-                f"WAV payload non-compliant: channels={channels} (req 1), "
-                f"rate={sample_rate} (req 16000), width={sampwidth} (req 2)."
-            )
-
-        duration = n_frames / sample_rate
-        num_samples = n_frames
-
-        t1 = time.perf_counter()
-        int16_samples = struct.unpack(f"<{num_samples}h", raw_pcm)
-        # Normalize int16 [-32768, 32767] to float32 [-1.0, 1.0]
-        float_samples = [s / 32768.0 for s in int16_samples]
-        pcm_norm_seconds = time.perf_counter() - t1
-
+        float_samples: list[float] = []
         try:
+            t0 = time.perf_counter()
+            try:
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    channels = wf.getnchannels()
+                    sample_rate = wf.getframerate()
+                    sampwidth = wf.getsampwidth()
+                    n_frames = wf.getnframes()
+                    raw_pcm = wf.readframes(n_frames)
+            except (wave.Error, EOFError) as exc:
+                raise WhisperRuntimeError(f"Malformed WAV payload: {exc}") from exc
+            wav_parse_seconds = time.perf_counter() - t0
+
+            if channels != 1 or sample_rate != 16000 or sampwidth != 2:
+                raise WhisperRuntimeError(
+                    f"WAV payload non-compliant: channels={channels} (req 1), "
+                    f"rate={sample_rate} (req 16000), width={sampwidth} (req 2)."
+                )
+
+            duration = n_frames / sample_rate
+            num_samples = n_frames
+
+            t1 = time.perf_counter()
+            try:
+                int16_samples = struct.unpack(f"<{num_samples}h", raw_pcm)
+            except struct.error as exc:
+                raise WhisperRuntimeError(
+                    f"Truncated or malformed PCM payload: expected {num_samples * 2} bytes, got {len(raw_pcm)}."
+                ) from exc
+            # Normalize int16 [-32768, 32767] to float32 [-1.0, 1.0]
+            float_samples = [s / 32768.0 for s in int16_samples]
+            pcm_norm_seconds = time.perf_counter() - t1
+
             transcript, native_proc_time, sample_breakdown = self.transcribe_samples(
                 float_samples,
                 n_threads=effective_threads,
@@ -358,7 +367,7 @@ class PicoWhisperEngine:
             # Best-effort scrub of intermediate mutable float list
             for i in range(len(float_samples)):
                 float_samples[i] = 0.0
-            # If caller passed a mutable bytearray, zeroize it
+            # If caller passed a mutable bytearray, zeroize it on all exit paths
             if isinstance(wav_bytes, bytearray):
                 for i in range(len(wav_bytes)):
                     wav_bytes[i] = 0
