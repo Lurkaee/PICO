@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from typing import Any
@@ -938,3 +940,478 @@ def test_adrain_dispatches_blocking_sync_observer_without_stalling_event_loop() 
         "async:execution.started",
     ]
     assert bus.subscriber_error_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Hardening regression tests (CodeRabbit PR #156 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_trace_collector_rejected_spans_do_not_leak_execution_map() -> None:
+    """Finding A: rejected spans due to max_spans_per_trace must not populate _execution_trace_map."""
+    bus = EventBus()
+    collector = TraceCollector(max_traces=4, max_spans_per_trace=1)
+    collector.attach(bus)
+
+    bus.publish(
+        PicoEventType.EXECUTION_SUBMITTED,
+        correlation_id="corr-bounded",
+        execution_id="exec-accepted",
+        capability_id="core.calculator",
+        metadata={"status": "queued"},
+    )
+    for idx in range(25):
+        bus.publish(
+            PicoEventType.EXECUTION_SUBMITTED,
+            correlation_id="corr-bounded",
+            execution_id=f"exec-rejected-{idx}",
+            capability_id="core.calculator",
+            metadata={"status": "queued"},
+        )
+        # Also test existing span_id with distinct execution_ids
+        bus.publish(
+            PicoEventType.TOOL_CALL_START,
+            correlation_id="corr-bounded",
+            span_id="exec:exec-accepted",
+            execution_id=f"exec-spoof-{idx}",
+            capability_id="core.calculator",
+        )
+
+    tr = collector.find_by_correlation_id("corr-bounded")
+    assert tr is not None
+    assert len(tr.spans) == 1
+    assert len(collector._execution_trace_map) == 1
+    assert "exec-accepted" in collector._execution_trace_map
+
+    # Evicting the trace also clears its _execution_trace_map entry
+    for i in range(5):
+        bus.publish(
+            PicoEventType.EXECUTION_SUBMITTED,
+            correlation_id=f"corr-evict-{i}",
+            execution_id=f"exec-evict-{i}",
+        )
+    assert collector.trace_count == 4
+    assert "exec-accepted" not in collector._execution_trace_map
+    assert len(collector._execution_trace_map) <= 4
+
+
+def test_event_bus_blocking_log_handler_does_not_hold_lock() -> None:
+    """Finding B: blocking logging handler during enqueue() saturation must not hold EventBus lock."""
+    bus = EventBus(max_queue_size=1, overflow_policy="drop_newest")
+    bus.enqueue(PicoEventType.EXECUTION_SUBMITTED, execution_id="e-1")
+
+    handler_entered = threading.Event()
+    release_handler = threading.Event()
+
+    class BlockingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            handler_entered.set()
+            release_handler.wait(timeout=2.0)
+
+    eb_logger = logging.getLogger("pico.observability.event_bus")
+    handler = BlockingHandler(level=logging.WARNING)
+    eb_logger.addHandler(handler)
+    try:
+        t = threading.Thread(
+            target=lambda: bus.enqueue(PicoEventType.EXECUTION_STARTED, execution_id="e-2"),
+            daemon=True,
+        )
+        t.start()
+        assert handler_entered.wait(timeout=2.0)
+        # While logging handler is blocked inside enqueue(), another thread can drain without deadlock
+        drained = bus.drain()
+        assert drained == 1
+        assert bus.dropped_count == 1
+        release_handler.set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        eb_logger.removeHandler(handler)
+
+
+def test_sensitive_secret_structural_metadata_rejects_containers_and_free_text() -> None:
+    """Finding N: SENSITIVE/SECRET structural keys reject nested containers and free text."""
+    ev = PicoEvent(
+        event_type=PicoEventType.EXECUTION_FAILED,
+        data_classification="SECRET",
+        metadata={
+            "status": {"leaked": "sk-live-secret-token"},
+            "outcome": "user entered password=hunter2 in prompt",
+            "verification_status": ["nested", "secret"],
+            "error_type": "TimeoutError",
+            "attempt": True,
+            "duration_ms": float("nan"),
+            "success": False,
+            "consequential": "yes",
+        },
+    )
+    assert dict(ev.metadata) == {
+        "error_type": "TimeoutError",
+        "success": False,
+    }
+
+
+def test_trace_collector_detached_and_reattached_generation_guard() -> None:
+    """Finding G: stale callbacks from a detached subscription cannot mutate collector state."""
+    bus1 = EventBus()
+    bus2 = EventBus()
+    collector = TraceCollector()
+    collector.attach(bus1)
+
+    # Capture the subscribed callback before detaching
+    with bus1._lock:
+        stale_cb = bus1._subscribers[0].callback
+
+    collector.shutdown()
+    assert collector.trace_count == 0
+
+    # Stale callback invocation after shutdown is ignored
+    stale_cb(
+        bus1.build_event(
+            PicoEventType.EXECUTION_SUBMITTED,
+            correlation_id="corr-stale",
+            execution_id="exec-stale",
+        )
+    )
+    assert collector.trace_count == 0
+
+    # Reattach to bus2; stale callback from bus1 still cannot mutate collector
+    collector.attach(bus2)
+    stale_cb(
+        bus1.build_event(
+            PicoEventType.EXECUTION_SUBMITTED,
+            correlation_id="corr-stale-2",
+            execution_id="exec-stale-2",
+        )
+    )
+    assert collector.trace_count == 0
+
+
+def test_trace_collector_reopens_completed_trace_on_new_open_span() -> None:
+    """Finding J: admitting an IN_PROGRESS span into a completed trace reopens it."""
+    bus = EventBus()
+    collector = TraceCollector()
+    collector.attach(bus)
+
+    bus.publish(
+        PicoEventType.EXECUTION_SUBMITTED,
+        correlation_id="corr-reopen",
+        execution_id="exec-1",
+    )
+    bus.publish(
+        PicoEventType.EXECUTION_SUCCEEDED,
+        correlation_id="corr-reopen",
+        execution_id="exec-1",
+    )
+    snap1 = collector.find_by_correlation_id("corr-reopen")
+    assert snap1 is not None
+    assert snap1.outcome == TraceOutcome.SUCCEEDED
+    assert snap1.ended_at is not None
+
+    # Second execution starts under the same correlation_id
+    bus.publish(
+        PicoEventType.EXECUTION_SUBMITTED,
+        correlation_id="corr-reopen",
+        execution_id="exec-2",
+    )
+    snap2 = collector.find_by_correlation_id("corr-reopen")
+    assert snap2 is not None
+    assert snap2.outcome == TraceOutcome.IN_PROGRESS
+    assert snap2.ended_at is None
+    assert snap2.duration_ms is None
+
+    bus.publish(
+        PicoEventType.EXECUTION_SUCCEEDED,
+        correlation_id="corr-reopen",
+        execution_id="exec-2",
+    )
+    snap3 = collector.find_by_correlation_id("corr-reopen")
+    assert snap3 is not None
+    assert snap3.outcome == TraceOutcome.SUCCEEDED
+    assert snap3.ended_at is not None
+
+
+def test_event_bus_shutdown_closing_state_rejects_concurrent_producers() -> None:
+    """Finding P: shutdown(drain=True) / ashutdown(drain=True) reject new enqueues once closing."""
+    bus = EventBus()
+    drain_started = threading.Event()
+    allow_finish = threading.Event()
+    received: list[str] = []
+
+    def slow_sub(ev: PicoEvent) -> None:
+        received.append(ev.execution_id or "")
+        drain_started.set()
+        allow_finish.wait(timeout=2.0)
+
+    bus.subscribe(None, slow_sub)
+    bus.enqueue(PicoEventType.EXECUTION_SUBMITTED, execution_id="queued-1")
+
+    t = threading.Thread(target=lambda: bus.shutdown(drain=True), daemon=True)
+    t.start()
+    assert drain_started.wait(timeout=2.0)
+    assert bus.is_closing is True
+
+    with pytest.raises(EventBusClosedError):
+        bus.enqueue(PicoEventType.EXECUTION_SUBMITTED, execution_id="late-1")
+    with pytest.raises(EventBusClosedError):
+        bus.subscribe(None, lambda e: None)
+
+    allow_finish.set()
+    t.join(timeout=2.0)
+    assert bus.is_closed is True
+    assert received == ["queued-1"]
+
+    async def _async_check() -> None:
+        abus = EventBus()
+        a_started = asyncio.Event()
+        a_release = asyncio.Event()
+        a_seen: list[str] = []
+
+        async def async_sub(ev: PicoEvent) -> None:
+            a_seen.append(ev.execution_id or "")
+            a_started.set()
+            await a_release.wait()
+
+        abus.subscribe(None, async_sub)
+        abus.enqueue(PicoEventType.EXECUTION_SUBMITTED, execution_id="aq-1")
+        task = asyncio.create_task(abus.ashutdown(drain=True))
+        await a_started.wait()
+        with pytest.raises(EventBusClosedError):
+            abus.enqueue(PicoEventType.EXECUTION_SUBMITTED, execution_id="aq-late")
+        a_release.set()
+        drained = await task
+        assert drained == 1
+        assert abus.is_closed is True
+        assert a_seen == ["aq-1"]
+
+    asyncio.run(_async_check())
+
+
+def test_execution_engine_preserves_bound_correlation_and_rejects_conflict() -> None:
+    """Finding E: submit -> execute -> cancel with omitted correlation_id preserves trace binding."""
+    SessionLocal = _make_session_factory()
+    local_reg = CapabilityRegistry()
+    local_reg.register(CalculatorCapability())
+    bus = EventBus()
+    collector = TraceCollector()
+    collector.attach(bus)
+    with SessionLocal() as db_session:
+        engine = ToolExecutionEngine(db=db_session, capability_registry=local_reg, event_bus=bus)
+
+        # 1. Submit with correlation_id, execute WITHOUT correlation_id
+        ex1 = engine.submit(
+            capability_id="core.calculator",
+            input_data={"expression": "3 + 4"},
+            caller_permissions={"tools:calculate"},
+            correlation_id="corr-bound-1",
+        )
+        res1 = asyncio.run(
+            engine.execute(ex1.id, caller_permissions={"tools:calculate"})
+        )
+        assert res1.status == "succeeded"
+        bus.drain()
+
+        tr1 = collector.find_by_correlation_id("corr-bound-1")
+        assert tr1 is not None
+        assert tr1.outcome == TraceOutcome.SUCCEEDED
+        assert collector.rejected_conflicts_count == 0
+
+        # 2. Submit with correlation_id, cancel WITHOUT correlation_id
+        ex2 = engine.submit(
+            capability_id="core.calculator",
+            input_data={"expression": "5 + 6"},
+            caller_permissions={"tools:calculate"},
+            correlation_id="corr-bound-2",
+        )
+        cancelled = engine.cancel(ex2.id, reason="user cancelled")
+        assert cancelled.status == "cancelled"
+        bus.drain()
+
+        tr2 = collector.find_by_correlation_id("corr-bound-2")
+        assert tr2 is not None
+        assert tr2.outcome == TraceOutcome.CANCELLED
+        assert collector.rejected_conflicts_count == 0
+
+        # 3. Explicitly conflicting correlation_id on execute() is still rejected
+        ex3 = engine.submit(
+            capability_id="core.calculator",
+            input_data={"expression": "7 + 8"},
+            caller_permissions={"tools:calculate"},
+            correlation_id="corr-orig-3",
+        )
+        asyncio.run(
+            engine.execute(
+                ex3.id,
+                caller_permissions={"tools:calculate"},
+                correlation_id="corr-conflict-3",
+            )
+        )
+        bus.drain()
+        assert collector.rejected_conflicts_count >= 1
+
+
+def test_execution_engine_timeout_persists_status_before_enqueue() -> None:
+    """Finding I: ToolExecutionEngine persists timed_out status before enqueueing EXECUTION_TIMED_OUT."""
+    from pydantic import BaseModel
+
+    from pico.capabilities.base import (
+        BaseCapability,
+        CapabilityMetadata,
+        ExecutionContext,
+        ExecutionResult,
+    )
+
+    class _SlowIn(BaseModel):
+        delay: float = 0.2
+
+    class _SlowCap(BaseCapability):
+        @property
+        def metadata(self) -> CapabilityMetadata:
+            return CapabilityMetadata(
+                capability_id="test.slow_timeout_order",
+                name="Slow",
+                version="1.0.0",
+                description="Slow cap",
+                timeout_seconds=0.05,
+            )
+
+        @property
+        def input_model(self) -> type[BaseModel]:
+            return _SlowIn
+
+        async def execute(self, input_data: dict[str, Any], ctx: ExecutionContext) -> ExecutionResult:
+            await asyncio.sleep(input_data["delay"])
+            return ExecutionResult(success=True, output_data={})
+
+    SessionLocal = _make_session_factory()
+    local_reg = CapabilityRegistry()
+    local_reg.register(_SlowCap())
+    bus = EventBus()
+    with SessionLocal() as db_session:
+        engine = ToolExecutionEngine(db=db_session, capability_registry=local_reg, event_bus=bus)
+
+        ex = engine.submit(
+            capability_id="test.slow_timeout_order",
+            input_data={"delay": 0.3},
+            correlation_id="corr-timeout-order",
+        )
+
+        observed_db_status_on_enqueue: list[str] = []
+        orig_enqueue = bus.enqueue
+
+        def spy_enqueue(event_or_type: Any, **kwargs: Any) -> PicoEvent:
+            if event_or_type == PicoEventType.EXECUTION_TIMED_OUT:
+                row = engine.exec_repo.get_by_id(ex.id)
+                observed_db_status_on_enqueue.append(row.status if row else "missing")
+            return orig_enqueue(event_or_type, **kwargs)
+
+        bus.enqueue = spy_enqueue  # type: ignore[method-assign]
+        res = asyncio.run(engine.execute(ex.id))
+        assert res.status == "timed_out"
+        assert observed_db_status_on_enqueue == ["timed_out"]
+
+
+def test_workflow_trace_hierarchy_long_keys_max_steps_and_failures() -> None:
+    """Findings D, F, H, K, L: full workflow -> step -> execution hierarchy, 65-char key, max_steps, failure."""
+    from pico.schemas.workflow import StepDefinition, WorkflowCreate
+    from pico.workflow.service import WorkflowService
+
+    SessionLocal = _make_session_factory()
+    local_reg = CapabilityRegistry()
+    local_reg.register(CalculatorCapability())
+    bus = EventBus(record_history=True)
+    collector = TraceCollector()
+    collector.attach(bus)
+    with SessionLocal() as db_session:
+        wf_service = WorkflowService(db_session, capability_registry=local_reg, event_bus=bus)
+
+        long_key = "s" * 65
+        run = wf_service.submit_workflow(
+            WorkflowCreate(
+                name="max-steps-long-key-wf",
+                steps=[
+                    StepDefinition(
+                        step_key=long_key,
+                        capability_id="core.calculator",
+                        input_template={"expression": "6 * 7"},
+                    )
+                ],
+            )
+        )
+        # max_steps=1 hits the boundary where post-loop completes the workflow
+        final_run = asyncio.run(
+            wf_service.advance_workflow(
+                run.id,
+                caller_permissions={"tools:calculate"},
+                max_steps=1,
+            )
+        )
+        assert final_run.status == "succeeded"
+        bus.drain()
+
+        # Workflow had no explicit correlation_id; WorkflowService & engine must share fallback correlation
+        tr = collector.find_by_correlation_id(f"wf_corr_{run.id}")
+        assert tr is not None
+        assert tr.outcome == TraceOutcome.SUCCEEDED
+        assert collector.rejected_conflicts_count == 0
+
+        # Verify hierarchy: workflow -> workflow.step -> execution
+        wf_spans = [s for s in tr.spans if s.span_id == f"wf:{run.id}"]
+        step_spans = [s for s in tr.spans if s.span_id.startswith(f"wf_step:{run.id}:")]
+        exec_spans = [s for s in tr.spans if s.span_id.startswith("exec:")]
+        assert len(wf_spans) == 1
+        assert len(step_spans) == 1
+        assert len(exec_spans) == 1
+        assert step_spans[0].parent_span_id == wf_spans[0].span_id
+        assert exec_spans[0].parent_span_id == step_spans[0].span_id
+        assert step_spans[0].outcome == TraceOutcome.SUCCEEDED
+        assert exec_spans[0].outcome == TraceOutcome.SUCCEEDED
+
+        # Test failure transition emits WORKFLOW_STEP_FAILED and WORKFLOW_FAILED exactly once
+        bus.clear_history()
+        fail_run = wf_service.submit_workflow(
+            WorkflowCreate(
+                name="fail-wf",
+                correlation_id="corr-wf-fail",
+                steps=[
+                    StepDefinition(
+                        step_key="bad-step",
+                        capability_id="core.calculator",
+                        input_template={"expression": "1 / 0"},
+                    )
+                ],
+            )
+        )
+        failed = asyncio.run(
+            wf_service.advance_workflow(fail_run.id, caller_permissions={"tools:calculate"})
+        )
+        assert failed.status == "failed"
+        bus.drain()
+
+        fail_events = [e.event_type for e in bus.history if e.workflow_run_id == fail_run.id]
+        assert fail_events.count(PicoEventType.WORKFLOW_STEP_FAILED) == 1
+        assert fail_events.count(PicoEventType.WORKFLOW_FAILED) == 1
+        tr_fail = collector.find_by_correlation_id("corr-wf-fail")
+        assert tr_fail is not None
+        assert tr_fail.outcome == TraceOutcome.FAILED
+
+        # Test cancellation emits WORKFLOW_STEP_CANCELLED and WORKFLOW_CANCELLED
+        cancel_run = wf_service.submit_workflow(
+            WorkflowCreate(
+                name="cancel-wf",
+                correlation_id="corr-wf-cancel",
+                steps=[
+                    StepDefinition(
+                        step_key="pending-step",
+                        capability_id="core.calculator",
+                        input_template={"expression": "1 + 1"},
+                    )
+                ],
+            )
+        )
+        cancelled = wf_service.cancel_workflow(cancel_run.id, reason="stop")
+        assert cancelled.status == "cancelled"
+        bus.drain()
+        tr_cancel = collector.find_by_correlation_id("corr-wf-cancel")
+        assert tr_cancel is not None
+        assert tr_cancel.outcome == TraceOutcome.CANCELLED
