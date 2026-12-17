@@ -9,6 +9,7 @@ independent verification, output bounds, and append-only event ledger).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import time
@@ -76,6 +77,18 @@ class PicoAdapterContext:
             object.__setattr__(
                 self, "caller_permissions", frozenset(self.caller_permissions)
             )
+        clean_task = self.task_id.strip() if self.task_id and self.task_id.strip() else None
+        clean_session = (
+            self.session_id.strip() if self.session_id and self.session_id.strip() else None
+        )
+        clean_corr = (
+            self.correlation_id.strip()
+            if self.correlation_id and self.correlation_id.strip()
+            else None
+        )
+        object.__setattr__(self, "task_id", clean_task)
+        object.__setattr__(self, "session_id", clean_session)
+        object.__setattr__(self, "correlation_id", clean_corr)
         if self.context_classification not in CANONICAL_CLASSIFICATIONS:
             raise ValidationError(
                 f"Invalid context_classification '{self.context_classification}'. "
@@ -138,13 +151,31 @@ def _derive_idempotency_key(
     tool_call_id: str | None,
     context: PicoAdapterContext,
 ) -> str | None:
-    """Bind OpenJarvis tool_call.id to a deterministic PICO idempotency key."""
+    """Bind OpenJarvis tool_call.id to a context-scoped PICO idempotency key.
+
+    Fails closed when tool_call_id is provided without a server-derived
+    session_id or task_id so unrelated invocations can never share a global key.
+    """
     if not tool_call_id or not tool_call_id.strip():
         return None
+    if not context.session_id and not context.task_id:
+        raise ValidationError(
+            "Cannot scope idempotent tool_call_id without a non-empty server-derived "
+            "session_id or task_id."
+        )
     clean_id = tool_call_id.strip()
-    if context.session_id and context.session_id.strip():
-        return f"oj:{context.session_id.strip()}:{clean_id}"
-    return f"oj:{clean_id}"
+    scope_payload = json.dumps(
+        {
+            "session_id": context.session_id,
+            "task_id": context.task_id,
+            "classification": context.context_classification,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    scope_hash = hashlib.sha256(scope_payload.encode("utf-8")).hexdigest()[:24]
+    call_hash = hashlib.sha256(clean_id.encode("utf-8")).hexdigest()[:32]
+    return f"oj:{scope_hash}:{call_hash}"
 
 
 def _compute_effective_timeout(
@@ -238,12 +269,28 @@ def _verify_replay_binding(
     execution: ToolExecution,
     context: PicoAdapterContext,
 ) -> None:
-    """Ensure a submitted/replayed execution matches the current request and permissions."""
+    """Ensure a submitted/replayed execution matches the current trusted context and request."""
     required_perm = capability.metadata.required_permission
     if required_perm and required_perm not in context.caller_permissions:
         raise AuthorizationError(
             f"Unauthorized: Caller lacks required permission '{required_perm}' "
             f"for capability '{capability.metadata.capability_id}'."
+        )
+    if execution.session_id != context.session_id:
+        raise ValidationError(
+            f"Idempotency replay mismatch: existing execution '{execution.id}' belongs to "
+            f"session '{execution.session_id}', not '{context.session_id}'."
+        )
+    if execution.task_id != context.task_id:
+        raise ValidationError(
+            f"Idempotency replay mismatch: existing execution '{execution.id}' belongs to "
+            f"task '{execution.task_id}', not '{context.task_id}'."
+        )
+    if execution.data_classification != context.context_classification:
+        raise ValidationError(
+            f"Idempotency replay mismatch: existing execution '{execution.id}' has "
+            f"classification '{execution.data_classification}', not "
+            f"'{context.context_classification}'."
         )
     if (
         execution.capability_id != capability.metadata.capability_id
@@ -286,6 +333,7 @@ async def _execute_via_engine(
             )
         prepared_input = capability.prepare_input(dict(sanitized_params), db=db)
         capability.input_model.model_validate(prepared_input)
+        idempotency_key = _derive_idempotency_key(tool_call_id, context)
     except (EntityNotFoundError, AuthorizationError, ValidationError) as exc:
         return ToolResult(
             tool_name=tool_name,
@@ -302,7 +350,6 @@ async def _execute_via_engine(
         )
 
     engine = ToolExecutionEngine(db=db, capability_registry=capability_registry)
-    idempotency_key = _derive_idempotency_key(tool_call_id, context)
 
     try:
         execution = engine.submit(
@@ -659,3 +706,47 @@ def build_openjarvis_tools(
         allowed_tools=allowed_tools,
     )
     return executor.tools
+
+
+def bind_pico_executor_to_agent(
+    agent: Any,
+    executor: PicoOpenJarvisToolExecutor,
+) -> Any:
+    """Explicitly bind a ``PicoOpenJarvisToolExecutor`` into an OpenJarvis ToolUsingAgent.
+
+    Upstream ``ToolUsingAgent.__init__()`` constructs its own ``ToolExecutor``
+    without an injection parameter, and upstream ``ToolExecutor.execute()``
+    drops ``ToolCall.id``. This helper validates the agent's structural contract,
+    fails closed if the host agent's existing executor has active middleware
+    policies that OJ-PICO-01 does not inherit, and replaces ``_tools`` and
+    ``_executor`` atomically.
+    """
+    if not hasattr(agent, "_executor") or not hasattr(agent, "_tools") or not callable(
+        getattr(agent, "run", None)
+    ):
+        raise ValidationError(
+            "Agent does not satisfy the OpenJarvis ToolUsingAgent contract "
+            "(requires '_executor', '_tools', and callable 'run')."
+        )
+
+    existing_exec = getattr(agent, "_executor", None)
+    if existing_exec is not None:
+        unsupported_policies = [
+            name
+            for name in (
+                "_capability_policy",
+                "_rate_limiter",
+                "_boundary_guard",
+                "_confirm_callback",
+            )
+            if getattr(existing_exec, name, None) is not None
+        ]
+        if unsupported_policies:
+            raise AuthorizationError(
+                "Cannot bind PicoOpenJarvisToolExecutor: host agent executor has active "
+                f"middleware policy {unsupported_policies} that would be bypassed."
+            )
+
+    agent._tools = list(executor.tools)
+    agent._executor = executor
+    return agent

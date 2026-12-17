@@ -27,9 +27,10 @@ from pico.integrations.openjarvis import (
     PicoCapabilityTool,
     PicoOpenJarvisToolExecutor,
     ToolCall,
+    bind_pico_executor_to_agent,
     build_openjarvis_tools,
 )
-from pico.integrations.openjarvis.adapter import _compute_effective_timeout
+from pico.integrations.openjarvis.adapter import _compute_effective_timeout, _derive_idempotency_key
 from pico.models.event_ledger import LedgerEvent
 from pico.models.tool_execution import ToolExecution
 from pico.services.execution_engine import ToolExecutionEngine
@@ -271,9 +272,10 @@ async def test_timeout_and_cancellation_do_not_report_false_success(
     with pytest.raises(asyncio.CancelledError):
         await task
 
+    cancel_key = _derive_idempotency_key("call-cancel", cancel_exec._context)
     cancelled_row = (
         db_session.query(ToolExecution)
-        .filter(ToolExecution.idempotency_key == "oj:sess-oj-1:call-cancel")
+        .filter(ToolExecution.idempotency_key == cancel_key)
         .one()
     )
     assert cancelled_row.status == "cancelled"
@@ -548,6 +550,147 @@ async def test_idempotency_replay_binding_and_adversarial_mismatches(
     assert revoked_res.success is False
     assert "Unauthorized" in revoked_res.content
     assert calc_exec_count == 1
+
+    # 5. Missing both session_id and task_id fails closed for idempotent tool_call.id
+    unscoped_executor = PicoOpenJarvisToolExecutor(
+        context=PicoAdapterContext(
+            caller_permissions=frozenset({"tools:calculate"}),
+            context_classification="INTERNAL",
+            session_id=None,
+            task_id=None,
+        ),
+        db=db_session,
+        capability_registry=registry,
+    )
+    unscoped_res = await unscoped_executor.aexecute(
+        ToolCall(id="global-call-1", name="pico_calculator", arguments=json.dumps({"expression": "1 + 1"}))
+    )
+    assert unscoped_res.success is False
+    assert "session_id or task_id" in unscoped_res.content
+    assert calc_exec_count == 1
+
+    # 6. Different session_id is isolated (does not reuse sess-replay-1's execution)
+    other_session_exec = PicoOpenJarvisToolExecutor(
+        context=PicoAdapterContext(
+            caller_permissions=frozenset({"tools:calculate"}),
+            context_classification="INTERNAL",
+            session_id="sess-replay-other",
+        ),
+        db=db_session,
+        capability_registry=registry,
+    )
+    other_sess_res = await other_session_exec.aexecute(same_call)
+    assert other_sess_res.success is True
+    assert other_sess_res.metadata["pico_execution_id"] != first.metadata["pico_execution_id"]
+    assert calc_exec_count == 2
+
+    # 7. Replay binding rejects cross-classification, cross-task, or cross-session collisions
+    orig_exec_row = (
+        db_session.query(ToolExecution)
+        .filter(ToolExecution.id == first.metadata["pico_execution_id"])
+        .one()
+    )
+    monkeypatch.setattr(ToolExecutionEngine, "submit", lambda *args, **kwargs: orig_exec_row)
+
+    wrong_cls_exec = _make_executor(db_session, classification="SENSITIVE", session_id="sess-replay-1")
+    wrong_cls_res = await wrong_cls_exec.aexecute(same_call)
+    assert wrong_cls_res.success is False
+    assert "classification" in wrong_cls_res.content.lower()
+    assert calc_exec_count == 2
+
+    wrong_task_exec = PicoOpenJarvisToolExecutor(
+        context=PicoAdapterContext(
+            caller_permissions=frozenset({"tools:calculate"}),
+            context_classification="INTERNAL",
+            session_id="sess-replay-1",
+            task_id="other-task-id",
+        ),
+        db=db_session,
+        capability_registry=registry,
+    )
+    wrong_task_res = await wrong_task_exec.aexecute(same_call)
+    assert wrong_task_res.success is False
+    assert "task" in wrong_task_res.content.lower()
+    assert calc_exec_count == 2
+
+    wrong_sess_replay_exec = _make_executor(db_session, classification="INTERNAL", session_id="sess-hijack")
+    wrong_sess_replay_res = await wrong_sess_replay_exec.aexecute(same_call)
+    assert wrong_sess_replay_res.success is False
+    assert "session" in wrong_sess_replay_res.content.lower()
+    assert calc_exec_count == 2
+
+
+@pytest.mark.anyio
+async def test_bind_pico_executor_to_agent_replaces_internal_executor_and_guards_middleware(
+    tmp_path: Path,
+) -> None:
+    """bind_pico_executor_to_agent replaces upstream ToolExecutor and fails closed on active host policies."""
+    db_path = tmp_path / "oj_bind_agent.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    SessionLocal = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+    class _DummyUpstreamExecutor:
+        def __init__(self, **kwargs: Any) -> None:
+            self._capability_policy = kwargs.get("capability_policy")
+            self._rate_limiter = kwargs.get("rate_limiter")
+            self._boundary_guard = kwargs.get("boundary_guard")
+            self._confirm_callback = kwargs.get("confirm_callback")
+            self.called = False
+
+        def execute(self, tc: ToolCall) -> Any:
+            self.called = True
+            raise AssertionError("Upstream executor must not be called after binding")
+
+    class _HarnessAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            self._tools: list[Any] = []
+            self._executor: Any = _DummyUpstreamExecutor(**kwargs)
+
+        def run(self, prompt: str) -> tuple[list[dict[str, Any]], str]:
+            self._executor.begin_session([prompt])
+            tools_schema = self._executor.get_openai_tools()
+            res = self._executor.execute(
+                ToolCall(id="bind-1", name="pico_calculator", arguments=json.dumps({"expression": "8 * 8"}))
+            )
+            assert res.success is True
+            return tools_schema, res.content
+
+    ctx = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate", "tools:validate"}),
+        context_classification="INTERNAL",
+        session_id="sess-bind-1",
+    )
+    pico_exec = PicoOpenJarvisToolExecutor(
+        context=ctx, session_factory=SessionLocal, capability_registry=registry
+    )
+
+    # 1. Host agents with active middleware policies must fail closed
+    for policy_kw in ("capability_policy", "rate_limiter", "boundary_guard", "confirm_callback"):
+        guarded_agent = _HarnessAgent(**{policy_kw: object()})
+        with pytest.raises(AuthorizationError, match="middleware policy"):
+            bind_pico_executor_to_agent(guarded_agent, pico_exec)
+
+    # 2. Invalid agent object fails closed
+    with pytest.raises(ValidationError, match="ToolUsingAgent contract"):
+        bind_pico_executor_to_agent(object(), pico_exec)
+
+    # 3. Clean agent binding replaces _executor and _tools and routes execution to PICO
+    agent = _HarnessAgent()
+    upstream_exec = agent._executor
+    bound = bind_pico_executor_to_agent(agent, pico_exec)
+    assert bound._executor is pico_exec
+    assert len(bound._tools) == 2
+
+    tools_schema, content = await asyncio.to_thread(bound.run, "Compute 8 * 8")
+    assert upstream_exec.called is False
+    assert [t["function"]["name"] for t in tools_schema] == ["pico_calculator", "pico_validate_json"]
+    assert json.loads(content)["result"] == 64.0
+    eng.dispose()
 
 
 def test_deadline_precision_sub_10ms_and_non_finite_rejection(

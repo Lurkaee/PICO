@@ -5,6 +5,7 @@ from pico.integrations.openjarvis.adapter import (
     PicoAdapterContext,
     PicoCapabilityTool,
     PicoOpenJarvisToolExecutor,
+    bind_pico_executor_to_agent,
     build_openjarvis_tools,
 )
 from pico.integrations.openjarvis.types import BaseTool, ToolCall, ToolResult, ToolSpec
@@ -18,5 +19,6 @@ __all__ = [
     "ToolCall",
     "ToolResult",
     "ToolSpec",
+    "bind_pico_executor_to_agent",
     "build_openjarvis_tools",
 ]

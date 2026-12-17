@@ -24,7 +24,35 @@ Instead, OJ-PICO-01 provides thin, zero-dependency, Apache-2.0-compatible struct
   - **Async-native path (`PicoOpenJarvisToolExecutor.aexecute()` / `PicoCapabilityTool.aexecute()`)**: Runs directly on PICO's active `asyncio` event loop, binds `ToolCall.id` to PICO's `idempotency_key`, enforces bounded timeouts/deadlines, cancels non-terminal executions on `TimeoutError` or `CancelledError`, and re-raises `CancelledError`.
   - **Sync compatibility path (`PicoOpenJarvisToolExecutor.execute()` / `PicoCapabilityTool.execute()`)**: Refuses to run on an active `asyncio` event loop thread (`RuntimeError`) to prevent nested `asyncio.run()` or event-loop deadlocks, and requires `session_factory` (rejecting caller-owned `db` Sessions) so every worker-thread invocation opens and closes its own thread-local SQLAlchemy `Session` around `asyncio.run(...)`.
 
-## 4. Exposed Capabilities & Security Boundaries
+## 4. Supported Upstream Integration Path
+
+At upstream commit `89d48f9fbe39d9913c69185a861d2e2207395f95`:
+- `OrchestratorAgent` inherits `ToolUsingAgent`.
+- `ToolUsingAgent.__init__()` constructs its own upstream `ToolExecutor` without an injected executor argument.
+- Upstream `ToolExecutor.execute()` drops `ToolCall.id` when invoking `BaseTool.execute(**params)`.
+
+Therefore, **simply passing `PicoCapabilityTool` instances to `OrchestratorAgent(tools=...)` does NOT use `PicoOpenJarvisToolExecutor`**.
+
+The supported integration paths are:
+1. **Direct PICO Executor**: Call `PicoOpenJarvisToolExecutor.aexecute(ToolCall(...))` (async PICO event loop) or `PicoOpenJarvisToolExecutor.execute(ToolCall(...))` (worker thread with `session_factory`).
+2. **Explicit Agent Binding Helper**: Construct the OpenJarvis agent and call `bind_pico_executor_to_agent(agent, executor)` to validate the `ToolUsingAgent` contract, fail closed if host middleware would be bypassed, and replace `agent._tools` and `agent._executor` with `PicoOpenJarvisToolExecutor`.
+
+*(Note: Actual upstream `openjarvis.agents.OrchestratorAgent` instantiation was not executed in PICO's Python 3.14 environment because `openjarvis` caps `requires-python = ">=3.11,<3.14"`; compatibility is verified against a structural contract harness matching the pinned source.)*
+
+## 5. Upstream Middleware Compatibility Matrix
+
+`PicoOpenJarvisToolExecutor` does not inherit upstream `ToolExecutor`'s middleware. Each upstream mechanism is dispositioned as follows:
+
+| Upstream Mechanism | Disposition | Behavior in OJ-PICO-01 |
+|---|---|---|
+| `capability_policy` | **PICO equivalent + fail closed on bind** | PICO enforces `CapabilityMetadata.required_permission` against server-derived `PicoAdapterContext.caller_permissions` in `ToolExecutionEngine`. `bind_pico_executor_to_agent()` fails closed if host `_capability_policy` is non-`None`. |
+| `rate_limiter` | **Fail closed on bind (no equivalent)** | Not implemented in OJ-PICO-01. `bind_pico_executor_to_agent()` fails closed if host `_rate_limiter` is non-`None`. |
+| `EventBus` (`TOOL_CALL_START` / `TOOL_CALL_END`) | **Deferred to OJ-PICO-02** | PICO records lifecycle events in `EventLedgerRepository`; upstream `EventBus` / `TraceCollector` integration is deferred to OJ-PICO-02. |
+| Session taint & `begin_session()` | **Out of scope for local read-only tools** | `begin_session()` is provided as a contract-compatible hook; PICO governs sensitivity via canonical `data_classification` and `max_output_bytes`. External sink taint is out of scope for the two local read-only tools. |
+| `boundary_guard` | **Out of scope + fail closed on bind** | Both exposed tools are `is_local=True` with zero external requests; `bind_pico_executor_to_agent()` fails closed if host `_boundary_guard` is non-`None`. |
+| `confirm_callback` | **PICO equivalent + fail closed on bind** | OJ-PICO-01 exposes only `consequential=False` read-only tools. Consequential PICO tools require server-side `ToolExecutionEngine.approve()` and are excluded. `bind_pico_executor_to_agent()` fails closed if host `_confirm_callback` is non-`None`. |
+
+## 6. Exposed Capabilities & Security Boundaries
 
 - **Fixed server-controlled allowlist** (`OPENJARVIS_ALLOWED_CAPABILITIES`):
   - `pico_calculator` → `core.calculator` (`RiskTier.READ_ONLY`, `consequential=False`, `required_permission="tools:calculate"`, `required_classification="PUBLIC"`)
