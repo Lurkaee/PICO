@@ -831,3 +831,110 @@ def test_event_metadata_bounds_and_no_arbitrary_str_conversion() -> None:
             event_type=PicoEventType.EXECUTION_STARTED,
             metadata={"status": "x" * (MAX_METADATA_STR_LEN + 1)},
         )
+
+
+def test_queue_saturation_accounting_across_all_policies_and_engine_resilience() -> None:
+    # 1. raise policy increments dropped_count on every rejected enqueue
+    bus_raise = EventBus(max_queue_size=1, overflow_policy="raise")
+    bus_raise.enqueue(PicoEventType.EXECUTION_SUBMITTED, correlation_id="c1")
+    with pytest.raises(EventQueueFullError):
+        bus_raise.enqueue(PicoEventType.EXECUTION_STARTED, correlation_id="c2")
+    assert bus_raise.dropped_count == 1
+    assert bus_raise.queue_size == 1
+
+    # 2. drop_oldest and drop_newest also increment dropped_count consistently
+    for policy in ("drop_oldest", "drop_newest"):
+        b = EventBus(max_queue_size=1, overflow_policy=policy)
+        b.enqueue(PicoEventType.EXECUTION_SUBMITTED, correlation_id="c1")
+        b.enqueue(PicoEventType.EXECUTION_STARTED, correlation_id="c2")
+        assert b.dropped_count == 1
+        assert b.queue_size == 1
+
+    # 3. Engine execution succeeds and Event Ledger stays authoritative even on saturated raise bus
+    session_factory = _make_session_factory()
+    cap_registry = CapabilityRegistry()
+    cap_registry.register(CalculatorCapability())
+
+    with session_factory() as db:
+        engine = ToolExecutionEngine(
+            db=db, capability_registry=cap_registry, event_bus=bus_raise
+        )
+        submitted = engine.submit(
+            capability_id="core.calculator",
+            input_data={"expression": "9+1"},
+            caller_permissions={"tools:calculate"},
+            context_classification="INTERNAL",
+            correlation_id="corr-sat",
+        )
+        terminal = asyncio.run(
+            engine.execute(
+                submitted.id,
+                caller_permissions={"tools:calculate"},
+                correlation_id="corr-sat",
+            )
+        )
+        assert terminal.status == "succeeded"
+        assert terminal.verification_status == "passed"
+        # submit + started + succeeded (3 events) all rejected by saturated queue
+        assert bus_raise.dropped_count == 4
+
+        ledger = EventLedgerRepository(db)
+        ledger_types = [e.event_type for e in ledger.list_events(correlation_id="corr-sat")]
+        assert "task_submitted" in ledger_types
+        assert "execution_started" in ledger_types
+        assert "execution_succeeded" in ledger_types
+
+
+def test_adrain_dispatches_blocking_sync_observer_without_stalling_event_loop() -> None:
+    import threading
+
+    bus = EventBus()
+    entered = threading.Event()
+    gate = threading.Event()
+    order: list[str] = []
+
+    def bad_sync_observer(_evt: PicoEvent) -> None:
+        order.append("bad_sync")
+        raise RuntimeError("boom")
+
+    def blocking_sync_observer(evt: PicoEvent) -> None:
+        entered.set()
+        gate.wait(timeout=5.0)
+        order.append(f"sync:{evt.event_type.value}")
+
+    async def async_observer(evt: PicoEvent) -> None:
+        await asyncio.sleep(0.001)
+        order.append(f"async:{evt.event_type.value}")
+
+    bus.subscribe(PicoEventType.EXECUTION_STARTED, bad_sync_observer)
+    bus.subscribe(PicoEventType.EXECUTION_STARTED, blocking_sync_observer)
+    bus.subscribe(PicoEventType.EXECUTION_STARTED, async_observer)
+    bus.enqueue(PicoEventType.EXECUTION_STARTED, correlation_id="corr-async-nonblock")
+
+    async def _scenario() -> list[int]:
+        drain_task = asyncio.create_task(bus.adrain())
+        # Wait until the sync observer is actively blocked on the worker thread
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+
+        # Unrelated coroutine must continue making progress while sync observer is blocked
+        ticks: list[int] = []
+        for i in range(5):
+            await asyncio.sleep(0.005)
+            ticks.append(i)
+        assert not drain_task.done()
+
+        # Release the sync observer and verify drain finishes cleanly
+        gate.set()
+        drained = await drain_task
+        assert drained == 1
+        return ticks
+
+    ticks = asyncio.run(_scenario())
+    assert ticks == [0, 1, 2, 3, 4]
+    assert order == [
+        "bad_sync",
+        "sync:execution.started",
+        "async:execution.started",
+    ]
+    assert bus.subscriber_error_count == 1

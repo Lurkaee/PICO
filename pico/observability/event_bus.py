@@ -507,9 +507,12 @@ class EventBus:
 
         for sub in listeners:
             try:
-                result = sub.callback(event)
-                if inspect.isawaitable(result):
-                    await result
+                if inspect.iscoroutinefunction(sub.callback):
+                    await sub.callback(event)
+                else:
+                    result = await asyncio.to_thread(sub.callback, event)
+                    if inspect.isawaitable(result):
+                        await result
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -528,11 +531,16 @@ class EventBus:
             if self._closed:
                 raise EventBusClosedError("Cannot enqueue on a shut-down EventBus.")
             if len(self._queue) >= self._max_queue_size:
+                self._dropped_count += 1
                 if self._overflow_policy == "raise":
+                    logger.warning(
+                        "EventBus queue saturated (raise); rejected %s (total_dropped=%d)",
+                        event.event_type.value,
+                        self._dropped_count,
+                    )
                     raise EventQueueFullError(
                         f"EventBus queue saturated at max_queue_size={self._max_queue_size}."
                     )
-                self._dropped_count += 1
                 if self._overflow_policy == "drop_oldest":
                     self._queue.popleft()
                     self._queue.append(event)
