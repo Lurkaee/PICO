@@ -16,6 +16,11 @@ from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.tool_execution_repo import ToolExecutionRepository
 
 
+_OBS_CORRELATION_KEY = "_obs_correlation_id"
+_OBS_WORKFLOW_RUN_KEY = "_obs_workflow_run_id"
+_OBS_PARENT_SPAN_KEY = "_obs_parent_span_id"
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -56,6 +61,21 @@ class ToolExecutionEngine:
         self.ledger_repo = EventLedgerRepository(db)
         self.event_bus = event_bus
 
+    def _resolve_obs_context(
+        self,
+        execution: ToolExecution,
+        *,
+        correlation_id: str | None = None,
+        workflow_run_id: str | None = None,
+        parent_span_id: str | None = None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve observational trace correlation from explicit args or persisted execution context."""
+        meta = execution.metadata_json if isinstance(execution.metadata_json, dict) else {}
+        eff_corr = correlation_id if correlation_id is not None else meta.get(_OBS_CORRELATION_KEY)
+        eff_wf = workflow_run_id if workflow_run_id is not None else meta.get(_OBS_WORKFLOW_RUN_KEY)
+        eff_parent = parent_span_id if parent_span_id is not None else meta.get(_OBS_PARENT_SPAN_KEY)
+        return eff_corr, eff_wf, eff_parent
+
     def _emit_bus_event(
         self,
         event_type: PicoEventType,
@@ -65,6 +85,8 @@ class ToolExecutionEngine:
         session_id: str | None = None,
         task_id: str | None = None,
         execution_id: str | None = None,
+        workflow_run_id: str | None = None,
+        parent_span_id: str | None = None,
         capability_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -79,6 +101,8 @@ class ToolExecutionEngine:
                 session_id=session_id,
                 task_id=task_id,
                 execution_id=execution_id,
+                workflow_run_id=workflow_run_id,
+                parent_span_id=parent_span_id,
                 capability_id=capability_id,
                 source="tool_execution_engine",
                 metadata=metadata,
@@ -98,6 +122,8 @@ class ToolExecutionEngine:
         context_classification: str = "INTERNAL",
         correlation_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        workflow_run_id: str | None = None,
+        parent_span_id: str | None = None,
     ) -> ToolExecution:
         """
         Submit a capability execution request with schema validation,
@@ -184,6 +210,18 @@ class ToolExecutionEngine:
         initial_status = "awaiting_approval" if capability.metadata.consequential else "queued"
 
         # 7. Create Execution Record
+        persisted_metadata: dict[str, Any] = {
+            k: v
+            for k, v in (metadata or {}).items()
+            if k not in (_OBS_CORRELATION_KEY, _OBS_WORKFLOW_RUN_KEY, _OBS_PARENT_SPAN_KEY)
+        }
+        if correlation_id is not None:
+            persisted_metadata[_OBS_CORRELATION_KEY] = correlation_id
+        if workflow_run_id is not None:
+            persisted_metadata[_OBS_WORKFLOW_RUN_KEY] = workflow_run_id
+        if parent_span_id is not None:
+            persisted_metadata[_OBS_PARENT_SPAN_KEY] = parent_span_id
+
         execution = self.exec_repo.create(
             capability_id=capability_id,
             input_json=prepared_input,
@@ -197,7 +235,7 @@ class ToolExecutionEngine:
             timeout_seconds=capability.metadata.timeout_seconds,
             max_retries=capability.metadata.max_retries,
             data_classification=context_classification,
-            metadata_json=metadata,
+            metadata_json=persisted_metadata or None,
         )
 
         # 8. Record Ledger Events
@@ -218,6 +256,8 @@ class ToolExecutionEngine:
             session_id=session_id,
             task_id=task_id,
             execution_id=execution.id,
+            workflow_run_id=workflow_run_id,
+            parent_span_id=parent_span_id,
             capability_id=capability_id,
             metadata={
                 "status": initial_status,
@@ -243,6 +283,8 @@ class ToolExecutionEngine:
                 session_id=session_id,
                 task_id=task_id,
                 execution_id=execution.id,
+                workflow_run_id=workflow_run_id,
+                parent_span_id=parent_span_id,
                 capability_id=capability_id,
                 metadata={"status": initial_status, "risk_tier": capability.metadata.risk_tier.value},
             )
@@ -266,6 +308,10 @@ class ToolExecutionEngine:
         execution = self.exec_repo.get_by_id(execution_id)
         if not execution:
             raise EntityNotFoundError("ToolExecution", execution_id)
+
+        eff_corr, eff_wf, eff_parent = self._resolve_obs_context(
+            execution, correlation_id=correlation_id
+        )
 
         # Derive honest server-defined approval principal
         capability = self.registry.get(execution.capability_id, version=execution.capability_version)
@@ -359,13 +405,18 @@ class ToolExecutionEngine:
             },
             data_classification=execution.data_classification,
         )
+        eff_corr, eff_wf, eff_parent = self._resolve_obs_context(
+            execution, correlation_id=correlation_id
+        )
         self._emit_bus_event(
             PicoEventType.EXECUTION_APPROVED,
             data_classification=execution.data_classification,
-            correlation_id=correlation_id,
+            correlation_id=eff_corr,
             session_id=execution.session_id,
             task_id=execution.task_id,
             execution_id=execution.id,
+            workflow_run_id=eff_wf,
+            parent_span_id=eff_parent,
             capability_id=execution.capability_id,
             metadata={"status": "queued"},
         )
@@ -385,6 +436,10 @@ class ToolExecutionEngine:
         execution = self.exec_repo.get_by_id(execution_id)
         if not execution:
             raise EntityNotFoundError("ToolExecution", execution_id)
+
+        eff_corr, eff_wf, eff_parent = self._resolve_obs_context(
+            execution, correlation_id=correlation_id
+        )
 
         if execution.status not in ("queued", "retry_scheduled"):
             raise ValidationError(
@@ -1114,10 +1169,12 @@ class ToolExecutionEngine:
         self._emit_bus_event(
             PicoEventType.EXECUTION_STARTED,
             data_classification=execution.data_classification,
-            correlation_id=correlation_id,
+            correlation_id=eff_corr,
             session_id=execution.session_id,
             task_id=execution.task_id,
             execution_id=execution.id,
+            workflow_run_id=eff_wf,
+            parent_span_id=eff_parent,
             capability_id=execution.capability_id,
             metadata={"status": "running", "attempt": execution.retry_count + 1},
         )
@@ -1142,11 +1199,16 @@ class ToolExecutionEngine:
             handler_coro = capability.execute(execution.input_json, ctx)
             result = await asyncio.wait_for(handler_coro, timeout=timeout)
         except asyncio.TimeoutError:
+            updated_exec = self.exec_repo.update_status(
+                execution_id,
+                status="timed_out",
+                error_message=f"Execution exceeded deadline of {timeout}s.",
+            )
             self.ledger_repo.append(
                 event_type="timed_out",
                 execution_id=execution.id,
                 task_id=execution.task_id,
-                correlation_id=correlation_id,
+                correlation_id=eff_corr,
                 capability_id=execution.capability_id,
                 payload_json={"timeout_seconds": timeout},
                 data_classification=execution.data_classification,
@@ -1154,18 +1216,16 @@ class ToolExecutionEngine:
             self._emit_bus_event(
                 PicoEventType.EXECUTION_TIMED_OUT,
                 data_classification=execution.data_classification,
-                correlation_id=correlation_id,
+                correlation_id=eff_corr,
                 session_id=execution.session_id,
                 task_id=execution.task_id,
                 execution_id=execution.id,
+                workflow_run_id=eff_wf,
+                parent_span_id=eff_parent,
                 capability_id=execution.capability_id,
                 metadata={"status": "timed_out", "error_type": "TimeoutError"},
             )
-            return self.exec_repo.update_status(
-                execution_id,
-                status="timed_out",
-                error_message=f"Execution exceeded deadline of {timeout}s.",
-            )
+            return updated_exec
         except Exception as exc:
             return await self._handle_execution_failure(
                 execution, capability, str(exc), correlation_id, caller_permissions=effective_perms
@@ -1268,10 +1328,12 @@ class ToolExecutionEngine:
             self._emit_bus_event(
                 PicoEventType.EXECUTION_SUCCEEDED,
                 data_classification=execution.data_classification,
-                correlation_id=correlation_id,
+                correlation_id=eff_corr,
                 session_id=execution.session_id,
                 task_id=execution.task_id,
                 execution_id=execution.id,
+                workflow_run_id=eff_wf,
+                parent_span_id=eff_parent,
                 capability_id=execution.capability_id,
                 metadata={"status": "succeeded", "verification_status": "passed"},
             )
@@ -1297,10 +1359,12 @@ class ToolExecutionEngine:
             self._emit_bus_event(
                 PicoEventType.EXECUTION_VERIFICATION_FAILED,
                 data_classification=execution.data_classification,
-                correlation_id=correlation_id,
+                correlation_id=eff_corr,
                 session_id=execution.session_id,
                 task_id=execution.task_id,
                 execution_id=execution.id,
+                workflow_run_id=eff_wf,
+                parent_span_id=eff_parent,
                 capability_id=execution.capability_id,
                 metadata={
                     "status": "verification_failed",
@@ -1385,13 +1449,18 @@ class ToolExecutionEngine:
                 error_message=error_msg,
                 output_json=output_json,
             )
+            eff_corr, eff_wf, eff_parent = self._resolve_obs_context(
+                execution, correlation_id=correlation_id
+            )
             self._emit_bus_event(
                 PicoEventType.EXECUTION_FAILED,
                 data_classification=execution.data_classification,
-                correlation_id=correlation_id,
+                correlation_id=eff_corr,
                 session_id=execution.session_id,
                 task_id=execution.task_id,
                 execution_id=execution.id,
+                workflow_run_id=eff_wf,
+                parent_span_id=eff_parent,
                 capability_id=execution.capability_id,
                 metadata={"status": "failed", "error_type": "ExecutionFailed"},
             )
@@ -1404,6 +1473,10 @@ class ToolExecutionEngine:
         execution = self.exec_repo.get_by_id(execution_id)
         if not execution:
             raise EntityNotFoundError("ToolExecution", execution_id)
+
+        eff_corr, eff_wf, eff_parent = self._resolve_obs_context(
+            execution, correlation_id=correlation_id
+        )
 
         cancellable_statuses = ("queued", "awaiting_approval", "retry_scheduled")
         if execution.status not in cancellable_statuses:
@@ -1425,13 +1498,18 @@ class ToolExecutionEngine:
             payload_json={"reason": reason},
             data_classification=execution.data_classification,
         )
+        eff_corr, eff_wf, eff_parent = self._resolve_obs_context(
+            execution, correlation_id=correlation_id
+        )
         self._emit_bus_event(
             PicoEventType.EXECUTION_CANCELLED,
             data_classification=execution.data_classification,
-            correlation_id=correlation_id,
+            correlation_id=eff_corr,
             session_id=execution.session_id,
             task_id=execution.task_id,
             execution_id=execution.id,
+            workflow_run_id=eff_wf,
+            parent_span_id=eff_parent,
             capability_id=execution.capability_id,
             metadata={"status": "cancelled"},
         )
