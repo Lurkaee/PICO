@@ -11,6 +11,7 @@ from pico.capabilities.registry import CapabilityRegistry, registry as default_r
 from pico.core.config import settings
 from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.models.tool_execution import ToolExecution
+from pico.observability.event_bus import EventBus, PicoEventType
 from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.tool_execution_repo import ToolExecutionRepository
 
@@ -47,11 +48,43 @@ class ToolExecutionEngine:
         self,
         db: Session,
         capability_registry: CapabilityRegistry | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         self.db = db
         self.registry = capability_registry or default_registry
         self.exec_repo = ToolExecutionRepository(db)
         self.ledger_repo = EventLedgerRepository(db)
+        self.event_bus = event_bus
+
+    def _emit_bus_event(
+        self,
+        event_type: PicoEventType,
+        *,
+        data_classification: str = "INTERNAL",
+        correlation_id: str | None = None,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        execution_id: str | None = None,
+        capability_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit an observational EventBus event without ever affecting execution outcomes."""
+        if self.event_bus is None:
+            return
+        try:
+            self.event_bus.publish(
+                event_type,
+                data_classification=data_classification,
+                correlation_id=correlation_id,
+                session_id=session_id,
+                task_id=task_id,
+                execution_id=execution_id,
+                capability_id=capability_id,
+                source="tool_execution_engine",
+                metadata=metadata,
+            )
+        except Exception:
+            pass
 
     def submit(
         self,
@@ -178,6 +211,20 @@ class ToolExecutionEngine:
             payload_json={"input_digest": input_digest, "status": initial_status},
             data_classification=context_classification,
         )
+        self._emit_bus_event(
+            PicoEventType.EXECUTION_SUBMITTED,
+            data_classification=context_classification,
+            correlation_id=correlation_id,
+            session_id=session_id,
+            task_id=task_id,
+            execution_id=execution.id,
+            capability_id=capability_id,
+            metadata={
+                "status": initial_status,
+                "risk_tier": capability.metadata.risk_tier.value,
+                "consequential": capability.metadata.consequential,
+            },
+        )
 
         if capability.metadata.consequential:
             self.ledger_repo.append(
@@ -188,6 +235,16 @@ class ToolExecutionEngine:
                 capability_id=capability_id,
                 payload_json={"input_digest": input_digest, "risk_tier": capability.metadata.risk_tier.value},
                 data_classification=context_classification,
+            )
+            self._emit_bus_event(
+                PicoEventType.EXECUTION_APPROVAL_REQUIRED,
+                data_classification=context_classification,
+                correlation_id=correlation_id,
+                session_id=session_id,
+                task_id=task_id,
+                execution_id=execution.id,
+                capability_id=capability_id,
+                metadata={"status": initial_status, "risk_tier": capability.metadata.risk_tier.value},
             )
 
         return execution
@@ -1044,6 +1101,16 @@ class ToolExecutionEngine:
             payload_json={"retry_count": execution.retry_count},
             data_classification=execution.data_classification,
         )
+        self._emit_bus_event(
+            PicoEventType.EXECUTION_STARTED,
+            data_classification=execution.data_classification,
+            correlation_id=correlation_id,
+            session_id=execution.session_id,
+            task_id=execution.task_id,
+            execution_id=execution.id,
+            capability_id=execution.capability_id,
+            metadata={"status": "running", "attempt": execution.retry_count + 1},
+        )
 
         timeout = execution.timeout_seconds
         deadline_monotonic = asyncio.get_running_loop().time() + timeout
@@ -1073,6 +1140,16 @@ class ToolExecutionEngine:
                 capability_id=execution.capability_id,
                 payload_json={"timeout_seconds": timeout},
                 data_classification=execution.data_classification,
+            )
+            self._emit_bus_event(
+                PicoEventType.EXECUTION_TIMED_OUT,
+                data_classification=execution.data_classification,
+                correlation_id=correlation_id,
+                session_id=execution.session_id,
+                task_id=execution.task_id,
+                execution_id=execution.id,
+                capability_id=execution.capability_id,
+                metadata={"status": "timed_out", "error_type": "TimeoutError"},
             )
             return self.exec_repo.update_status(
                 execution_id,
@@ -1171,13 +1248,24 @@ class ToolExecutionEngine:
                 payload_json={"retry_count": execution.retry_count},
                 data_classification=execution.data_classification,
             )
-            return self.exec_repo.update_status(
+            updated_exec = self.exec_repo.update_status(
                 execution_id,
                 status="succeeded",
                 output_json=result.output_data,
                 verification_status="passed",
                 verification_details_json=ver_res.details,
             )
+            self._emit_bus_event(
+                PicoEventType.EXECUTION_SUCCEEDED,
+                data_classification=execution.data_classification,
+                correlation_id=correlation_id,
+                session_id=execution.session_id,
+                task_id=execution.task_id,
+                execution_id=execution.id,
+                capability_id=execution.capability_id,
+                metadata={"status": "succeeded", "verification_status": "passed"},
+            )
+            return updated_exec
         else:
             self.ledger_repo.append(
                 event_type="verification_failed",
@@ -1188,7 +1276,7 @@ class ToolExecutionEngine:
                 payload_json={"reason": ver_res.reason, "details": ver_res.details},
                 data_classification=execution.data_classification,
             )
-            return self.exec_repo.update_status(
+            updated_exec = self.exec_repo.update_status(
                 execution_id,
                 status="verification_failed",
                 output_json=result.output_data,
@@ -1196,6 +1284,21 @@ class ToolExecutionEngine:
                 verification_status="failed",
                 verification_details_json=ver_res.details,
             )
+            self._emit_bus_event(
+                PicoEventType.EXECUTION_VERIFICATION_FAILED,
+                data_classification=execution.data_classification,
+                correlation_id=correlation_id,
+                session_id=execution.session_id,
+                task_id=execution.task_id,
+                execution_id=execution.id,
+                capability_id=execution.capability_id,
+                metadata={
+                    "status": "verification_failed",
+                    "verification_status": "failed",
+                    "error_type": "VerificationFailed",
+                },
+            )
+            return updated_exec
 
     def _invalidate_approval_for_policy_rejection(
         self,
@@ -1266,12 +1369,23 @@ class ToolExecutionEngine:
                 payload_json={"error": error_msg, "retry_count": execution.retry_count},
                 data_classification=execution.data_classification,
             )
-            return self.exec_repo.update_status(
+            updated_exec = self.exec_repo.update_status(
                 execution.id,
                 status="failed",
                 error_message=error_msg,
                 output_json=output_json,
             )
+            self._emit_bus_event(
+                PicoEventType.EXECUTION_FAILED,
+                data_classification=execution.data_classification,
+                correlation_id=correlation_id,
+                session_id=execution.session_id,
+                task_id=execution.task_id,
+                execution_id=execution.id,
+                capability_id=execution.capability_id,
+                metadata={"status": "failed", "error_type": "ExecutionFailed"},
+            )
+            return updated_exec
 
     def cancel(
         self, execution_id: str, reason: str | None = None, correlation_id: str | None = None
@@ -1300,6 +1414,16 @@ class ToolExecutionEngine:
             capability_id=execution.capability_id,
             payload_json={"reason": reason},
             data_classification=execution.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.EXECUTION_CANCELLED,
+            data_classification=execution.data_classification,
+            correlation_id=correlation_id,
+            session_id=execution.session_id,
+            task_id=execution.task_id,
+            execution_id=execution.id,
+            capability_id=execution.capability_id,
+            metadata={"status": "cancelled"},
         )
         return updated
 

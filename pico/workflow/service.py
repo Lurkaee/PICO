@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from pico.capabilities import CapabilityRegistry, registry as default_registry
 from pico.core.errors import EntityNotFoundError, ValidationError, ConflictError
 from pico.models.workflow import WorkflowRun, WorkflowStep
+from pico.observability.event_bus import EventBus, PicoEventType
 from pico.repositories.event_ledger_repo import EventLedgerRepository
 from pico.repositories.workflow_repo import WorkflowRepository
 from pico.models.workflow_compensation import WorkflowCompensation
@@ -142,13 +143,15 @@ class WorkflowService:
         capability_registry: CapabilityRegistry | None = None,
         execution_engine: ToolExecutionEngine | None = None,
         scheduler: Any = None,
+        event_bus: EventBus | None = None,
     ):
         self.db = db
         self.capability_registry = capability_registry or default_registry
+        self.event_bus = event_bus
         self.repo = WorkflowRepository(db)
         self.ledger_repo = EventLedgerRepository(db)
         self.engine = execution_engine or ToolExecutionEngine(
-            db, capability_registry=self.capability_registry
+            db, capability_registry=self.capability_registry, event_bus=event_bus
         )
         self.verification_service = WorkflowVerificationService(
             db, capability_registry=self.capability_registry, scheduler=scheduler
@@ -156,6 +159,30 @@ class WorkflowService:
         self.compensation_service = WorkflowCompensationService(
             db, capability_registry=self.capability_registry, execution_engine=self.engine
         )
+
+    def _emit_bus_event(
+        self,
+        event_type: PicoEventType,
+        *,
+        run: WorkflowRun,
+        capability_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        if self.event_bus is None:
+            return
+        try:
+            self.event_bus.publish(
+                event_type,
+                data_classification=run.data_classification,
+                correlation_id=run.correlation_id,
+                task_id=run.task_id,
+                workflow_run_id=run.id,
+                capability_id=capability_id,
+                source="workflow_service",
+                metadata=metadata,
+            )
+        except Exception:
+            pass
 
     def _run_to_response(self, run: WorkflowRun) -> WorkflowRunResponse:
         """Helper to convert a run to response with populated verifications and compensations."""
@@ -231,6 +258,11 @@ class WorkflowService:
                 "data_classification": run.data_classification,
             },
             data_classification=run.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.WORKFLOW_SUBMITTED,
+            run=run,
+            metadata={"status": run.status},
         )
 
         self.db.commit()
@@ -383,6 +415,11 @@ class WorkflowService:
                         payload_json={"workflow_id": run.id, "reason": "One or more steps failed."},
                         data_classification=run.data_classification,
                     )
+                    self._emit_bus_event(
+                        PicoEventType.WORKFLOW_FAILED,
+                        run=run,
+                        metadata={"status": "failed", "error_type": "WorkflowStepFailed"},
+                    )
                 # 5. All steps succeeded?
                 elif all(s.status == "succeeded" for s in steps):
                     self.repo.update_run_status(
@@ -397,6 +434,11 @@ class WorkflowService:
                         payload_json={"workflow_id": run.id, "total_steps": len(steps)},
                         data_classification=run.data_classification,
                     )
+                    self._emit_bus_event(
+                        PicoEventType.WORKFLOW_SUCCEEDED,
+                        run=run,
+                        metadata={"status": "succeeded"},
+                    )
                 self.db.commit()
                 break
 
@@ -404,6 +446,12 @@ class WorkflowService:
             step = ready_step
             self.repo.update_step_status(step.id, status="running")
             self.db.commit()
+            self._emit_bus_event(
+                PicoEventType.WORKFLOW_STEP_STARTED,
+                run=run,
+                capability_id=step.capability_id,
+                metadata={"step_id": step.step_key, "status": "running"},
+            )
 
             # Gather completed outputs of upstream dependencies
             completed_outputs = {
@@ -742,6 +790,11 @@ class WorkflowService:
             correlation_id=run.correlation_id,
             payload_json={"workflow_id": run.id, "reason": cancel_reason},
             data_classification=run.data_classification,
+        )
+        self._emit_bus_event(
+            PicoEventType.WORKFLOW_CANCELLED,
+            run=run,
+            metadata={"status": "cancelled"},
         )
 
         self.db.commit()

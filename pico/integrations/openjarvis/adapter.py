@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +26,7 @@ from pico.capabilities.registry import registry as default_registry
 from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.integrations.openjarvis.types import BaseTool, ToolCall, ToolResult, ToolSpec
 from pico.models.tool_execution import ToolExecution
+from pico.observability.event_bus import EventBus, PicoEventType
 from pico.services.execution_engine import ToolExecutionEngine, compute_input_digest
 
 # Fixed server-controlled allowlist of safe read-only PICO capabilities.
@@ -309,6 +311,35 @@ def _verify_replay_binding(
         )
 
 
+def _emit_adapter_bus_event(
+    event_bus: EventBus | None,
+    event_type: PicoEventType,
+    *,
+    context: PicoAdapterContext,
+    span_id: str,
+    capability_id: str | None = None,
+    execution_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    if event_bus is None:
+        return
+    try:
+        event_bus.publish(
+            event_type,
+            data_classification=context.context_classification,
+            correlation_id=context.correlation_id,
+            session_id=context.session_id,
+            task_id=context.task_id,
+            execution_id=execution_id,
+            span_id=span_id,
+            capability_id=capability_id,
+            source="openjarvis_adapter",
+            metadata=metadata,
+        )
+    except Exception:
+        pass
+
+
 async def _execute_via_engine(
     *,
     tool_name: str,
@@ -317,9 +348,19 @@ async def _execute_via_engine(
     db: Session,
     context: PicoAdapterContext,
     capability_registry: CapabilityRegistry,
+    event_bus: EventBus | None = None,
 ) -> ToolResult:
     """Validate, submit, and execute an allowlisted tool call via ToolExecutionEngine."""
     t0 = time.perf_counter()
+    span_id = f"oj_{tool_call_id or uuid.uuid4().hex[:12]}"
+    capability_id: str | None = None
+    _emit_adapter_bus_event(
+        event_bus,
+        PicoEventType.TOOL_CALL_START,
+        context=context,
+        span_id=span_id,
+        metadata={"tool_name": tool_name},
+    )
     try:
         capability_id, capability = _resolve_allowed_capability(
             tool_name, capability_registry
@@ -335,6 +376,19 @@ async def _execute_via_engine(
         capability.input_model.model_validate(prepared_input)
         idempotency_key = _derive_idempotency_key(tool_call_id, context)
     except (EntityNotFoundError, AuthorizationError, ValidationError) as exc:
+        _emit_adapter_bus_event(
+            event_bus,
+            PicoEventType.TOOL_CALL_END,
+            context=context,
+            span_id=span_id,
+            capability_id=capability_id,
+            metadata={
+                "tool_name": tool_name,
+                "success": False,
+                "error_type": type(exc).__name__,
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
         return ToolResult(
             tool_name=tool_name,
             content=str(exc),
@@ -342,6 +396,19 @@ async def _execute_via_engine(
             latency_seconds=time.perf_counter() - t0,
         )
     except Exception as exc:
+        _emit_adapter_bus_event(
+            event_bus,
+            PicoEventType.TOOL_CALL_END,
+            context=context,
+            span_id=span_id,
+            capability_id=capability_id,
+            metadata={
+                "tool_name": tool_name,
+                "success": False,
+                "error_type": type(exc).__name__,
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
         return ToolResult(
             tool_name=tool_name,
             content=f"Invalid input for capability '{capability_id}': {exc}",
@@ -349,7 +416,9 @@ async def _execute_via_engine(
             latency_seconds=time.perf_counter() - t0,
         )
 
-    engine = ToolExecutionEngine(db=db, capability_registry=capability_registry)
+    engine = ToolExecutionEngine(
+        db=db, capability_registry=capability_registry, event_bus=event_bus
+    )
 
     try:
         execution = engine.submit(
@@ -439,9 +508,25 @@ async def _execute_via_engine(
             metadata={"pico_execution_id": execution.id},
         )
 
-    return _execution_to_tool_result(
+    tool_result = _execution_to_tool_result(
         tool_name, terminal, latency_seconds=time.perf_counter() - t0
     )
+    _emit_adapter_bus_event(
+        event_bus,
+        PicoEventType.TOOL_CALL_END,
+        context=context,
+        span_id=span_id,
+        capability_id=capability_id,
+        execution_id=terminal.id,
+        metadata={
+            "tool_name": tool_name,
+            "success": tool_result.success,
+            "status": terminal.status,
+            "verification_status": terminal.verification_status,
+            "duration_ms": round(tool_result.latency_seconds * 1000.0, 3),
+        },
+    )
+    return tool_result
 
 
 def _assert_no_running_loop(caller: str) -> None:
@@ -483,6 +568,7 @@ class PicoCapabilityTool(BaseTool):
         db: Session | None = None,
         session_factory: Callable[[], Session] | None = None,
         capability_registry: CapabilityRegistry | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         if db is None and session_factory is None:
             raise ValidationError("Either db or session_factory must be provided.")
@@ -495,6 +581,7 @@ class PicoCapabilityTool(BaseTool):
         self._context = context
         self._db = db
         self._session_factory = session_factory
+        self._event_bus = event_bus
 
     @property
     def context(self) -> PicoAdapterContext:
@@ -531,6 +618,7 @@ class PicoCapabilityTool(BaseTool):
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
         assert self._db is not None
         return await _execute_via_engine(
@@ -540,6 +628,7 @@ class PicoCapabilityTool(BaseTool):
             db=self._db,
             context=self._context,
             capability_registry=self._registry,
+            event_bus=self._event_bus,
         )
 
     def execute(self, **params: Any) -> ToolResult:
@@ -558,6 +647,7 @@ class PicoCapabilityTool(BaseTool):
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
 
         return asyncio.run(_run_with_owned_session())
@@ -574,6 +664,7 @@ class PicoOpenJarvisToolExecutor:
         session_factory: Callable[[], Session] | None = None,
         capability_registry: CapabilityRegistry | None = None,
         allowed_tools: Iterable[str] | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         if db is None and session_factory is None:
             raise ValidationError("Either db or session_factory must be provided.")
@@ -581,6 +672,7 @@ class PicoOpenJarvisToolExecutor:
         self._context = context
         self._db = db
         self._session_factory = session_factory
+        self._event_bus = event_bus
         self._bound_agent: Any = None
 
         selected_names = (
@@ -596,6 +688,7 @@ class PicoOpenJarvisToolExecutor:
                 db=db,
                 session_factory=session_factory,
                 capability_registry=self._registry,
+                event_bus=event_bus,
             )
 
     @property
@@ -664,6 +757,7 @@ class PicoOpenJarvisToolExecutor:
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
         assert self._db is not None
         return await _execute_via_engine(
@@ -673,6 +767,7 @@ class PicoOpenJarvisToolExecutor:
             db=self._db,
             context=self._context,
             capability_registry=self._registry,
+            event_bus=self._event_bus,
         )
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
@@ -695,6 +790,7 @@ class PicoOpenJarvisToolExecutor:
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
 
         return asyncio.run(_run_with_owned_session())
