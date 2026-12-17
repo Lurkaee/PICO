@@ -2237,3 +2237,138 @@ class TestGate09AndFailClosedMarkdownDerivation:
         md = render_markdown_report(report)
         assert "Verified immediate typed exceptions across all probes" in md
         assert "missing model" in md
+
+
+def _make_mock_whisper_engine(
+    *, transcribe_status: int = 0, transcript_text: str = "hello pico"
+) -> tuple[PicoWhisperEngine, list[int]]:
+    import ctypes
+    import threading
+
+    call_sizes: list[int] = []
+
+    class _FakeLib:
+        def pico_whisper_transcribe(
+            self,
+            ctx: object,
+            samples: object,
+            n_samples: int,
+            n_threads: int,
+            out_buf: object,
+            buf_size: int,
+            out_len: object,
+        ) -> int:
+            call_sizes.append(n_samples)
+            if transcribe_status == 0:
+                encoded = transcript_text.encode("utf-8")
+                ctypes.memmove(out_buf, encoded, len(encoded))
+            return transcribe_status
+
+        def pico_whisper_free(self, ctx: object) -> None:
+            pass
+
+    engine = object.__new__(PicoWhisperEngine)
+    engine._lock = threading.Lock()
+    engine._ctx = object()
+    engine._lib = _FakeLib()
+    engine.default_threads = 4
+    return engine, call_sizes
+
+
+def _build_truncated_pcm_wav_bytes() -> bytearray:
+    # Build a valid 16 kHz mono 16-bit WAV claiming 100 frames, then truncate PCM payload.
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x02" * 100)
+    raw = bytearray(buf.getvalue())
+    # Keep header (44 bytes) + only 10 bytes of PCM (5 frames instead of 100)
+    return bytearray(raw[:54])
+
+
+def test_transcribe_wav_bytes_rejects_malformed_bytes_with_whisper_runtime_error() -> None:
+    engine, _ = _make_mock_whisper_engine()
+    with pytest.raises(WhisperRuntimeError, match="Malformed WAV payload") as exc_info:
+        engine.transcribe_wav_bytes(b"NOT_A_WAV_HEADER")
+    assert exc_info.value.__cause__ is not None
+
+
+def test_transcribe_wav_bytes_zeroizes_malformed_bytearray() -> None:
+    engine, _ = _make_mock_whisper_engine()
+    payload = bytearray(b"NOT_A_WAV_HEADER_12345")
+    with pytest.raises(WhisperRuntimeError, match="Malformed WAV payload"):
+        engine.transcribe_wav_bytes(payload)
+    assert all(b == 0 for b in payload)
+
+
+def test_transcribe_wav_bytes_rejects_unsupported_wav_format_with_whisper_runtime_error() -> None:
+    engine, _ = _make_mock_whisper_engine()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x01\x02\x03\x04" * 100)
+    with pytest.raises(WhisperRuntimeError, match="WAV payload non-compliant"):
+        engine.transcribe_wav_bytes(buf.getvalue())
+
+
+def test_transcribe_wav_bytes_zeroizes_unsupported_format_bytearray() -> None:
+    engine, _ = _make_mock_whisper_engine()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x01\x02\x03\x04" * 100)
+    payload = bytearray(buf.getvalue())
+    with pytest.raises(WhisperRuntimeError, match="WAV payload non-compliant"):
+        engine.transcribe_wav_bytes(payload)
+    assert all(b == 0 for b in payload)
+
+
+def test_transcribe_wav_bytes_rejects_truncated_pcm_with_whisper_runtime_error() -> None:
+    engine, _ = _make_mock_whisper_engine()
+    truncated = bytes(_build_truncated_pcm_wav_bytes())
+    with pytest.raises(WhisperRuntimeError, match="Truncated or malformed PCM payload") as exc_info:
+        engine.transcribe_wav_bytes(truncated)
+    assert exc_info.value.__cause__ is not None
+
+
+def test_transcribe_wav_bytes_zeroizes_truncated_pcm_bytearray() -> None:
+    engine, _ = _make_mock_whisper_engine()
+    payload = _build_truncated_pcm_wav_bytes()
+    with pytest.raises(WhisperRuntimeError, match="Truncated or malformed PCM payload"):
+        engine.transcribe_wav_bytes(payload)
+    assert all(b == 0 for b in payload)
+
+
+def test_transcribe_wav_bytes_valid_bytearray_reaches_native_inference_and_zeroizes() -> None:
+    engine, call_sizes = _make_mock_whisper_engine(transcribe_status=0, transcript_text="pico stop")
+    payload = bytearray(create_valid_test_wav(1.0))
+    text, e2e_s, dur_s, breakdown = engine.transcribe_wav_bytes(payload, return_breakdown=True)
+    assert text == "pico stop"
+    assert dur_s == pytest.approx(1.0)
+    assert e2e_s >= 0.0
+    assert "wav_parse_seconds" in breakdown
+    assert call_sizes == [16000]
+    assert all(b == 0 for b in payload)
+
+
+def test_transcribe_wav_bytes_zeroizes_bytearray_on_native_inference_failure() -> None:
+    engine, call_sizes = _make_mock_whisper_engine(transcribe_status=3)
+    payload = bytearray(create_valid_test_wav(0.5))
+    with pytest.raises(WhisperRuntimeError, match="Native transcription failed with error code 3"):
+        engine.transcribe_wav_bytes(payload)
+    assert call_sizes == [8000]
+    assert all(b == 0 for b in payload)
+
+
+def test_transcribe_samples_empty_behavior_unchanged() -> None:
+    engine, call_sizes = _make_mock_whisper_engine()
+    text, elapsed = engine.transcribe_samples([])
+    assert text == ""
+    assert elapsed == 0.0
+    assert call_sizes == []
