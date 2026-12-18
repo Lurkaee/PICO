@@ -11,60 +11,65 @@
 
 ## 2. Upstream OpenJarvis Inspection
 
-### Inspected Modules
-- `src/openjarvis/traces/analyzer.py`: `TraceAnalyzer`, `RouteStats`, `ToolStats`, `StepTypeStats`, `TraceSummary` — read-only aggregation over `TraceStore` (`traces.db`).
-- `src/openjarvis/learning/routing/learned_router.py`: `LearnedRouterPolicy` — groups traces via `classify_query(trace.query)`, computes composite scores (`0.6 * success_rate + 0.4 * feedback`), requires `min_samples=5`, and mutates `_policy_map` directly via `update_from_traces()`, `observe()`, and `update()`.
-- `src/openjarvis/learning/routing/heuristic_reward.py`: `HeuristicRewardFunction` — normalized weighted sum of latency, cost, and token efficiency.
-- `src/openjarvis/learning/routing/router.py`: `HeuristicRouter` — rule-based routing over `ModelRegistry`.
-
 ### Mechanisms Adapted vs. Rejected
 
 | Upstream Mechanism | Disposition | Rationale |
 |---|---|---|
-| Read-only per-route aggregation (`RouteStats`) | **Adapted (hardened)** | Clean concept, adapted into `RouteCohortStats` grouped by `(task_category, data_classification, policy_version)` with Wilson 95% confidence intervals and bounded windows. |
-| Minimum sample threshold (`min_samples`) | **Adapted (tightened)** | Raised default from `5` to `10` per route and paired with Wilson CI separation and temporal drift checks. |
-| Direct `_policy_map` mutation (`observe()`, `update_from_traces()`) | **Rejected** | Violates PICO's human-approval governance requirement; replaced with non-activating `RoutingPolicyRecommendation` and `GovernanceHandoffArtifact`. |
-| Raw `trace.query` inspection & `feedback` scoring | **Rejected** | Violates PICO privacy gates; PICO does not inspect raw prompts or manufacture user satisfaction scores. |
-| Reading from `TraceStore` (`traces.db`) | **Rejected** | PICO's authoritative durable history is `RoutingDecision`, `ToolExecution`, and `EventLedgerRepository`; OJ-PICO-02 `TraceCollector` is ephemeral and non-authoritative. |
+| Read-only per-route aggregation (`RouteStats`) | **Adapted (hardened)** | Adapted into `RouteCohortStats` with strict 7-dimension compatibility cohorts, request-level independence clustering, Wilson 95% confidence intervals, and explicit truncation reporting. |
+| Minimum sample threshold (`min_samples`) | **Adapted (tightened)** | Raised default from `5` to `10` independent `(conversation_id, message_id)` observations per route, paired with Wilson CI separation and temporal drift checks. |
+| Direct `_policy_map` mutation (`observe()`, `update_from_traces()`) | **Rejected** | Violates PICO's human-approval governance requirement; replaced with non-activating `RoutingPolicyRecommendation` and immutable `GovernanceHandoffArtifact`. |
+| Raw `trace.query` inspection & `feedback` scoring | **Rejected** | Violates PICO privacy gates; PICO never inspects raw prompts or manufactures user satisfaction scores. |
+| Reading from `TraceStore` (`traces.db`) | **Rejected** | PICO's authoritative durable history is `RoutingDecision` (and `EventLedgerRepository` / `ToolExecution` for execution auditing). OJ-PICO-02 `TraceCollector` is ephemeral and non-authoritative. |
 
-## 3. PICO Architecture Audit
+## 3. PICO Architecture & Hardened Metadata
 
-- **`RoutingService` (`pico/services/routing_service.py`)**: Stateless deterministic policy engine (`RULE_SECRET_LOCAL_PIN`, `RULE_PRIVATE_LOCAL_PIN`, `RULE_CLOUD_ELIGIBLE_APPROVED`, `RULE_LOCAL_DEFAULT_FALLBACK`).
-- **`RoutingDecision` (`pico/models/routing_decision.py`, `pico/repositories/routing_decision_repo.py`)**: Durable SQLAlchemy table `routing_decisions` storing `task_category`, `data_classification`, `selected_profile`, `provider`, `model_name`, `decision_rule`, `cloud_approved`, `fallback_occurred`, `outcome`, `prompt_tokens`, `completion_tokens`, `latency_ms`, `estimated_cost_cents`, `created_at`, `metadata_json`.
-- **`ToolExecution` & `EventLedgerRepository`**: Authoritative execution lifecycle and verification status (`verification_status="passed"`).
-- **`EventBus` & `TraceCollector` (`pico/observability/`)**: Bounded, in-memory, ephemeral observational components. They are **not** used as durable training evidence.
-- **Schema / Dependency Constraint**: Zero new external dependencies and zero database schema migrations are introduced.
+- **`RoutingService` (`pico/services/routing_service.py`)**: Stateless deterministic policy engine defining explicit source-controlled `ROUTING_POLICY_VERSION = "routing-policy/1.0.0"`:
+  - **MAJOR** bump: changes to classification/privacy invariants, rule precedence, or cloud-eligibility boundaries.
+  - **MINOR** bump: additions/modifications to routing rules, task-category mappings, or fallback logic that can alter route selection for identical inputs.
+  - **PATCH** bump: non-behavioral metadata schema changes or documentation updates.
+- **`build_routing_metadata()`**: Persists only allowlisted structural routing fields (`policy_version`, `requested_profile`, `fallback_profiles`, and optional `reason`) in `RoutingDecision.metadata_json` without any database migration. Raw prompts, user content, credentials, and private context are never persisted.
+- **Writers updated**: `pico/api/chat.py` and `pico/workflow/synthesis_service.py` persist `build_routing_metadata(decision)` when creating `RoutingDecision` rows.
+- **Legacy records**: Historical records without `policy_version` remain `policy_version=None` and fail closed as `INELIGIBLE_MISSING_POLICY_VERSION`. A default like `"v1"` is never fabricated.
 
-## 4. PICO-Native Learning Architecture (`pico/learning/`)
+## 4. Evidence Collection, Eligibility & Cohort Compatibility
 
-1. **Evidence Collection (`pico/learning/evidence.py`)**:
-   - `collect_from_routing_decisions()` and `collect_from_tool_executions()` read bounded windows from PICO's durable tables.
-   - `RoutingPolicyAdvisor.summarize_ephemeral_observations(collector)` provides a strictly non-authoritative (`authoritative=False`) diagnostic summary of `TraceCollector` that never feeds into recommendations.
-2. **Evidence Validation (`EvidenceValidator`)**:
+1. **Bounded Recency Collection (`pico/learning/evidence.py`)**:
+   - `collect_from_routing_decisions_window()` orders by `(created_at DESC, id DESC)` to retrieve the **most recent** eligible window, enforces explicit bounds (`1 <= limit <= MAX_COLLECTION_LIMIT = 10_000`), and returns `EvidenceCollectionResult` with exact `inspected_count`, `total_matching_count`, `truncated`, and `omitted_count`.
+   - `collect_from_tool_executions_window()` never fabricates pseudo-route fields (`selected_profile`, `provider`, `model_name`, `task_category`, or `policy_version`). Standalone `ToolExecution` records represent capability executions, not model-routing decisions, and are excluded from routing-policy comparisons as `INELIGIBLE_UNCORRELATED_CAPABILITY`.
+2. **Strict Eligibility Validation (`EvidenceValidator`)**:
    - **Privacy Gate**: Fail-closed on missing/unknown classifications; excludes `SENSITIVE` and `SECRET` by default (only `PUBLIC` and `INTERNAL` permitted).
    - **Authoritative Gate**: Rejects `EPHEMERAL_TRACE` / `authoritative=False` records.
-   - **Provenance & Deduplication**: Requires stable `decision_id` or `execution_id`, detects contradictory `correlation_id` values, and deduplicates replayed records.
-   - **Outcome & Verification Gating**: Excludes `cancelled`, `awaiting_approval`, `approval_denied`, `rejected`, `pending`, `running`, `synthetic` (`provider == "mock"` or `synthetic=True`), and `verification_failed` / unverified `ToolExecution` records from positive recommendations. Trustworthy `failed` and `timed_out` records are retained for negative evaluation only.
-   - **Policy Version Gate**: Optional `allowed_policy_versions` rejects stale/incompatible versions.
-3. **Conservative Evaluation (`pico/learning/evaluator.py`)**:
-   - Computes exact **95% Wilson score confidence intervals** (`wilson_score_interval`) per `(task_category, data_classification, policy_version)` cohort.
-   - Never compares across incompatible cohorts (`INCOMPATIBLE_COHORT`).
-   - Requires `min_samples_per_route >= 10`, `min_success_rate_delta >= 0.05`, non-overlapping Wilson CIs (`candidate.wilson_ci_low > baseline.wilson_ci_high`), and no temporal drift (`drift_threshold = 0.20`).
-4. **Recommendation & Governance Handoff (`pico/learning/recommender.py`)**:
-   - Produces immutable `RoutingPolicyRecommendation` items (`status = ProposalStatus.PROPOSED_PENDING_REVIEW`, `auto_apply_permitted = False`) inside a `GovernanceHandoffArtifact` (`requires_human_approval = True`, `target_policy_authority = "pico.services.routing_service.RoutingService"`).
-   - Deduplicates identical evidence/cohort proposals via SHA-256 `provenance_digest`.
+   - **Policy Version Gate**: Rejects missing/invalid versions (`INELIGIBLE_MISSING_POLICY_VERSION`) and out-of-policy versions (`INELIGIBLE_STALE_POLICY`).
+   - **Cohort Metadata Gate**: Requires valid `task_category`, route identity (`selected_profile`, `provider`, `model_name`), `decision_rule`, boolean `cloud_approved`, and boolean `fallback_occurred`.
+   - **Independence Provenance Gate**: Requires `conversation_id` and `message_id` to establish an independent observation unit (`require_independence_provenance=True` by default).
+   - **Deduplication & Synthetic Exclusion**: Detects duplicates/replays, contradictory `correlation_id` values, and synthetic/mock runs.
+3. **Cohort Compatibility Model (`CohortKey`)**:
+   - Cohorts isolate `(task_category, data_classification, policy_version, decision_rule, cloud_approved, fallback_occurred, requested_profile)`.
+   - Different decision rules, cloud-approval states, fallback states, policy versions, or requested profiles are never mixed as interchangeable alternatives.
 
-## 5. Known Limitations & Deferred Work
+## 5. Statistical Independence, Baseline Selection & Provenance
 
-- **No counterfactual replay**: Observational logs cannot simulate how an unselected model would have performed on the exact same historical prompt; live capability execution is never triggered during evaluation.
-- **Missing durable dimensions**: `RoutingDecision` does not persist hardware/runtime context or human quality ratings; OJ-PICO-03 does not fabricate these metrics.
-- **Static `RoutingService`**: `RoutingService` does not yet have a dynamic policy-registry table; recommendations are delivered as reviewable `GovernanceHandoffArtifact` proposals for human-approved policy updates.
+- **Independent Observation Unit**: Within each `(cohort, route)` bucket, multiple `RoutingDecision` rows sharing `(conversation_id, message_id)` are conservatively collapsed into **one** independent observation. Conflicting step outcomes resolve deterministically (`failure` > `timeout` > `success`). `sample_count` counts independent clusters; `raw_record_count` counts underlying rows.
+- **Wilson Score Confidence Intervals**: Computed over `sample_count` independent observations. Note: this remains observational inference and assumes requests across distinct messages are independent.
+- **Explicit Baseline Selection**: `RoutingPolicyAdvisor._select_baseline()` never substitutes the highest-volume route as the active policy baseline. Callers must provide an explicit, validated `baseline_overrides[cohort]` route label; missing or invalid overrides withhold recommendations with an explicit reason.
+- **Complete Provenance & Truncation Safety**:
+  - Provenance SHA-256 digests (full 64 hex chars) cover all 7 cohort fields, window bounds, route labels, counts, and full sorted `evidence_ids` for baseline and candidate separately.
+  - If `evidence_ids` are capped (`max_evidence_ids_per_route`), `compare_routes()` returns `INCOMPLETE_PROVENANCE` rather than `RECOMMENDED`.
+  - If collection or validation is truncated, recommendations are withheld (`TRUNCATED_EVALUATION`) and all counts/limits are exposed explicitly on `GovernanceHandoffArtifact`.
+  - `GovernanceHandoffArtifact.ineligible_counts` is wrapped in `MappingProxyType` so callers cannot mutate frozen artifacts.
+  - `_seen_digests` provides **in-process** deduplication only; it is not durable across process restarts.
+
+## 6. Consequence of Static Deterministic Routing & Deferred Work
+
+- **Static `RoutingService`**: Because PICO's current `RoutingService` deterministically selects a single rule and route per input condition, historical observational logs rarely (or never) contain apples-to-apples alternative routes inside the same strict `CohortKey`. **Returning zero recommendations / an inconclusive result is the honest, expected output** when observational data lacks comparable alternatives.
+- **No counterfactual replay**: Live capability/model execution is never triggered during evaluation.
+- **Missing durable dimensions**: Hardware/runtime context and human quality ratings are not persisted and are never fabricated.
 - **Deferred**: **OJ-PICO-04** (Skills Manager & Procedural Memory Lifecycle) remains explicitly deferred.
 
-## 6. Local Verification
+## 7. Local Verification
 
 - `python -m pytest tests/test_routing_learning.py -v`
 - `python -m pytest tests/test_routing_learning.py tests/test_routing_service.py tests/test_eventbus_tracecollector.py tests/test_openjarvis_adapter.py tests/test_event_ledger.py tests/test_tool_execution_engine.py -q`
 - `python -m compileall -q pico tests tools`
-- `python -m ruff check pico/learning tests/test_routing_learning.py`
+- `python -m ruff check pico/learning pico/services/routing_service.py pico/api/chat.py pico/workflow/synthesis_service.py tests/test_routing_learning.py`
 - `git diff --check`

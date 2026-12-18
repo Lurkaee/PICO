@@ -6,17 +6,26 @@ non-activating governance handoff artifacts. It never mutates active routing
 policy or triggers tool execution.
 """
 
-from pico.learning.evaluator import RouteEvaluator, wilson_score_interval
+from pico.learning.evaluator import (
+    AggregationReport,
+    RouteEvaluator,
+    wilson_score_interval,
+)
 from pico.learning.evidence import (
+    MAX_COLLECTION_LIMIT,
     EvidenceValidator,
     collect_from_routing_decisions,
+    collect_from_routing_decisions_window,
     collect_from_tool_executions,
+    collect_from_tool_executions_window,
 )
 from pico.learning.models import (
     CohortKey,
     ComparisonOutcome,
     EligibilityStatus,
+    EvidenceCollectionResult,
     EvidenceSourceType,
+    EvidenceValidationBatch,
     EvidenceValidationResult,
     ExecutionEvidence,
     GovernanceHandoffArtifact,
@@ -29,14 +38,18 @@ from pico.learning.models import (
 from pico.learning.recommender import RoutingPolicyAdvisor
 
 __all__ = [
+    "AggregationReport",
     "CohortKey",
     "ComparisonOutcome",
     "EligibilityStatus",
+    "EvidenceCollectionResult",
     "EvidenceSourceType",
+    "EvidenceValidationBatch",
     "EvidenceValidationResult",
     "EvidenceValidator",
     "ExecutionEvidence",
     "GovernanceHandoffArtifact",
+    "MAX_COLLECTION_LIMIT",
     "ProposalStatus",
     "RouteCohortStats",
     "RouteComparison",
@@ -45,6 +58,8 @@ __all__ = [
     "RoutingPolicyAdvisor",
     "RoutingPolicyRecommendation",
     "collect_from_routing_decisions",
+    "collect_from_routing_decisions_window",
     "collect_from_tool_executions",
+    "collect_from_tool_executions_window",
     "wilson_score_interval",
 ]

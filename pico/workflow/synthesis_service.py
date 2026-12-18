@@ -42,7 +42,11 @@ from pico.schemas.workflow_synthesis import (
     WorkflowSynthesizeResponse,
 )
 from pico.services.context_compiler import ContextCompiler
-from pico.services.routing_service import RoutingService, StepRoutingDecision
+from pico.services.routing_service import (
+    RoutingService,
+    StepRoutingDecision,
+    build_routing_metadata,
+)
 from pico.workflow.synthesis_gate import WorkflowSynthesisGate
 from pico.workflow.validator import (
     DEDICATED_ONLY_WORKFLOW_EXCLUDED_CAPABILITIES,
@@ -205,7 +209,10 @@ class WorkflowSynthesisService:
             decision_rule=decision.decision_rule,
             cloud_approved=decision.cloud_approved,
             outcome="pending",
-            metadata_json={"reason": decision.reason, "fallback_profiles": decision.fallback_profiles},
+            metadata_json=build_routing_metadata(
+                decision,
+                extra={"reason": decision.reason},
+            ),
         )
 
         # 4. Benchmark Qualification Gate (dispatched off event loop via asyncio.to_thread)
