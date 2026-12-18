@@ -173,6 +173,76 @@ class LocalTextToSpeechAdapter(BaseTextToSpeechAdapter):
         )
 
 
+class SherpaOnnxTextToSpeechAdapter(BaseTextToSpeechAdapter):
+    """Disabled-by-default local CPU TTS adapter backed by sherpa-onnx C API (Stage 4 prototype).
+
+    Honest capability reporting: ``is_available()`` remains ``False`` and
+    public ``synthesize()`` fails closed until Stage 4 qualification
+    (GATE-VOICE-03/08/10) and explicit production activation are complete.
+    """
+
+    is_mock: bool = False
+    is_simulated: bool = False
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: str | None = None,
+        model_path: str | None = None,
+        lexicon_path: str | None = None,
+        tokens_path: str | None = None,
+        num_threads: int = 2,
+    ) -> None:
+        self._runtime_dir = runtime_dir
+        self._model_path = model_path
+        self._lexicon_path = lexicon_path
+        self._tokens_path = tokens_path
+        self._num_threads = max(1, min(4, int(num_threads)))
+
+    def is_available(self) -> bool:
+        return False
+
+    def get_provider_name(self) -> str:
+        return "sherpa_onnx_tts (unavailable)"
+
+    async def synthesize(self, text: str, voice_id: str | None = None, speed: float = 1.0) -> tuple[bytes, float]:
+        raise ValidationError(
+            "Local speech synthesis runtime is unavailable. sherpa-onnx TTS "
+            "remains disabled until Stage 4 qualification is complete."
+        )
+
+    async def _synthesize_with_engine(
+        self,
+        engine: Any,
+        text: str,
+        *,
+        voice_id: str | None = None,
+        speed: float = 1.0,
+        cancel_event: Any = None,
+    ) -> tuple[bytes, float]:
+        """Private/test-only seam to exercise a real or mocked SherpaOnnxTtsEngine off the event loop."""
+        sid = 0
+        if voice_id is not None:
+            if isinstance(voice_id, bool):
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.")
+            raw_voice_id = str(voice_id).strip()
+            if not raw_voice_id.isascii() or not raw_voice_id.isdigit():
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.")
+            try:
+                sid = int(raw_voice_id)
+            except ValueError as exc:
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.") from exc
+            if sid < 0:
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.")
+        result = await engine.synthesize_async(
+            text,
+            speaker_id=sid,
+            speed=speed,
+            cancel_event=cancel_event,
+        )
+        return result.wav_bytes, result.duration_seconds
+
+
 class AudioSession:
     """State record for a single push-to-talk audio session."""
 
