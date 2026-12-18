@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import datetime
 import io
 import math
 import os
@@ -118,7 +119,9 @@ def _int_to_words(n: int) -> str:
 
 def _expand_date_match(match: re.Match[str]) -> str:
     year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
-    if not (1 <= month <= 12 and 1 <= day <= 31):
+    try:
+        datetime.date(year, month, day)
+    except ValueError:
         return match.group(0)
     return f"{_MONTHS[month]} {_int_to_words(day)}, {_int_to_words(year)}"
 
@@ -126,7 +129,10 @@ def _expand_date_match(match: re.Match[str]) -> str:
 def _expand_time_match(match: re.Match[str]) -> str:
     hour, minute = int(match.group(1)), int(match.group(2))
     ampm = (match.group(3) or "").strip().upper()
-    if hour > 23 or minute > 59:
+    if ampm:
+        if not (1 <= hour <= 12 and 0 <= minute <= 59):
+            return match.group(0)
+    elif not (0 <= hour <= 23 and 0 <= minute <= 59):
         return match.group(0)
     min_words = "o clock" if minute == 0 else (f"oh {_int_to_words(minute)}" if minute < 10 else _int_to_words(minute))
     suffix = ""
@@ -139,21 +145,35 @@ def _expand_time_match(match: re.Match[str]) -> str:
 
 def _expand_number_match(match: re.Match[str]) -> str:
     raw = match.group(0).replace(",", "")
+    prefix = ""
+    if raw.startswith("-"):
+        prefix = "minus "
+        raw = raw[1:]
     if "." in raw:
         int_part, frac_part = raw.split(".", 1)
         frac_words = " ".join(_ONES[int(ch)] for ch in frac_part)
-        return f"{_int_to_words(int(int_part))} point {frac_words}"
-    return _int_to_words(int(raw))
+        return f"{prefix}{_int_to_words(int(int_part))} point {frac_words}"
+    return f"{prefix}{_int_to_words(int(raw))}"
 
 
 def normalize_tts_text(text: str) -> str:
     """Deterministically normalize English text for lexicon-based sherpa-onnx TTS.
 
-    Expands ISO dates, times, integers, decimals, known acronyms, hyphenated
-    tokens, and dash punctuation without invoking eSpeak-NG.
+    Supported normalizations:
+    - Unicode dashes (em/en dash) and smart quotes.
+    - Valid ISO calendar dates (``YYYY-MM-DD``); invalid dates such as
+      ``2026-02-31`` are left unchanged.
+    - Valid 12-hour times (``1..12:00..59 AM/PM``) and 24-hour times
+      (``0..23:00..59``); invalid times are left unchanged.
+    - Negative/positive integers, comma-grouped numbers, and decimals (integers
+      ``>= 1,000,000,000`` are read digit-by-digit).
+    - Hyphenated words/technical terms involving letters (e.g. ``UTF-8``) and
+      exact uppercase acronyms in ``_SPOKEN_ACRONYMS``.
     """
     if not isinstance(text, str):
         raise ValidationError("TTS input text must be a string.")
+    if "\x00" in text:
+        raise ValidationError("TTS input text contains NUL bytes.")
     try:
         text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
@@ -177,14 +197,18 @@ def normalize_tts_text(text: str) -> str:
     cleaned = re.sub(r"\bHz\b", "hertz", cleaned)
     cleaned = re.sub(r"\bkHz\b", "kilohertz", cleaned)
 
-    # Numbers with optional commas and decimals
-    cleaned = re.sub(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\b", _expand_number_match, cleaned)
-
-    # Hyphenated words -> space-separated; standalone dashes -> comma pause
-    cleaned = re.sub(r"(?<=\w)-(?=\w)", " ", cleaned)
+    # Hyphenated words/technical terms with at least one letter -> space-separated; standalone dashes -> comma pause
+    cleaned = re.sub(r"(?<=[A-Za-z])-(?=\w)|(?<=\w)-(?=[A-Za-z])", " ", cleaned)
     cleaned = re.sub(r"\s+-\s+", ", ", cleaned)
 
-    # Known acronyms
+    # Numbers with optional sign, commas, and decimals (avoid mangling unexpanded dates/times)
+    cleaned = re.sub(
+        r"(?<![\w.:-])(?:-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\w.:-])",
+        _expand_number_match,
+        cleaned,
+    )
+
+    # Known acronyms (case-sensitive uppercase)
     for acr, spoken in _SPOKEN_ACRONYMS.items():
         cleaned = re.sub(rf"\b{re.escape(acr)}\b", spoken, cleaned)
 
@@ -490,10 +514,10 @@ class SherpaOnnxTtsEngine:
         max_num_sentences: int = 1,
         cdll_loader: Callable[[str], Any] | None = None,
     ) -> None:
-        self._runtime_dir = Path(runtime_dir)
-        self._model_path = Path(model_path)
-        self._lexicon_path = Path(lexicon_path)
-        self._tokens_path = Path(tokens_path)
+        self._runtime_dir = Path(runtime_dir).resolve()
+        self._model_path = Path(model_path).resolve()
+        self._lexicon_path = Path(lexicon_path).resolve()
+        self._tokens_path = Path(tokens_path).resolve()
 
         if not (MIN_TTS_THREADS <= num_threads <= MAX_TTS_THREADS):
             raise ValidationError(
@@ -513,6 +537,9 @@ class SherpaOnnxTtsEngine:
                 raise ValidationError(f"Missing sherpa-onnx {label} artifact: '{p}'.")
 
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._closing = False
+        self._active_stream_stops: set[threading.Event] = set()
         self._dll_dir_handle: Any = None
         if hasattr(os, "add_dll_directory"):
             self._dll_dir_handle = os.add_dll_directory(str(self._runtime_dir))
@@ -553,6 +580,38 @@ class SherpaOnnxTtsEngine:
             self.close()
             raise
 
+    def _validate_synthesis_params(
+        self,
+        text: str,
+        *,
+        speaker_id: int,
+        speed: float,
+        normalize: bool = True,
+    ) -> str:
+        if not isinstance(speaker_id, int) or isinstance(speaker_id, bool) or speaker_id < 0:
+            raise ValidationError(f"speaker_id must be a non-negative integer, got {speaker_id!r}.")
+        num_speakers = getattr(self, "num_speakers", 0)
+        if num_speakers > 0 and speaker_id >= num_speakers:
+            raise ValidationError(
+                f"speaker_id {speaker_id} is out of range for loaded model (num_speakers={num_speakers})."
+            )
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            raise ValidationError(f"TTS speed must be a finite number, got {speed!r}.")
+        if isinstance(speed, float) and not math.isfinite(speed):
+            raise ValidationError(f"TTS speed must be a finite number, got {speed!r}.")
+        if speed < MIN_TTS_SPEED or speed > MAX_TTS_SPEED:
+            raise ValidationError(f"TTS speed must be between {MIN_TTS_SPEED} and {MAX_TTS_SPEED}, got {speed}.")
+        if not isinstance(text, str):
+            raise ValidationError("TTS input text must be a string.")
+        if "\x00" in text:
+            raise ValidationError("TTS input text contains NUL bytes.")
+        spoken_text = normalize_tts_text(text) if normalize else text.strip()
+        if not spoken_text:
+            raise ValidationError("TTS input text must be a non-empty string.")
+        if len(spoken_text) > MAX_TTS_TEXT_CHARS:
+            raise ValidationError(f"TTS input text exceeds maximum length of {MAX_TTS_TEXT_CHARS} characters.")
+        return spoken_text
+
     def synthesize(
         self,
         text: str,
@@ -563,22 +622,14 @@ class SherpaOnnxTtsEngine:
         normalize: bool = True,
     ) -> TtsSynthesisResult:
         """Synchronously synthesize speech in memory with deterministic cleanup."""
-        if not isinstance(speaker_id, int) or isinstance(speaker_id, bool) or speaker_id < 0:
-            raise ValidationError(f"speaker_id must be a non-negative integer, got {speaker_id!r}.")
-        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not math.isfinite(speed):
-            raise ValidationError(f"TTS speed must be a finite number, got {speed!r}.")
-        if speed < MIN_TTS_SPEED or speed > MAX_TTS_SPEED:
-            raise ValidationError(f"TTS speed must be between {MIN_TTS_SPEED} and {MAX_TTS_SPEED}, got {speed}.")
         if cancel_event is not None and cancel_event.is_set():
             raise ValidationError("TTS synthesis cancelled before execution.")
 
-        spoken_text = normalize_tts_text(text) if normalize else text.strip()
-        if not spoken_text:
-            raise ValidationError("TTS input text must be a non-empty string.")
+        spoken_text = self._validate_synthesis_params(text, speaker_id=speaker_id, speed=speed, normalize=normalize)
         text_bytes = spoken_text.encode("utf-8")
 
         with self._lock:
-            if not self._tts_ptr:
+            if self._closing or not self._tts_ptr:
                 raise ValidationError("SherpaOnnxTtsEngine is closed.")
             if cancel_event is not None and cancel_event.is_set():
                 raise ValidationError("TTS synthesis cancelled before native call.")
@@ -659,14 +710,22 @@ class SherpaOnnxTtsEngine:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             ev.set()
-            try:
-                await task
-            except Exception:
-                pass
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    break
             raise
 
     def close(self) -> None:
-        """Release native TTS handle and Windows DLL directory handle deterministically."""
+        """Signal any active streams to stop, then release native and DLL handles."""
+        with self._state_lock:
+            self._closing = True
+            active_stops = list(self._active_stream_stops)
+        for stop_ev in active_stops:
+            stop_ev.set()
         with self._lock:
             tts_ptr = getattr(self, "_tts_ptr", None)
             self._tts_ptr = None
@@ -687,53 +746,61 @@ class SherpaOnnxTtsEngine:
         max_clause_chars: int = 90,
         max_queue_size: int = 4,
     ) -> AsyncIterator[TtsAudioChunk]:
-        """Stream incremental PCM16 chunks to an async consumer via a bounded queue.
+        """Clause-granular async streaming of PCM16 chunks via a bounded queue.
 
-        Native callbacks copy samples into application-owned memory before
-        returning, and clauses are pushed incrementally so chunk 0 is available
-        to the consumer before remaining clauses finish generating.
+        Synthesizes one normalized clause per native
+        ``SherpaOnnxOfflineTtsGenerateWithConfig`` call. Native progress
+        callbacks copy samples into application-owned memory before returning,
+        and each callback or clause fallback increments ``chunk_index``
+        monotonically.
         """
-        if not isinstance(speaker_id, int) or isinstance(speaker_id, bool) or speaker_id < 0:
-            raise ValidationError(f"speaker_id must be a non-negative integer, got {speaker_id!r}.")
-        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not math.isfinite(speed):
-            raise ValidationError(f"TTS speed must be a finite number, got {speed!r}.")
-        if speed < MIN_TTS_SPEED or speed > MAX_TTS_SPEED:
-            raise ValidationError(f"TTS speed must be between {MIN_TTS_SPEED} and {MAX_TTS_SPEED}, got {speed}.")
-
-        ev = cancel_event or threading.Event()
-        if ev.is_set():
+        if isinstance(max_clause_chars, bool) or not isinstance(max_clause_chars, int) or max_clause_chars < 1:
+            raise ValidationError(f"max_clause_chars must be a positive integer, got {max_clause_chars!r}.")
+        if isinstance(max_queue_size, bool) or not isinstance(max_queue_size, int) or max_queue_size < 1:
+            raise ValidationError(f"max_queue_size must be a positive integer, got {max_queue_size!r}.")
+        if cancel_event is not None and cancel_event.is_set():
             raise ValidationError("TTS synthesis cancelled before execution.")
 
-        normalized = normalize_tts_text(text)
+        normalized = self._validate_synthesis_params(text, speaker_id=speaker_id, speed=speed, normalize=True)
         clauses = split_tts_clauses(normalized, max_clause_chars=max_clause_chars)
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[TtsAudioChunk | Exception | None] = asyncio.Queue(maxsize=max(1, max_queue_size) + 2)
-        slots = threading.Semaphore(max(1, max_queue_size))
+        queue: asyncio.Queue[TtsAudioChunk | Exception | None] = asyncio.Queue(maxsize=max_queue_size + 2)
+        slots = threading.Semaphore(max_queue_size)
+        stream_stop = threading.Event()
+        with self._state_lock:
+            if self._closing or not self._tts_ptr:
+                raise ValidationError("SherpaOnnxTtsEngine is closed.")
+            self._active_stream_stops.add(stream_stop)
         t_start = time.perf_counter()
 
-        def _put_item(item: TtsAudioChunk | Exception | None) -> None:
-            while not ev.is_set():
+        def _is_stopped() -> bool:
+            return stream_stop.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+        def _put_item(item: TtsAudioChunk | Exception | None) -> bool:
+            while not _is_stopped():
                 if slots.acquire(timeout=0.05):
                     loop.call_soon_threadsafe(queue.put_nowait, item)
-                    return
+                    return True
+            return False
 
         def _worker() -> None:
             chunk_idx = 0
             try:
                 for clause in clauses:
-                    if ev.is_set():
-                        return
+                    if _is_stopped():
+                        break
                     clause_bytes = clause.encode("utf-8")
                     with self._lock:
-                        if not self._tts_ptr:
+                        if self._closing or not self._tts_ptr:
                             raise ValidationError("SherpaOnnxTtsEngine is closed.")
                         cb_state: dict[str, Any] = {"native_ms": None, "emitted": False, "cancelled": False}
 
                         @SHERPA_PROGRESS_CALLBACK
                         def _cb(samples_ptr: Any, n: int, _p: float, _arg: Any) -> int:
+                            nonlocal chunk_idx
                             if cb_state["native_ms"] is None:
                                 cb_state["native_ms"] = (time.perf_counter() - t_start) * 1000.0
-                            if ev.is_set():
+                            if _is_stopped():
                                 cb_state["cancelled"] = True
                                 return 0
                             if n > 0 and samples_ptr:
@@ -747,9 +814,10 @@ class SherpaOnnxTtsEngine:
                                     native_callback_ms=float(cb_state["native_ms"]),
                                     consumer_available_ms=0.0,
                                 )
-                                cb_state["emitted"] = True
-                                _put_item(chunk)
-                                return 0 if ev.is_set() else 1
+                                if _put_item(chunk):
+                                    chunk_idx += 1
+                                    cb_state["emitted"] = True
+                                return 0 if _is_stopped() else 1
                             return 1
 
                         gcfg = SherpaOnnxGenerationConfig()
@@ -765,15 +833,15 @@ class SherpaOnnxTtsEngine:
                                 _cb,
                                 None,
                             )
-                            if cb_state["cancelled"] or ev.is_set():
-                                return
+                            if cb_state["cancelled"] or _is_stopped():
+                                break
                             if not audio_ptr:
                                 raise ValidationError("sherpa-onnx native synthesis returned NULL.")
                             if not cb_state["emitted"]:
                                 n_samp = int(audio_ptr.contents.n)
                                 out_sr = int(audio_ptr.contents.sample_rate)
                                 pcm = encode_pcm16_bytes_in_memory(audio_ptr.contents.samples, n_samp, out_sr)
-                                _put_item(
+                                if _put_item(
                                     TtsAudioChunk(
                                         pcm16_bytes=pcm,
                                         sample_rate=out_sr,
@@ -783,13 +851,18 @@ class SherpaOnnxTtsEngine:
                                         native_callback_ms=(time.perf_counter() - t_start) * 1000.0,
                                         consumer_available_ms=0.0,
                                     )
-                                )
+                                ):
+                                    chunk_idx += 1
                         finally:
                             if audio_ptr:
                                 self._lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio_ptr)
-                    chunk_idx += 1
+                if cancel_event is not None and cancel_event.is_set() and not stream_stop.is_set():
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait,
+                        ValidationError("TTS synthesis cancelled during generation."),
+                    )
             except Exception as exc:
-                if not ev.is_set():
+                if not _is_stopped():
                     loop.call_soon_threadsafe(queue.put_nowait, exc)
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, None)
@@ -799,10 +872,14 @@ class SherpaOnnxTtsEngine:
             while True:
                 item = await queue.get()
                 if item is None:
+                    if cancel_event is not None and cancel_event.is_set() and not stream_stop.is_set():
+                        raise ValidationError("TTS synthesis cancelled during generation.")
                     break
                 slots.release()
                 if isinstance(item, Exception):
                     raise item
+                if cancel_event is not None and cancel_event.is_set() and not stream_stop.is_set():
+                    raise ValidationError("TTS synthesis cancelled during generation.")
                 yield TtsAudioChunk(
                     pcm16_bytes=item.pcm16_bytes,
                     sample_rate=item.sample_rate,
@@ -813,14 +890,19 @@ class SherpaOnnxTtsEngine:
                     consumer_available_ms=(time.perf_counter() - t_start) * 1000.0,
                 )
         except asyncio.CancelledError:
-            ev.set()
+            stream_stop.set()
             raise
         finally:
-            ev.set()
-            try:
-                await worker_fut
-            except Exception:
-                pass
+            stream_stop.set()
+            with self._state_lock:
+                self._active_stream_stops.discard(stream_stop)
+            while not worker_fut.done():
+                try:
+                    await asyncio.shield(worker_fut)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    break
 
     def __enter__(self) -> SherpaOnnxTtsEngine:
         return self

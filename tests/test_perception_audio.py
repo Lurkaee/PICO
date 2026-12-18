@@ -355,7 +355,12 @@ def test_sherpa_onnx_windows_real_integration() -> None:
     proto_dir = Path(os.environ.get("TEMP", "")) / "PICO-P11-3-sherpa-prototype"
     lib_dir = proto_dir / "runtime" / "sherpa-onnx-v2.0.4-win-x64-shared-MT-Release" / "lib"
     mdl_dir = proto_dir / "models" / "vits-piper-en_US-lessac-medium"
-    if not (lib_dir / "sherpa-onnx-c-api.dll").is_file() or not (mdl_dir / "en_US-lessac-medium.onnx").is_file():
+    if (
+        not (lib_dir / "sherpa-onnx-c-api.dll").is_file()
+        or not (mdl_dir / "en_US-lessac-medium.onnx").is_file()
+        or not (mdl_dir / "lexicon-en-us.txt").is_file()
+        or not (mdl_dir / "tokens.txt").is_file()
+    ):
         pytest.skip("Staged sherpa-onnx TEMP prototype assets not present on this host")
 
     # Repeated init/destroy and real neural TTS synthesis
@@ -424,9 +429,14 @@ async def test_sherpa_onnx_ljspeech_windows_streaming_integration() -> None:
 
     proto_dir = Path(os.environ.get("TEMP", "")) / "PICO-P11-3-sherpa-prototype"
     lib_dir = proto_dir / "runtime" / "sherpa-onnx-v2.0.4-win-x64-shared-MT-Release" / "lib"
-    lex = proto_dir / "models" / "vits-piper-en_US-lessac-medium" / "lexicon-en-us.txt"
+    lex = proto_dir / "shared-assets" / "lexicon-en-us.txt"
     ljs_dir = proto_dir / "alt-models" / "vits-icefall-en_US-ljspeech-medium"
-    if not (lib_dir / "sherpa-onnx-c-api.dll").is_file() or not (ljs_dir / "model.onnx").is_file() or not lex.is_file():
+    if (
+        not (lib_dir / "sherpa-onnx-c-api.dll").is_file()
+        or not (ljs_dir / "model.onnx").is_file()
+        or not (ljs_dir / "tokens.txt").is_file()
+        or not lex.is_file()
+    ):
         pytest.skip("Staged sherpa-onnx LJSpeech TEMP prototype assets not present on this host")
 
     with SherpaOnnxTtsEngine(
@@ -447,3 +457,182 @@ async def test_sherpa_onnx_ljspeech_windows_streaming_integration() -> None:
         assert len(chunks) >= 2
         assert sum(c.duration_seconds for c in chunks) > 5.0
         assert chunks[0].consumer_available_ms < 500.0
+
+
+@pytest.mark.anyio
+async def test_sherpa_streaming_multi_callback_single_clause_and_copy_lifetime(tmp_path: object) -> None:
+    import ctypes
+    from pathlib import Path
+
+    from pico.perception.audio.sherpa_tts import (
+        SherpaOnnxGeneratedAudio,
+        SherpaOnnxTtsEngine,
+    )
+
+    root = Path(str(tmp_path))
+    (root / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
+    for name in ("m.onnx", "lex.txt", "tok.txt"):
+        (root / name).write_bytes(b"x")
+
+    audio_buf = (ctypes.c_float * 4)(0.25, 0.25, 0.25, 0.25)
+    audio_struct = SherpaOnnxGeneratedAudio(samples=audio_buf, n=4, sample_rate=22050)
+    destroyed = {"audio": 0, "tts": 0}
+
+    class _Fn:
+        def __init__(self, fn: object) -> None:
+            self._fn = fn
+            self.argtypes: list[object] = []
+            self.restype: object = None
+
+        def __call__(self, *args: object) -> object:
+            return self._fn(*args)  # type: ignore[operator]
+
+    def _gen(_tts: object, _text: bytes, _gcfg: object, cb: object, _arg: object) -> object:
+        # Fire callback 3 times within a SINGLE clause and mutate native buffer after each return
+        for val in (0.1, 0.2, 0.3):
+            cb_buf = (ctypes.c_float * 3)(val, val, val)
+            assert cb(cb_buf, 3, 0.33, None) == 1  # type: ignore[operator]
+            for idx in range(3):
+                cb_buf[idx] = -0.99
+        return ctypes.pointer(audio_struct)
+
+    from types import SimpleNamespace
+
+    fake_lib = SimpleNamespace(
+        SherpaOnnxCreateOfflineTts=_Fn(lambda _cfg: 101),
+        SherpaOnnxDestroyOfflineTts=_Fn(lambda _ptr: destroyed.__setitem__("tts", destroyed["tts"] + 1)),
+        SherpaOnnxOfflineTtsSampleRate=_Fn(lambda _ptr: 22050),
+        SherpaOnnxOfflineTtsNumSpeakers=_Fn(lambda _ptr: 1),
+        SherpaOnnxOfflineTtsGenerateWithConfig=_Fn(_gen),
+        SherpaOnnxDestroyOfflineTtsGeneratedAudio=_Fn(
+            lambda _ptr: destroyed.__setitem__("audio", destroyed["audio"] + 1)
+        ),
+    )
+
+    engine = SherpaOnnxTtsEngine(
+        runtime_dir=root,
+        model_path=root / "m.onnx",
+        lexicon_path=root / "lex.txt",
+        tokens_path=root / "tok.txt",
+        cdll_loader=lambda _p: fake_lib,
+    )
+    try:
+        chunks = [ch async for ch in engine.synthesize_stream_async("Single clause.", max_clause_chars=90)]
+        assert [c.chunk_index for c in chunks] == [0, 1, 2]
+        assert sum(c.n_samples for c in chunks) == 9
+        # Verify samples were copied before native buffer mutation (-0.99 would yield negative int16)
+        import struct
+
+        for ch in chunks:
+            vals = struct.unpack(f"<{ch.n_samples}h", ch.pcm16_bytes)
+            assert all(v > 0 for v in vals)
+    finally:
+        engine.close()
+    assert destroyed == {"audio": 1, "tts": 1}
+
+
+@pytest.mark.anyio
+async def test_sherpa_streaming_cancellation_reusable_event_close_and_validation(tmp_path: object) -> None:
+    import asyncio
+    import threading
+
+    from pico.core.errors import ValidationError
+    from pico.perception.audio.adapter import SherpaOnnxTextToSpeechAdapter
+
+    engine, calls = _make_mock_sherpa_engine(tmp_path, n_samples=220)
+    adapter = SherpaOnnxTextToSpeechAdapter()
+    try:
+        # Invalid voice_id / speaker_id / speed / queue / clause / NUL checks
+        for bad_voice in ("abc", "-1", "²", True):
+            with pytest.raises(ValidationError):
+                await adapter._synthesize_with_engine(engine, "Hello.", voice_id=bad_voice)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError, match="out of range"):
+            engine.synthesize("Hello.", speaker_id=1)
+        with pytest.raises(ValidationError):
+            engine.synthesize("Hello.", speed=10**400)
+        with pytest.raises(ValidationError, match="NUL"):
+            engine.synthesize("Hello\x00world.")
+        with pytest.raises(ValidationError, match="max_clause_chars"):
+            async for _ in engine.synthesize_stream_async("Hello.", max_clause_chars=0):
+                pass
+        with pytest.raises(ValidationError, match="max_queue_size"):
+            async for _ in engine.synthesize_stream_async("Hello.", max_queue_size=True):  # type: ignore[arg-type]
+                pass
+
+        # Reusable caller cancel_event is NOT set on normal completion
+        reusable_ev = threading.Event()
+        first_run = [ch async for ch in engine.synthesize_stream_async("First.", cancel_event=reusable_ev)]
+        assert len(first_run) == 1
+        assert not reusable_ev.is_set()
+        second_run = [ch async for ch in engine.synthesize_stream_async("Second.", cancel_event=reusable_ev)]
+        assert len(second_run) == 1
+        assert not reusable_ev.is_set()
+
+        # Pre-set cancel_event rejects before synthesis
+        pre_ev = threading.Event()
+        pre_ev.set()
+        with pytest.raises(ValidationError, match="cancelled before execution"):
+            async for _ in engine.synthesize_stream_async("Hello.", cancel_event=pre_ev):
+                pass
+
+        # Mid-stream external cancellation reports cancellation rather than clean completion
+        mid_ev = threading.Event()
+        with pytest.raises(ValidationError, match="cancelled"):
+            async for _ch in engine.synthesize_stream_async(
+                "First clause here. Second clause here. Third clause here.",
+                max_clause_chars=20,
+                max_queue_size=1,
+                cancel_event=mid_ev,
+            ):
+                mid_ev.set()
+
+        # Closing engine while stream is open does not deadlock on the event loop
+        stream = engine.synthesize_stream_async(
+            "First clause here. Second clause here. Third clause here.",
+            max_clause_chars=20,
+            max_queue_size=1,
+        )
+        _ = await anext(stream)
+        await asyncio.wait_for(asyncio.to_thread(engine.close), timeout=2.0)
+        await stream.aclose()
+    finally:
+        engine.close()
+    assert calls["destroyed_tts"] == 1
+
+
+def test_sherpa_text_normalization_edge_cases() -> None:
+    from pico.core.errors import ValidationError
+    from pico.perception.audio.sherpa_tts import normalize_tts_text
+
+    # Impossible dates left unchanged
+    assert normalize_tts_text("Check 2026-02-31 and 2026-02-29 and 2026-04-31.") == (
+        "Check 2026-02-31 and 2026-02-29 and 2026-04-31."
+    )
+    assert "February twenty nine, two thousand twenty four" in normalize_tts_text("Leap 2024-02-29.")
+
+    # Valid & invalid 12h / 24h times
+    assert normalize_tts_text("9:05 AM and 12:00 pm") == "nine oh five A M and twelve o clock P M"
+    assert normalize_tts_text("00:05 and 23:59") == "zero oh five and twenty three fifty nine"
+    assert normalize_tts_text("13:30 PM and 0:15 AM and 24:00 and 12:60") == (
+        "13:30 PM and 0:15 AM and 24:00 and 12:60"
+    )
+
+    # Negative numbers, large numbers > 999,999,999, commas, decimals
+    assert normalize_tts_text("-42 and -3.14 and -1,234") == (
+        "minus forty two and minus three point one four and minus one thousand two hundred thirty four"
+    )
+    assert normalize_tts_text("1000000000") == "one zero zero zero zero zero zero zero zero zero"
+    assert normalize_tts_text("1,234,567 and 0.05") == (
+        "one million two hundred thirty four thousand five hundred sixty seven and zero point zero five"
+    )
+
+    # Acronyms (case-sensitive), hyphenated technical terms, Unicode punctuation
+    assert normalize_tts_text("API vs api vs Api, UTF-8, real-time\u2014\u2018ok\u2019") == (
+        "A P I vs api vs Api, UTF eight, real time, 'ok'"
+    )
+
+    # Reject NUL and invalid surrogates
+    with pytest.raises(ValidationError, match="NUL"):
+        normalize_tts_text("bad\x00text")
+    with pytest.raises(ValidationError, match="surrogates"):
+        normalize_tts_text("bad\ud800text")

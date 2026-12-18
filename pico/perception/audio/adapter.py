@@ -223,9 +223,17 @@ class SherpaOnnxTextToSpeechAdapter(BaseTextToSpeechAdapter):
         """Private/test-only seam to exercise a real or mocked SherpaOnnxTtsEngine off the event loop."""
         sid = 0
         if voice_id is not None:
-            if not str(voice_id).isdigit():
+            if isinstance(voice_id, bool):
                 raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.")
-            sid = int(voice_id)
+            raw_voice_id = str(voice_id).strip()
+            if not raw_voice_id.isascii() or not raw_voice_id.isdigit():
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.")
+            try:
+                sid = int(raw_voice_id)
+            except ValueError as exc:
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.") from exc
+            if sid < 0:
+                raise ValidationError(f"voice_id must be a non-negative integer speaker ID, got {voice_id!r}.")
         result = await engine.synthesize_async(
             text,
             speaker_id=sid,
