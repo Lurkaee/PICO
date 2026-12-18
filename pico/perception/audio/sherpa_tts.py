@@ -191,7 +191,7 @@ def normalize_tts_text(text: str) -> str:
 
     # Dates (YYYY-MM-DD) and times (HH:MM [AM|PM])
     cleaned = re.sub(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", _expand_date_match, cleaned)
-    cleaned = re.sub(r"\b(\d{1,2}):(\d{2})(?:\s*(AM|PM|am|pm))?\b", _expand_time_match, cleaned)
+    cleaned = re.sub(r"\b(\d{1,2}):(\d{2})(?i:\s*(AM|PM))?\b", _expand_time_match, cleaned)
 
     # Units like Hz / kHz
     cleaned = re.sub(r"\bHz\b", "hertz", cleaned)
@@ -203,7 +203,7 @@ def normalize_tts_text(text: str) -> str:
 
     # Numbers with optional sign, commas, and decimals (avoid mangling unexpanded dates/times)
     cleaned = re.sub(
-        r"(?<![\w.:-])(?:-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\w.:-])",
+        r"(?<![\w.:-])(?:-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\w:-]|\.\d)",
         _expand_number_match,
         cleaned,
     )
@@ -605,12 +605,18 @@ class SherpaOnnxTtsEngine:
             raise ValidationError("TTS input text must be a string.")
         if "\x00" in text:
             raise ValidationError("TTS input text contains NUL bytes.")
+        if len(text.strip()) > MAX_TTS_TEXT_CHARS:
+            raise ValidationError(f"TTS input text exceeds maximum length of {MAX_TTS_TEXT_CHARS} characters.")
         spoken_text = normalize_tts_text(text) if normalize else text.strip()
         if not spoken_text:
             raise ValidationError("TTS input text must be a non-empty string.")
-        if len(spoken_text) > MAX_TTS_TEXT_CHARS:
-            raise ValidationError(f"TTS input text exceeds maximum length of {MAX_TTS_TEXT_CHARS} characters.")
         return spoken_text
+
+    def _acquire_lock_cancellable(self, is_stopped: Callable[[], bool]) -> bool:
+        while not is_stopped():
+            if self._lock.acquire(timeout=0.05):
+                return True
+        return False
 
     def synthesize(
         self,
@@ -785,12 +791,19 @@ class SherpaOnnxTtsEngine:
 
         def _worker() -> None:
             chunk_idx = 0
+            stopped_by_close = False
             try:
                 for clause in clauses:
                     if _is_stopped():
                         break
                     clause_bytes = clause.encode("utf-8")
-                    with self._lock:
+                    if not self._acquire_lock_cancellable(_is_stopped):
+                        stopped_by_close = self._closing and not consumer_closed
+                        break
+                    try:
+                        if _is_stopped():
+                            stopped_by_close = self._closing and not consumer_closed
+                            break
                         if self._closing or not self._tts_ptr:
                             raise ValidationError("SherpaOnnxTtsEngine is closed.")
                         cb_state: dict[str, Any] = {"native_ms": None, "emitted": False, "cancelled": False}
@@ -834,6 +847,7 @@ class SherpaOnnxTtsEngine:
                                 None,
                             )
                             if cb_state["cancelled"] or _is_stopped():
+                                stopped_by_close = self._closing and not consumer_closed
                                 break
                             if not audio_ptr:
                                 raise ValidationError("sherpa-onnx native synthesis returned NULL.")
@@ -856,29 +870,40 @@ class SherpaOnnxTtsEngine:
                         finally:
                             if audio_ptr:
                                 self._lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio_ptr)
-                if cancel_event is not None and cancel_event.is_set() and not stream_stop.is_set():
+                    finally:
+                        self._lock.release()
+                if stopped_by_close or (self._closing and not consumer_closed and stream_stop.is_set()):
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait,
+                        ValidationError("SherpaOnnxTtsEngine was closed during streaming synthesis."),
+                    )
+                elif cancel_event is not None and cancel_event.is_set() and not consumer_closed:
                     loop.call_soon_threadsafe(
                         queue.put_nowait,
                         ValidationError("TTS synthesis cancelled during generation."),
                     )
             except Exception as exc:
-                if not _is_stopped():
+                if not consumer_closed:
                     loop.call_soon_threadsafe(queue.put_nowait, exc)
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, None)
 
+        consumer_closed = False
+        propagating_cancel = False
         worker_fut = asyncio.create_task(asyncio.to_thread(_worker))
         try:
             while True:
                 item = await queue.get()
                 if item is None:
-                    if cancel_event is not None and cancel_event.is_set() and not stream_stop.is_set():
+                    if self._closing and not consumer_closed and stream_stop.is_set():
+                        raise ValidationError("SherpaOnnxTtsEngine was closed during streaming synthesis.")
+                    if cancel_event is not None and cancel_event.is_set() and not consumer_closed:
                         raise ValidationError("TTS synthesis cancelled during generation.")
                     break
                 slots.release()
                 if isinstance(item, Exception):
                     raise item
-                if cancel_event is not None and cancel_event.is_set() and not stream_stop.is_set():
+                if cancel_event is not None and cancel_event.is_set() and not consumer_closed:
                     raise ValidationError("TTS synthesis cancelled during generation.")
                 yield TtsAudioChunk(
                     pcm16_bytes=item.pcm16_bytes,
@@ -890,19 +915,25 @@ class SherpaOnnxTtsEngine:
                     consumer_available_ms=(time.perf_counter() - t_start) * 1000.0,
                 )
         except asyncio.CancelledError:
+            propagating_cancel = True
+            consumer_closed = True
             stream_stop.set()
             raise
         finally:
+            consumer_closed = True
             stream_stop.set()
             with self._state_lock:
                 self._active_stream_stops.discard(stream_stop)
+            pending_cancel: asyncio.CancelledError | None = None
             while not worker_fut.done():
                 try:
                     await asyncio.shield(worker_fut)
-                except asyncio.CancelledError:
-                    pass
+                except asyncio.CancelledError as exc:
+                    pending_cancel = exc
                 except Exception:
                     break
+            if pending_cancel is not None and not propagating_cancel:
+                raise pending_cancel
 
     def __enter__(self) -> SherpaOnnxTtsEngine:
         return self

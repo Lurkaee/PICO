@@ -636,3 +636,167 @@ def test_sherpa_text_normalization_edge_cases() -> None:
         normalize_tts_text("bad\x00text")
     with pytest.raises(ValidationError, match="surrogates"):
         normalize_tts_text("bad\ud800text")
+
+    # Mixed-case invalid AM/PM hours remain unchanged
+    assert normalize_tts_text("13:30 Am and 13:30 Pm") == "13:30 Am and 13:30 Pm"
+
+    # Sentence-ending periods do not block number expansion
+    assert normalize_tts_text("Pay 42. Pay 3.14. Pay 1,234.") == (
+        "Pay forty two. Pay three point one four. Pay one thousand two hundred thirty four."
+    )
+
+
+@pytest.mark.anyio
+async def test_sherpa_streaming_asyncio_task_cancel_barriers_and_close_error(tmp_path: object) -> None:
+    import asyncio
+    import ctypes
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pico.core.errors import ValidationError
+    from pico.perception.audio.sherpa_tts import (
+        SherpaOnnxGeneratedAudio,
+        SherpaOnnxTtsEngine,
+    )
+
+    root = Path(str(tmp_path))
+    (root / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
+    for name in ("m.onnx", "lex.txt", "tok.txt"):
+        (root / name).write_bytes(b"x")
+
+    audio_buf = (ctypes.c_float * 4)(0.2, 0.2, 0.2, 0.2)
+    audio_struct = SherpaOnnxGeneratedAudio(samples=audio_buf, n=4, sample_rate=22050)
+    entered_gen = threading.Event()
+    second_clause_entered = threading.Event()
+    allow_finish = threading.Event()
+    state = {"calls": 0, "destroyed_audio": 0, "destroyed_tts": 0}
+
+    class _Fn:
+        def __init__(self, fn: object) -> None:
+            self._fn = fn
+            self.argtypes: list[object] = []
+            self.restype: object = None
+
+        def __call__(self, *args: object) -> object:
+            return self._fn(*args)  # type: ignore[operator]
+
+    def _gen(_tts: object, _text: bytes, _gcfg: object, cb: object, _arg: object) -> object:
+        state["calls"] += 1
+        call_no = state["calls"]
+        if call_no == 1:
+            entered_gen.set()
+            # Poll callback until caller cancels or allows finish
+            for _ in range(100):
+                if allow_finish.is_set():
+                    break
+                if cb(audio_buf, 4, 0.5, None) == 0:  # type: ignore[operator]
+                    break
+                threading.Event().wait(0.01)
+            return ctypes.pointer(audio_struct)
+        if call_no == 2:
+            # First chunk of second stream completes immediately, second clause blocks on barrier
+            cb(audio_buf, 4, 1.0, None)  # type: ignore[operator]
+            return ctypes.pointer(audio_struct)
+        second_clause_entered.set()
+        for _ in range(100):
+            if allow_finish.is_set():
+                break
+            if cb(audio_buf, 4, 0.5, None) == 0:  # type: ignore[operator]
+                break
+            threading.Event().wait(0.01)
+        return ctypes.pointer(audio_struct)
+
+    fake_lib = SimpleNamespace(
+        SherpaOnnxCreateOfflineTts=_Fn(lambda _cfg: 777),
+        SherpaOnnxDestroyOfflineTts=_Fn(lambda _ptr: state.__setitem__("destroyed_tts", state["destroyed_tts"] + 1)),
+        SherpaOnnxOfflineTtsSampleRate=_Fn(lambda _ptr: 22050),
+        SherpaOnnxOfflineTtsNumSpeakers=_Fn(lambda _ptr: 1),
+        SherpaOnnxOfflineTtsGenerateWithConfig=_Fn(_gen),
+        SherpaOnnxDestroyOfflineTtsGeneratedAudio=_Fn(
+            lambda _ptr: state.__setitem__("destroyed_audio", state["destroyed_audio"] + 1)
+        ),
+    )
+
+    engine = SherpaOnnxTtsEngine(
+        runtime_dir=root,
+        model_path=root / "m.onnx",
+        lexicon_path=root / "lex.txt",
+        tokens_path=root / "tok.txt",
+        cdll_loader=lambda _p: fake_lib,
+    )
+    try:
+        # 1. Input limit checks raw text, not expanded output ("API " * 700 is 2,799 raw -> 4,199 normalized)
+        assert len(engine._validate_synthesis_params("API " * 700, speaker_id=0, speed=1.0)) > 4096
+
+        # 2. Barrier-synchronized asyncio.Task.cancel() during active native generation
+        async def _consume_all() -> list[object]:
+            return [ch async for ch in engine.synthesize_stream_async("First clause.", max_clause_chars=90)]
+
+        task1 = asyncio.create_task(_consume_all())
+        await asyncio.to_thread(entered_gen.wait, 2.0)
+        assert entered_gen.is_set()
+        task1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task1, timeout=2.0)
+        assert state["destroyed_audio"] == 1
+        assert engine._lock.acquire(blocking=False)
+        engine._lock.release()
+
+        # 3. Barrier-synchronized asyncio.Task.cancel() after receiving first chunk
+        got_first = asyncio.Event()
+
+        async def _consume_after_first() -> None:
+            async for ch in engine.synthesize_stream_async(
+                "First clause here. Second clause here.", max_clause_chars=20, max_queue_size=1
+            ):
+                if ch.chunk_index == 0:
+                    got_first.set()
+
+        task2 = asyncio.create_task(_consume_after_first())
+        await asyncio.wait_for(got_first.wait(), timeout=2.0)
+        await asyncio.to_thread(second_clause_entered.wait, 2.0)
+        assert second_clause_entered.is_set()
+        task2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task2, timeout=2.0)
+        assert state["destroyed_audio"] == 3
+        assert engine._lock.acquire(blocking=False)
+        engine._lock.release()
+
+        # 4. Cancellable native-lock admission: cancelled waiter exits even while lock is held externally
+        engine._lock.acquire()
+        try:
+            cancel_ev = threading.Event()
+
+            async def _wait_on_lock() -> None:
+                async for _ in engine.synthesize_stream_async("Blocked.", cancel_event=cancel_ev):
+                    pass
+
+            task3 = asyncio.create_task(_wait_on_lock())
+            await asyncio.sleep(0.05)
+            cancel_ev.set()
+            with pytest.raises(ValidationError, match="cancelled"):
+                await asyncio.wait_for(task3, timeout=1.0)
+        finally:
+            engine._lock.release()
+
+        # 5. Closing engine during active stream raises ValidationError instead of StopAsyncIteration
+        state["calls"] = 1
+        allow_finish.clear()
+        second_clause_entered.clear()
+
+        async def _drain_until_closed() -> None:
+            async for ch in engine.synthesize_stream_async(
+                "First clause here. Second clause here.", max_clause_chars=20, max_queue_size=1
+            ):
+                if ch.chunk_index == 0:
+                    await asyncio.to_thread(second_clause_entered.wait, 2.0)
+                    await asyncio.to_thread(engine.close)
+
+        with pytest.raises(ValidationError, match="closed during streaming synthesis"):
+            await asyncio.wait_for(_drain_until_closed(), timeout=2.0)
+    finally:
+        allow_finish.set()
+        engine.close()
+    assert state["destroyed_tts"] == 1
