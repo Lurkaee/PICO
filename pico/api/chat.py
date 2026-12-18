@@ -34,7 +34,11 @@ from pico.scheduler import (
 )
 from pico.schemas.chat import ChatStreamRequest
 from pico.services.context_compiler import ContextCompiler
-from pico.services.routing_service import RoutingService, StepRoutingDecision
+from pico.services.routing_service import (
+    RoutingService,
+    StepRoutingDecision,
+    build_routing_metadata,
+)
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
 
@@ -125,6 +129,7 @@ async def chat_stream(
         requested_profile=payload.requested_profile,
     )
     route_repo = RoutingDecisionRepository(db)
+    route_metadata = build_routing_metadata(decision)
     route_repo.create(
         decision_id=decision.decision_id,
         conversation_id=payload.conversation_id,
@@ -138,6 +143,7 @@ async def chat_stream(
         decision_rule=decision.decision_rule,
         cloud_approved=decision.cloud_approved,
         outcome="pending",
+        metadata_json=route_metadata,
     )
 
     # Explicit options for generation
@@ -273,6 +279,7 @@ async def chat_stream(
                                 completion_tokens=event.completion_tokens,
                                 latency_ms=event.latency_ms,
                                 estimated_cost_cents=decision.estimated_cost_cents,
+                                metadata_json=route_metadata,
                             )
                     finally:
                         write_db.close()
@@ -312,6 +319,7 @@ async def chat_stream(
                         cloud_approved=decision.cloud_approved,
                         outcome="cancelled",
                         error_message="Client disconnected during streaming.",
+                        metadata_json=route_metadata,
                     )
             finally:
                 write_db.close()
@@ -344,6 +352,7 @@ async def chat_stream(
                         cloud_approved=decision.cloud_approved,
                         outcome="failed",
                         error_message=err_msg,
+                        metadata_json=route_metadata,
                     )
             finally:
                 write_db.close()

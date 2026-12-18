@@ -18,6 +18,17 @@ from pico.core.errors import ValidationError
 from pico.core.id_gen import generate_id
 
 
+# Explicit, source-controlled routing-policy version identifier.
+#
+# Version-bump semantics:
+# - MAJOR: Changes to classification/privacy invariants, rule precedence, or
+#   cloud-eligibility boundaries.
+# - MINOR: Additions or modifications to routing rules, task-category mappings,
+#   or fallback selection logic that can alter route choice for identical inputs.
+# - PATCH: Non-behavioral metadata schema changes or documentation updates.
+ROUTING_POLICY_VERSION = "routing-policy/1.0.0"
+
+
 class StepRoutingDecision(BaseModel):
     decision_id: str
     selected_profile: str
@@ -30,11 +41,37 @@ class StepRoutingDecision(BaseModel):
     cloud_approved: bool
     fallback_profiles: list[str] = Field(default_factory=list)
     estimated_cost_cents: float = 0.0
+    policy_version: str = ROUTING_POLICY_VERSION
+    requested_profile: str | None = None
+
+
+def build_routing_metadata(
+    decision: StepRoutingDecision,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build allowlisted structural routing metadata for persistence.
+
+    Never persists raw prompts, user content, credentials, or private context.
+    """
+    metadata: dict[str, Any] = {
+        "policy_version": decision.policy_version,
+        "requested_profile": decision.requested_profile,
+        "fallback_profiles": list(decision.fallback_profiles),
+    }
+    if extra:
+        for key, value in extra.items():
+            if key in ("reason", "fallback_profiles") and key not in metadata:
+                metadata[key] = value
+            elif key == "reason":
+                metadata[key] = value
+    return metadata
 
 
 class RoutingService:
     """Deterministic, policy-driven model router for PICO."""
 
+    POLICY_VERSION = ROUTING_POLICY_VERSION
     VALID_CLASSIFICATIONS = set(VALID_CLASSIFICATIONS)
     CLASSIFICATION_SEVERITY: dict[str, int] = dict(CLASSIFICATION_SEVERITY)
     REASONING_CATEGORIES = {"planning", "coding", "verification"}
@@ -118,6 +155,8 @@ class RoutingService:
                 cloud_approved=False,
                 fallback_profiles=[],
                 estimated_cost_cents=0.0,
+                policy_version=self.POLICY_VERSION,
+                requested_profile=requested_profile,
             )
 
         # Rule 2: Ineligible Private Data (INTERNAL / SENSITIVE) -> Local Pin
@@ -139,6 +178,8 @@ class RoutingService:
                 cloud_approved=False,
                 fallback_profiles=[],
                 estimated_cost_cents=0.0,
+                policy_version=self.POLICY_VERSION,
+                requested_profile=requested_profile,
             )
 
         # Rule 3: PUBLIC Data -> Evaluate Cloud Routing Eligibility
@@ -160,6 +201,8 @@ class RoutingService:
                 cloud_approved=True,
                 fallback_profiles=[local_profile],
                 estimated_cost_cents=0.05,
+                policy_version=self.POLICY_VERSION,
+                requested_profile=requested_profile,
             )
 
         # Rule 4: PUBLIC Data with Cloud Disabled or Routine Task -> Route to Local
@@ -186,4 +229,6 @@ class RoutingService:
             cloud_approved=False,
             fallback_profiles=[],
             estimated_cost_cents=0.0,
+            policy_version=self.POLICY_VERSION,
+            requested_profile=requested_profile,
         )
