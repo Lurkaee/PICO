@@ -1926,7 +1926,7 @@ async def test_blocked_output_and_tiny_fallback_respect_max_output_bytes(
 
 
 @pytest.mark.anyio
-async def test_verify_entity_mismatch_and_lone_surrogate_fan_mode() -> None:
+async def test_verify_entity_mismatch_and_lone_surrogate_fan_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Entity mismatch keeps diagnostic out of reported_fan_mode; lone surrogate returns ValidationError."""
     from pico.homeassistant.climate import validate_fan_mode_value
 
@@ -1942,6 +1942,21 @@ async def test_verify_entity_mismatch_and_lone_surrogate_fan_mode() -> None:
                 "attributes": {"fan_mode": "low", "fan_modes": ["low", "high"], "supported_features": 9},
             },
         )
+
+    # Use a deterministic fake clock so Windows CI scheduler jitter cannot overwrite
+    # 'entity_mismatch' with 'deadline_exceeded' during the 50 ms polling window.
+    loop = asyncio.get_running_loop()
+    now = 0.0
+
+    def _fake_time() -> float:
+        return now
+
+    async def _fake_sleep(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(loop, "time", _fake_time)
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_mismatch_handler)) as hc:
         svc = HomeAssistantClimateActuationService(readonly_client=HomeAssistantClient(http_client=hc), http_client=hc)
