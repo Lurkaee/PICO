@@ -872,7 +872,7 @@ class SherpaOnnxTtsEngine:
                                 self._lib.SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio_ptr)
                     finally:
                         self._lock.release()
-                if stopped_by_close or (self._closing and not consumer_closed and stream_stop.is_set()):
+                if stopped_by_close:
                     loop.call_soon_threadsafe(
                         queue.put_nowait,
                         ValidationError("SherpaOnnxTtsEngine was closed during streaming synthesis."),
@@ -895,8 +895,6 @@ class SherpaOnnxTtsEngine:
             while True:
                 item = await queue.get()
                 if item is None:
-                    if self._closing and not consumer_closed and stream_stop.is_set():
-                        raise ValidationError("SherpaOnnxTtsEngine was closed during streaming synthesis.")
                     if cancel_event is not None and cancel_event.is_set() and not consumer_closed:
                         raise ValidationError("TTS synthesis cancelled during generation.")
                     break
