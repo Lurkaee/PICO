@@ -895,3 +895,93 @@ def test_deadline_precision_sub_10ms_and_non_finite_rejection(
     effective = _compute_effective_timeout(cap, ctx)
     assert 0 < effective < 0.01
     assert math.isclose(effective, 0.004, rel_tol=1e-9)
+
+
+@pytest.mark.anyio
+async def test_adapter_lifecycle_pairing_all_exit_paths_and_fallback_correlation(
+    db_session: Session,
+) -> None:
+    """Findings C, M, O: every TOOL_CALL_START has a unique span_id and matching TOOL_CALL_END."""
+    from pico.observability.event_bus import EventBus, PicoEventType
+    from pico.observability.trace_collector import TraceCollector, TraceOutcome
+
+    bus = EventBus(record_history=True)
+    collector = TraceCollector()
+    collector.attach(bus)
+
+    # 1. Context with NO correlation_id, session_id, or task_id (Finding M)
+    ctx_no_corr = PicoAdapterContext(caller_permissions=frozenset({"tools:calculate"}))
+    executor = PicoOpenJarvisToolExecutor(
+        context=ctx_no_corr, db=db_session, capability_registry=registry, event_bus=bus
+    )
+    res_ok = await executor.aexecute(
+        ToolCall(id=None, name="pico_calculator", arguments=json.dumps({"expression": "9 + 1"}))
+    )
+    assert res_ok.success is True
+
+    # 2. Terminal idempotency replay with the SAME ToolCall.id (Findings C & O)
+    ctx_replay = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate"}),
+        session_id="sess-replay",
+        correlation_id="corr-replay",
+    )
+    exec_replay = PicoOpenJarvisToolExecutor(
+        context=ctx_replay, db=db_session, capability_registry=registry, event_bus=bus
+    )
+    res_first = await exec_replay.aexecute(
+        ToolCall(id="pair-call-1", name="pico_calculator", arguments=json.dumps({"expression": "9 + 1"}))
+    )
+    assert res_first.success is True
+    res_replay = await exec_replay.aexecute(
+        ToolCall(id="pair-call-1", name="pico_calculator", arguments=json.dumps({"expression": "9 + 1"}))
+    )
+    assert res_replay.success is True
+
+    # 3. Expired deadline exit path (Finding C)
+    ctx_expired = PicoAdapterContext(
+        caller_permissions=frozenset({"tools:calculate"}),
+        session_id="sess-expired",
+        correlation_id="corr-expired",
+        deadline_monotonic=time.monotonic() - 1.0,
+    )
+    exec_expired = PicoOpenJarvisToolExecutor(
+        context=ctx_expired, db=db_session, capability_registry=registry, event_bus=bus
+    )
+    res_exp = await exec_expired.aexecute(
+        ToolCall(id="pair-call-exp", name="pico_calculator", arguments=json.dumps({"expression": "1 + 1"}))
+    )
+    assert res_exp.success is False
+    assert "timed out" in res_exp.content.lower()
+
+    # 4. Authorization failure exit path (Finding C)
+    ctx_unauth = PicoAdapterContext(
+        caller_permissions=frozenset(),
+        correlation_id="corr-unauth",
+    )
+    exec_unauth = PicoOpenJarvisToolExecutor(
+        context=ctx_unauth, db=db_session, capability_registry=registry, event_bus=bus
+    )
+    res_unauth = await exec_unauth.aexecute(
+        ToolCall(id="pair-call-unauth", name="pico_calculator", arguments=json.dumps({"expression": "1 + 1"}))
+    )
+    assert res_unauth.success is False
+
+    bus.drain()
+
+    starts = [e for e in bus.history if e.event_type == PicoEventType.TOOL_CALL_START]
+    ends = [e for e in bus.history if e.event_type == PicoEventType.TOOL_CALL_END]
+    assert len(starts) == 5
+    assert len(ends) == 5
+    # Every invocation has a unique span_id (even replayed ToolCall.id)
+    assert len({s.span_id for s in starts}) == 5
+    assert {s.span_id for s in starts} == {e.span_id for e in ends}
+    # Every start/end pair shares the same correlation_id
+    end_by_span = {e.span_id: e for e in ends}
+    for s in starts:
+        assert s.correlation_id is not None
+        assert end_by_span[s.span_id].correlation_id == s.correlation_id
+
+    # All traces completed cleanly with zero open spans
+    assert collector.rejected_conflicts_count == 0
+    for tr in collector.list_traces():
+        assert tr.outcome != TraceOutcome.IN_PROGRESS

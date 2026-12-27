@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +26,7 @@ from pico.capabilities.registry import registry as default_registry
 from pico.core.errors import AuthorizationError, EntityNotFoundError, ValidationError
 from pico.integrations.openjarvis.types import BaseTool, ToolCall, ToolResult, ToolSpec
 from pico.models.tool_execution import ToolExecution
+from pico.observability.event_bus import EventBus, PicoEventType
 from pico.services.execution_engine import ToolExecutionEngine, compute_input_digest
 
 # Fixed server-controlled allowlist of safe read-only PICO capabilities.
@@ -309,6 +311,36 @@ def _verify_replay_binding(
         )
 
 
+def _emit_adapter_bus_event(
+    event_bus: EventBus | None,
+    event_type: PicoEventType,
+    *,
+    context: PicoAdapterContext,
+    span_id: str,
+    correlation_id: str | None = None,
+    capability_id: str | None = None,
+    execution_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    if event_bus is None:
+        return
+    try:
+        event_bus.enqueue(
+            event_type,
+            data_classification=context.context_classification,
+            correlation_id=correlation_id if correlation_id is not None else context.correlation_id,
+            session_id=context.session_id,
+            task_id=context.task_id,
+            execution_id=execution_id,
+            span_id=span_id,
+            capability_id=capability_id,
+            source="openjarvis_adapter",
+            metadata=metadata,
+        )
+    except Exception:
+        pass
+
+
 async def _execute_via_engine(
     *,
     tool_name: str,
@@ -317,131 +349,263 @@ async def _execute_via_engine(
     db: Session,
     context: PicoAdapterContext,
     capability_registry: CapabilityRegistry,
+    event_bus: EventBus | None = None,
 ) -> ToolResult:
     """Validate, submit, and execute an allowlisted tool call via ToolExecutionEngine."""
     t0 = time.perf_counter()
-    try:
-        capability_id, capability = _resolve_allowed_capability(
-            tool_name, capability_registry
-        )
-        sanitized_params = _sanitize_tool_params(raw_params, capability)
-        required_perm = capability.metadata.required_permission
-        if required_perm and required_perm not in context.caller_permissions:
-            raise AuthorizationError(
-                f"Unauthorized: Caller lacks required permission '{required_perm}' "
-                f"for capability '{capability_id}'."
-            )
-        prepared_input = capability.prepare_input(dict(sanitized_params), db=db)
-        capability.input_model.model_validate(prepared_input)
-        idempotency_key = _derive_idempotency_key(tool_call_id, context)
-    except (EntityNotFoundError, AuthorizationError, ValidationError) as exc:
-        return ToolResult(
-            tool_name=tool_name,
-            content=str(exc),
-            success=False,
-            latency_seconds=time.perf_counter() - t0,
-        )
-    except Exception as exc:
-        return ToolResult(
-            tool_name=tool_name,
-            content=f"Invalid input for capability '{capability_id}': {exc}",
-            success=False,
-            latency_seconds=time.perf_counter() - t0,
-        )
+    span_id = f"oj_{uuid.uuid4().hex[:12]}"
+    obs_correlation_id = context.correlation_id or f"oj_corr_{uuid.uuid4().hex[:12]}"
+    capability_id: str | None = None
+    end_emitted = False
 
-    engine = ToolExecutionEngine(db=db, capability_registry=capability_registry)
-
-    try:
-        execution = engine.submit(
+    def _emit_end(
+        *,
+        execution_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal end_emitted
+        if end_emitted:
+            return
+        end_emitted = True
+        _emit_adapter_bus_event(
+            event_bus,
+            PicoEventType.TOOL_CALL_END,
+            context=context,
+            span_id=span_id,
+            correlation_id=obs_correlation_id,
             capability_id=capability_id,
-            input_data=sanitized_params,
-            capability_version=capability.metadata.version,
-            task_id=context.task_id,
-            session_id=context.session_id,
-            idempotency_key=idempotency_key,
-            caller_permissions=set(context.caller_permissions),
-            context_classification=context.context_classification,
-            correlation_id=context.correlation_id,
+            execution_id=execution_id,
+            metadata=metadata,
+        )
+
+    _emit_adapter_bus_event(
+        event_bus,
+        PicoEventType.TOOL_CALL_START,
+        context=context,
+        span_id=span_id,
+        correlation_id=obs_correlation_id,
+        metadata={"tool_name": tool_name},
+    )
+    try:
+        try:
+            capability_id, capability = _resolve_allowed_capability(
+                tool_name, capability_registry
+            )
+            sanitized_params = _sanitize_tool_params(raw_params, capability)
+            required_perm = capability.metadata.required_permission
+            if required_perm and required_perm not in context.caller_permissions:
+                raise AuthorizationError(
+                    f"Unauthorized: Caller lacks required permission '{required_perm}' "
+                    f"for capability '{capability_id}'."
+                )
+            prepared_input = capability.prepare_input(dict(sanitized_params), db=db)
+            capability.input_model.model_validate(prepared_input)
+            idempotency_key = _derive_idempotency_key(tool_call_id, context)
+        except (EntityNotFoundError, AuthorizationError, ValidationError) as exc:
+            _emit_end(
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "error_type": type(exc).__name__,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                content=str(exc),
+                success=False,
+                latency_seconds=time.perf_counter() - t0,
+            )
+        except Exception as exc:
+            _emit_end(
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "error_type": type(exc).__name__,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                content=f"Invalid input for capability '{capability_id}': {exc}",
+                success=False,
+                latency_seconds=time.perf_counter() - t0,
+            )
+
+        engine = ToolExecutionEngine(
+            db=db, capability_registry=capability_registry, event_bus=event_bus
+        )
+
+        try:
+            execution = engine.submit(
+                capability_id=capability_id,
+                input_data=sanitized_params,
+                capability_version=capability.metadata.version,
+                task_id=context.task_id,
+                session_id=context.session_id,
+                idempotency_key=idempotency_key,
+                caller_permissions=set(context.caller_permissions),
+                context_classification=context.context_classification,
+                correlation_id=obs_correlation_id,
+                metadata={
+                    "adapter": "oj-pico-01",
+                    "openjarvis_tool_name": tool_name,
+                    "openjarvis_tool_call_id": tool_call_id,
+                },
+            )
+            _verify_replay_binding(
+                capability=capability,
+                prepared_input=prepared_input,
+                execution=execution,
+                context=context,
+            )
+        except (AuthorizationError, ValidationError, EntityNotFoundError) as exc:
+            _emit_end(
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "error_type": type(exc).__name__,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                content=str(exc),
+                success=False,
+                latency_seconds=time.perf_counter() - t0,
+            )
+
+        if execution.status in ("succeeded", "failed", "timed_out", "verification_failed", "cancelled"):
+            tool_result = _execution_to_tool_result(
+                tool_name, execution, latency_seconds=time.perf_counter() - t0
+            )
+            replay_exec_id = execution.id if context.correlation_id is not None else None
+            _emit_end(
+                execution_id=replay_exec_id,
+                metadata={
+                    "tool_name": tool_name,
+                    "success": tool_result.success,
+                    "status": execution.status,
+                    "verification_status": execution.verification_status,
+                    "duration_ms": round(tool_result.latency_seconds * 1000.0, 3),
+                },
+            )
+            return tool_result
+
+        if execution.status == "awaiting_approval":
+            _emit_end(
+                execution_id=execution.id,
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "status": execution.status,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                content=f"Execution '{execution.id}' requires approval and cannot auto-execute.",
+                success=False,
+                latency_seconds=time.perf_counter() - t0,
+                metadata={"pico_execution_id": execution.id, "pico_status": execution.status},
+            )
+
+        try:
+            effective_timeout = _compute_effective_timeout(capability, context)
+            terminal = await asyncio.wait_for(
+                engine.execute(
+                    execution.id,
+                    caller_permissions=set(context.caller_permissions),
+                    correlation_id=obs_correlation_id,
+                ),
+                timeout=effective_timeout,
+            )
+        except asyncio.TimeoutError:
+            _cancel_non_terminal_execution(
+                engine,
+                execution.id,
+                reason=f"OpenJarvis adapter timed out waiting for '{capability_id}'.",
+                correlation_id=obs_correlation_id,
+                terminal_status="timed_out",
+            )
+            _emit_end(
+                execution_id=execution.id,
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "status": "timed_out",
+                    "error_type": "TimeoutError",
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                content=f"Tool '{tool_name}' timed out before completing PICO execution.",
+                success=False,
+                latency_seconds=time.perf_counter() - t0,
+                metadata={"pico_execution_id": execution.id, "pico_status": "timed_out"},
+            )
+        except asyncio.CancelledError:
+            _cancel_non_terminal_execution(
+                engine,
+                execution.id,
+                reason=f"OpenJarvis adapter execution cancelled for '{capability_id}'.",
+                correlation_id=obs_correlation_id,
+                terminal_status="cancelled",
+            )
+            _emit_end(
+                execution_id=execution.id,
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "status": "cancelled",
+                    "error_type": "CancelledError",
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            raise
+        except (AuthorizationError, ValidationError, EntityNotFoundError) as exc:
+            _emit_end(
+                execution_id=execution.id,
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "error_type": type(exc).__name__,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                content=str(exc),
+                success=False,
+                latency_seconds=time.perf_counter() - t0,
+                metadata={"pico_execution_id": execution.id},
+            )
+
+        tool_result = _execution_to_tool_result(
+            tool_name, terminal, latency_seconds=time.perf_counter() - t0
+        )
+        _emit_end(
+            execution_id=terminal.id,
             metadata={
-                "adapter": "oj-pico-01",
-                "openjarvis_tool_name": tool_name,
-                "openjarvis_tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "success": tool_result.success,
+                "status": terminal.status,
+                "verification_status": terminal.verification_status,
+                "duration_ms": round(tool_result.latency_seconds * 1000.0, 3),
             },
         )
-        _verify_replay_binding(
-            capability=capability,
-            prepared_input=prepared_input,
-            execution=execution,
-            context=context,
-        )
-    except (AuthorizationError, ValidationError, EntityNotFoundError) as exc:
-        return ToolResult(
-            tool_name=tool_name,
-            content=str(exc),
-            success=False,
-            latency_seconds=time.perf_counter() - t0,
-        )
-
-    if execution.status in ("succeeded", "failed", "timed_out", "verification_failed", "cancelled"):
-        return _execution_to_tool_result(
-            tool_name, execution, latency_seconds=time.perf_counter() - t0
-        )
-
-    if execution.status == "awaiting_approval":
-        return ToolResult(
-            tool_name=tool_name,
-            content=f"Execution '{execution.id}' requires approval and cannot auto-execute.",
-            success=False,
-            latency_seconds=time.perf_counter() - t0,
-            metadata={"pico_execution_id": execution.id, "pico_status": execution.status},
-        )
-
-    try:
-        effective_timeout = _compute_effective_timeout(capability, context)
-        terminal = await asyncio.wait_for(
-            engine.execute(
-                execution.id,
-                caller_permissions=set(context.caller_permissions),
-                correlation_id=context.correlation_id,
-            ),
-            timeout=effective_timeout,
-        )
-    except asyncio.TimeoutError:
-        _cancel_non_terminal_execution(
-            engine,
-            execution.id,
-            reason=f"OpenJarvis adapter timed out waiting for '{capability_id}'.",
-            correlation_id=context.correlation_id,
-            terminal_status="timed_out",
-        )
-        return ToolResult(
-            tool_name=tool_name,
-            content=f"Tool '{tool_name}' timed out before completing PICO execution.",
-            success=False,
-            latency_seconds=time.perf_counter() - t0,
-            metadata={"pico_execution_id": execution.id, "pico_status": "timed_out"},
-        )
-    except asyncio.CancelledError:
-        _cancel_non_terminal_execution(
-            engine,
-            execution.id,
-            reason=f"OpenJarvis adapter execution cancelled for '{capability_id}'.",
-            correlation_id=context.correlation_id,
-            terminal_status="cancelled",
-        )
-        raise
-    except (AuthorizationError, ValidationError, EntityNotFoundError) as exc:
-        return ToolResult(
-            tool_name=tool_name,
-            content=str(exc),
-            success=False,
-            latency_seconds=time.perf_counter() - t0,
-            metadata={"pico_execution_id": execution.id},
-        )
-
-    return _execution_to_tool_result(
-        tool_name, terminal, latency_seconds=time.perf_counter() - t0
-    )
+        return tool_result
+    finally:
+        if not end_emitted:
+            _emit_end(
+                metadata={
+                    "tool_name": tool_name,
+                    "success": False,
+                    "error_type": "UnexpectedError",
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                },
+            )
 
 
 def _assert_no_running_loop(caller: str) -> None:
@@ -483,6 +647,7 @@ class PicoCapabilityTool(BaseTool):
         db: Session | None = None,
         session_factory: Callable[[], Session] | None = None,
         capability_registry: CapabilityRegistry | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         if db is None and session_factory is None:
             raise ValidationError("Either db or session_factory must be provided.")
@@ -495,6 +660,7 @@ class PicoCapabilityTool(BaseTool):
         self._context = context
         self._db = db
         self._session_factory = session_factory
+        self._event_bus = event_bus
 
     @property
     def context(self) -> PicoAdapterContext:
@@ -531,6 +697,7 @@ class PicoCapabilityTool(BaseTool):
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
         assert self._db is not None
         return await _execute_via_engine(
@@ -540,6 +707,7 @@ class PicoCapabilityTool(BaseTool):
             db=self._db,
             context=self._context,
             capability_registry=self._registry,
+            event_bus=self._event_bus,
         )
 
     def execute(self, **params: Any) -> ToolResult:
@@ -558,6 +726,7 @@ class PicoCapabilityTool(BaseTool):
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
 
         return asyncio.run(_run_with_owned_session())
@@ -574,6 +743,7 @@ class PicoOpenJarvisToolExecutor:
         session_factory: Callable[[], Session] | None = None,
         capability_registry: CapabilityRegistry | None = None,
         allowed_tools: Iterable[str] | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         if db is None and session_factory is None:
             raise ValidationError("Either db or session_factory must be provided.")
@@ -581,6 +751,7 @@ class PicoOpenJarvisToolExecutor:
         self._context = context
         self._db = db
         self._session_factory = session_factory
+        self._event_bus = event_bus
         self._bound_agent: Any = None
 
         selected_names = (
@@ -596,6 +767,7 @@ class PicoOpenJarvisToolExecutor:
                 db=db,
                 session_factory=session_factory,
                 capability_registry=self._registry,
+                event_bus=event_bus,
             )
 
     @property
@@ -664,6 +836,7 @@ class PicoOpenJarvisToolExecutor:
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
         assert self._db is not None
         return await _execute_via_engine(
@@ -673,6 +846,7 @@ class PicoOpenJarvisToolExecutor:
             db=self._db,
             context=self._context,
             capability_registry=self._registry,
+            event_bus=self._event_bus,
         )
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
@@ -695,6 +869,7 @@ class PicoOpenJarvisToolExecutor:
                     db=db,
                     context=self._context,
                     capability_registry=self._registry,
+                    event_bus=self._event_bus,
                 )
 
         return asyncio.run(_run_with_owned_session())
