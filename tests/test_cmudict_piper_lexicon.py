@@ -15,6 +15,15 @@ from tools.voice.build_cmudict_piper_lexicon import (
 def test_arpabet_to_ipa_converts_vowels_consonants_and_stress() -> None:
     assert arpabet_to_ipa(["T", "AE1", "S", "K"]) == ["t", "ˈ", "æ", "s", "k"]
     assert arpabet_to_ipa(["AH0", "ER0"]) == ["ə", "ɚ"]
+    # Stressed ER1/ER2 preserve General American rhoticity via 'ɜːɹ' because 'ɝ' is absent from Piper tokens.txt
+    assert arpabet_to_ipa(["S", "ER1", "V", "AH0", "S"]) == ["s", "ˈ", "ɜ", "ː", "ɹ", "v", "ə", "s"]
+    assert arpabet_to_ipa(["W", "ER2", "K"]) == ["w", "ˌ", "ɜ", "ː", "ɹ", "k"]
+    # Diphthongs and affricates (split because combined 'tʃ'/'dʒ' are absent from tokens.txt)
+    assert arpabet_to_ipa(["CH", "AY1", "JH", "OW1"]) == ["t", "ʃ", "ˈ", "a", "ɪ", "d", "ʒ", "ˈ", "o", "ʊ"]
+    assert arpabet_to_ipa(["AW1", "EY1", "OY1"]) == ["ˈ", "a", "ʊ", "ˈ", "e", "ɪ", "ˈ", "ɔ", "ɪ"]
+    # PICO-authored MIT supplemental entries match General American IPA
+    assert PICO_SUPPLEMENT["pico"] == ["p", "ˈ", "i", "ː", "k", "o", "ʊ"]
+    assert PICO_SUPPLEMENT["async"] == ["e", "ɪ", "s", "ˈ", "ɪ", "ŋ", "k"]
     assert arpabet_to_ipa(["BAD!"]) is None
 
 

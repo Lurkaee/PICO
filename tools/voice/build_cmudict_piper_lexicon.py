@@ -17,7 +17,7 @@ from pathlib import Path
 CMUDICT_COMMIT = "74790861f652b15e4ac49015a90074ad62a27690"
 CMUDICT_DICT_SHA256 = "81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22"
 CMUDICT_LICENSE_SHA256 = "bd4ce8e44170a5f9f481310ca85c51de3c4f851a65e679b40e603b143bd3542a"
-EXPECTED_OUTPUT_SHA256 = "d71359e572f8166608351677bcc6d02d66f61a7bbeecf52c60799d4df58066af"
+EXPECTED_OUTPUT_SHA256 = "1bdc335656c6d95200ceee252c1ccc1cf2b9c824bf0892896724e6ca1a0ac42c"
 EXPECTED_ENTRY_COUNT = 126053
 
 # Pure ARPAbet -> IPA linguistic correspondence (zero eSpeak/GPL source data).
@@ -99,6 +99,12 @@ def arpabet_to_ipa(phones: list[str]) -> list[str] | None:
                 out.append("ə")
             elif base == "ER" and stress == "0":
                 out.append("ɚ")
+            elif base == "ER":
+                # Piper's tokens.txt omits 'ɝ'; append 'ɹ' to preserve General American rhoticity.
+                marker = _STRESS.get(stress)
+                if marker:
+                    out.append(marker)
+                out.extend(["ɜ", "ː", "ɹ"])
             else:
                 marker = _STRESS.get(stress)
                 if marker:

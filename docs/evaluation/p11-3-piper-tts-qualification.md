@@ -16,7 +16,7 @@
 | Upstream `en_US-ljspeech-medium.onnx` (`rhasspy/piper-voices@v1.0.0`) | TEMP-only | 63,531,379 | `6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22` | Public Domain (Bryce Beattie) |
 | Sherpa-compatible `en_US-ljspeech-medium.onnx` (+128 B metadata) | TEMP-only | 63,531,507 | `8ceba58a4b540d4e7e7e24ad079cf0d92762a4fd334e059f12940787c6c37b3d` | Public Domain (bytes `[0:63531379]` identical) |
 | `tokens.txt` | TEMP-only | 940 | `ef3a7e4a8d1af0c9d4dc45aaae1a6242ebe24a7ed6f3d025a49eb29682784c6d` | Phone-set map |
-| `lexicon-en-us-cmudict-clean-pipe.txt` (126,053 entries, `word \|\| phones`) | TEMP-only (reproducible) | 4,235,507 | `d71359e572f8166608351677bcc6d02d66f61a7bbeecf52c60799d4df58066af` | BSD-2-Clause (`cmudict@74790861...`) + MIT (2 words) |
+| `lexicon-en-us-cmudict-clean-pipe.txt` (126,053 entries, `word \|\| phones`, rhotic `ER1`/`ER2`→`ɜːɹ`) | TEMP-only (reproducible) | 4,250,051 | `1bdc335656c6d95200ceee252c1ccc1cf2b9c824bf0892896724e6ca1a0ac42c` | BSD-2-Clause (`cmudict@74790861...`) + MIT (2 words) |
 | Whisper STT baseline (5 DLLs + `ggml-base.en-q8_0.bin`) | Local `%LOCALAPPDATA%\PICO\` | 84,845,619 | (canonical baseline) | MIT |
 
 **Excluded assets**:
@@ -55,6 +55,6 @@ Measured on `Windows-11-10.0.26300-SP0`, commit `5fbc431bac4ac476b4f1ab00d50a415
 | `GATE-VOICE-05` | **FAIL** (historical preserved) | 2026-11-18 min avail RAM `863.1 MB <= 1536 MiB`; concurrent rerun blocked on headroom + Ollama auth |
 | `GATE-VOICE-06` | **BLOCKED** | Non-elevated shell; requires Admin ETW file audit + owner auth |
 | `GATE-VOICE-07` | **BLOCKED** | Non-elevated shell; requires Admin ETW DNS/TCPIP audit + owner auth |
-| `GATE-VOICE-08` | **NOT PASSED** | Preliminary unbundled subtotal `176,382,661` B (`91,537,042` B TTS + `84,845,619` B STT); current CI NSIS artifact (`20,096,698` B) excludes both payloads. Real local NSIS build awaits owner auth |
+| `GATE-VOICE-08` | **NOT PASSED** | Preliminary unbundled subtotal `176,397,205` B (`91,551,586` B TTS + `84,845,619` B STT); current CI NSIS artifact (`20,096,698` B) excludes both payloads. Real local NSIS build awaits owner auth |
 | `GATE-VOICE-09` | **PASS (Prototype)** | Fail-closed safety & barrier-synchronized cancellation verified in tests |
 | `GATE-VOICE-10` | **NOT PASSED** | Clean GPL-free chain documented (`Apache-2.0` + `MIT` + `Public Domain` + `BSD-2-Clause`); awaiting owner/legal review and sign-off |
