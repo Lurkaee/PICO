@@ -25,7 +25,19 @@
 - `sherpa-onnx` `lexicon-en-us.txt` (contains GPL-3.0 `espeak-ng` `dictsource/en_list` entries).
 - `espeak-ng-data/`, `en_US-ljspeech-medium.onnx.json`, and `piper-phonemize`/Piper GPL runtime (not required at runtime).
 
-## 2. Clean-Lexicon Benchmark Evidence (Non-Qualification)
+## 2. Clean-Lexicon Benchmark Evidence (Historical v1 Lexicon, Non-Qualification)
+
+> **v1 / v2 Distinction**: The table below was measured with the **superseded non-rhotic v1 lexicon** (`d71359e572f8166608351677bcc6d02d66f61a7bbeecf52c60799d4df58066af`, `4,235,507` B) before the `ER1`/`ER2` → `ɜːɹ` rhoticity fix (`4,840` primary words updated). It is **not** a v2 (`1bdc335656c6d95200ceee252c1ccc1cf2b9c824bf0892896724e6ca1a0ac42c`, `4,250,051` B) qualification result.
+
+Exact non-skipped v2 CLI reproduction command:
+
+```powershell
+python tools/voice/build_cmudict_piper_lexicon.py `
+  --cmudict "$env:TEMP\PICO-P11-3-sherpa-prototype\clean-lexicon\cmudict.dict" `
+  --cmudict-license "$env:TEMP\PICO-P11-3-sherpa-prototype\clean-lexicon\CMUDICT_LICENSE.txt" `
+  --tokens "$env:TEMP\PICO-P11-3-sherpa-prototype\piper-ljspeech-v1\vits-piper-en_US-ljspeech-medium\tokens.txt" `
+  --output "$env:TEMP\PICO-P11-3-sherpa-prototype\clean-lexicon\repro-v2.txt"
+```
 
 Measured on `Windows-11-10.0.26300-SP0`, commit `5fbc431bac4ac476b4f1ab00d50a415a69fe0a0e`, `num_threads=4`, `max_clause_chars=90`, `max_queue_size=4`, **without** resident Ollama `qwen3.5:2b`, under host memory pressure (`1021.19 MiB` free RAM at run time). Cold init (separate): `1827.31 ms`.
 

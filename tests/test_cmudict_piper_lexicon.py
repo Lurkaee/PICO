@@ -49,3 +49,37 @@ def test_build_lexicon_entries_uses_pipe_format_and_flags_bad_tokens(tmp_path: P
 
     _, bad_missing = build_lexicon_entries(cmudict, {"t"})
     assert "ˈ" in bad_missing
+
+
+def test_full_cmudict_corpus_reproduces_pinned_v2_hash(tmp_path: Path) -> None:
+    """Conditional full-corpus check locking the pinned v2 rhotic lexicon hash when staged in TEMP."""
+    import os
+
+    import pytest
+
+    from tools.voice.build_cmudict_piper_lexicon import (
+        CMUDICT_DICT_SHA256,
+        CMUDICT_LICENSE_SHA256,
+        EXPECTED_ENTRY_COUNT,
+        EXPECTED_OUTPUT_SHA256,
+        sha256_file,
+    )
+
+    proto = Path(os.environ.get("TEMP", "")) / "PICO-P11-3-sherpa-prototype"
+    cmudict = proto / "clean-lexicon" / "cmudict.dict"
+    lic = proto / "clean-lexicon" / "CMUDICT_LICENSE.txt"
+    tokens = proto / "piper-ljspeech-v1" / "vits-piper-en_US-ljspeech-medium" / "tokens.txt"
+    if not (cmudict.is_file() and lic.is_file() and tokens.is_file()):
+        pytest.skip("Staged CMUdict/Piper TEMP assets not present on this host")
+
+    assert sha256_file(cmudict) == CMUDICT_DICT_SHA256
+    assert sha256_file(lic) == CMUDICT_LICENSE_SHA256
+    allowed = {
+        line.split()[0] for line in tokens.read_text(encoding="utf-8").splitlines() if line.strip() and line.split()
+    }
+    entries, bad_tokens = build_lexicon_entries(cmudict, allowed)
+    assert bad_tokens == []
+    assert len(entries) == EXPECTED_ENTRY_COUNT
+    out = tmp_path / "lexicon-v2.txt"
+    assert write_pipe_lexicon(entries, out) == EXPECTED_OUTPUT_SHA256
+    assert out.stat().st_size == 4250051
