@@ -859,12 +859,16 @@ async def test_sherpa_stream_close_after_generation_completes_normally(tmp_path:
     orig_call_soon = loop.call_soon_threadsafe
 
     def _intercept_call_soon(callback: object, *args: object, **kwargs: object) -> object:
+        is_sentinel = False
         if getattr(callback, "__name__", "") == "put_nowait" and len(args) == 1:
             if isinstance(args[0], Exception):
                 scheduled_exceptions.append(args[0])
             elif args[0] is None:
-                sentinel_scheduled.set()
-        return orig_call_soon(callback, *args, **kwargs)  # type: ignore[arg-type]
+                is_sentinel = True
+        handle = orig_call_soon(callback, *args, **kwargs)  # type: ignore[arg-type]
+        if is_sentinel:
+            sentinel_scheduled.set()
+        return handle
 
     loop.call_soon_threadsafe = _intercept_call_soon  # type: ignore[method-assign]
     try:
