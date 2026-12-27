@@ -700,30 +700,41 @@ class SherpaOnnxTtsEngine:
         cancel_event: threading.Event | None = None,
         normalize: bool = True,
     ) -> TtsSynthesisResult:
-        """Run native synthesis on a worker thread and wait cleanly on cancellation."""
-        ev = cancel_event or threading.Event()
+        """Run native synthesis on a worker thread without mutating caller's cancel_event."""
+        local_stop = threading.Event()
+
+        class _CombinedStopSignal:
+            def is_set(self) -> bool:
+                return local_stop.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+            def set(self) -> None:
+                local_stop.set()
+
+        op_stop: Any = _CombinedStopSignal()
         task = asyncio.create_task(
             asyncio.to_thread(
                 self.synthesize,
                 text,
                 speaker_id=speaker_id,
                 speed=speed,
-                cancel_event=ev,
+                cancel_event=op_stop,
                 normalize=normalize,
             )
         )
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            ev.set()
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    break
-            raise
+        done = asyncio.Event()
+        task.add_done_callback(lambda _t: done.set())
+        cancelled = False
+        while not task.done():
+            try:
+                await done.wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                local_stop.set()
+        if cancelled:
+            if not task.cancelled():
+                _ = task.exception()
+            raise asyncio.CancelledError()
+        return task.result()
 
     def close(self) -> None:
         """Signal any active streams to stop, then release native and DLL handles."""
