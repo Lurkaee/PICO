@@ -804,7 +804,7 @@ async def test_sherpa_streaming_asyncio_task_cancel_barriers_and_close_error(tmp
 
 @pytest.mark.anyio
 async def test_sherpa_stream_close_after_generation_completes_normally(tmp_path: object) -> None:
-    """Closing engine after worker finishes and queues sentinel preserves normal exhaustion."""
+    """Closing engine after worker cleans up, releases lock, and schedules sentinel preserves normal exhaustion."""
     import asyncio
     import ctypes
     import threading
@@ -820,8 +820,9 @@ async def test_sherpa_stream_close_after_generation_completes_normally(tmp_path:
 
     audio_buf = (ctypes.c_float * 4)(0.1, 0.2, 0.1, 0.2)
     audio_struct = SherpaOnnxGeneratedAudio(samples=audio_buf, n=4, sample_rate=22050)
-    gen_completed = threading.Event()
+    sentinel_scheduled = threading.Event()
     destroyed = {"audio": 0, "tts": 0}
+    scheduled_exceptions: list[object] = []
 
     class _Fn:
         def __init__(self, fn: object) -> None:
@@ -834,7 +835,6 @@ async def test_sherpa_stream_close_after_generation_completes_normally(tmp_path:
 
     def _gen(_tts: object, _text: bytes, _gcfg: object, cb: object, _arg: object) -> object:
         cb(audio_buf, 4, 1.0, None)  # type: ignore[operator]
-        gen_completed.set()
         return ctypes.pointer(audio_struct)
 
     fake_lib = SimpleNamespace(
@@ -855,19 +855,126 @@ async def test_sherpa_stream_close_after_generation_completes_normally(tmp_path:
         tokens_path=root / "tok.txt",
         cdll_loader=lambda _p: fake_lib,
     )
+    loop = asyncio.get_running_loop()
+    orig_call_soon = loop.call_soon_threadsafe
+
+    def _intercept_call_soon(callback: object, *args: object, **kwargs: object) -> object:
+        if getattr(callback, "__name__", "") == "put_nowait" and len(args) == 1:
+            if isinstance(args[0], Exception):
+                scheduled_exceptions.append(args[0])
+            elif args[0] is None:
+                sentinel_scheduled.set()
+        return orig_call_soon(callback, *args, **kwargs)  # type: ignore[arg-type]
+
+    loop.call_soon_threadsafe = _intercept_call_soon  # type: ignore[method-assign]
     try:
         stream = engine.synthesize_stream_async("Single clause.", max_clause_chars=90, max_queue_size=4)
         first = await anext(stream)
         assert first.chunk_index == 0
-        # Wait on deterministic barrier until native worker finishes and releases lock
-        await asyncio.to_thread(gen_completed.wait, 2.0)
-        assert gen_completed.is_set()
+        # Barrier proves worker destroyed audio, released lock, decided normal completion, and scheduled None sentinel
+        await asyncio.to_thread(sentinel_scheduled.wait, 2.0)
+        assert sentinel_scheduled.is_set()
+        assert destroyed["audio"] == 1
+        assert scheduled_exceptions == []
+        assert engine._lock.acquire(blocking=False)
+        engine._lock.release()
         # Close engine BEFORE consumer finishes iterating past chunk 0 (stream still registered)
         await asyncio.wait_for(asyncio.to_thread(engine.close), timeout=2.0)
         # Consumer must see normal exhaustion (StopAsyncIteration), NOT ValidationError
         with pytest.raises(StopAsyncIteration):
             await anext(stream)
     finally:
+        loop.call_soon_threadsafe = orig_call_soon  # type: ignore[method-assign]
+        engine.close()
+    assert destroyed == {"audio": 1, "tts": 1}
+
+
+@pytest.mark.anyio
+async def test_sherpa_synthesize_async_concurrent_shared_event_group_cancel(tmp_path: object) -> None:
+    """Explicit shared cancel_event.set() cancels both concurrent synthesize_async operations cleanly."""
+    import asyncio
+    import ctypes
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pico.core.errors import ValidationError
+    from pico.perception.audio.sherpa_tts import SherpaOnnxGeneratedAudio, SherpaOnnxTtsEngine
+
+    root = Path(str(tmp_path))
+    (root / "sherpa-onnx-c-api.dll").write_bytes(b"dll")
+    for name in ("m.onnx", "lex.txt", "tok.txt"):
+        (root / name).write_bytes(b"x")
+
+    audio_buf = (ctypes.c_float * 4)(0.1, 0.2, 0.1, 0.2)
+    audio_struct = SherpaOnnxGeneratedAudio(samples=audio_buf, n=4, sample_rate=22050)
+    op1_in_native = threading.Event()
+    op2_entered = threading.Event()
+    destroyed = {"audio": 0, "tts": 0}
+
+    class _Fn:
+        def __init__(self, fn: object) -> None:
+            self._fn = fn
+            self.argtypes: list[object] = []
+            self.restype: object = None
+
+        def __call__(self, *args: object) -> object:
+            return self._fn(*args)  # type: ignore[operator]
+
+    def _gen(_tts: object, _text: bytes, _gcfg: object, cb: object, _arg: object) -> object:
+        op1_in_native.set()
+        for _ in range(100):
+            if cb(audio_buf, 4, 0.5, None) == 0:  # type: ignore[operator]
+                break
+            threading.Event().wait(0.01)
+        return ctypes.pointer(audio_struct)
+
+    fake_lib = SimpleNamespace(
+        SherpaOnnxCreateOfflineTts=_Fn(lambda _cfg: 505),
+        SherpaOnnxDestroyOfflineTts=_Fn(lambda _ptr: destroyed.__setitem__("tts", destroyed["tts"] + 1)),
+        SherpaOnnxOfflineTtsSampleRate=_Fn(lambda _ptr: 22050),
+        SherpaOnnxOfflineTtsNumSpeakers=_Fn(lambda _ptr: 1),
+        SherpaOnnxOfflineTtsGenerateWithConfig=_Fn(_gen),
+        SherpaOnnxDestroyOfflineTtsGeneratedAudio=_Fn(
+            lambda _ptr: destroyed.__setitem__("audio", destroyed["audio"] + 1)
+        ),
+    )
+
+    engine = SherpaOnnxTtsEngine(
+        runtime_dir=root,
+        model_path=root / "m.onnx",
+        lexicon_path=root / "lex.txt",
+        tokens_path=root / "tok.txt",
+        cdll_loader=lambda _p: fake_lib,
+    )
+    orig_validate = engine._validate_synthesis_params
+
+    def _track_validate(text: str, **kwargs: object) -> str:
+        res = orig_validate(text, **kwargs)  # type: ignore[arg-type]
+        if text == "Two.":
+            op2_entered.set()
+        return res
+
+    engine._validate_synthesis_params = _track_validate  # type: ignore[method-assign]
+    try:
+        shared_ev = threading.Event()
+        task1 = asyncio.create_task(engine.synthesize_async("One.", cancel_event=shared_ev))
+        await asyncio.to_thread(op1_in_native.wait, 2.0)
+        assert op1_in_native.is_set()
+        task2 = asyncio.create_task(engine.synthesize_async("Two.", cancel_event=shared_ev))
+        await asyncio.to_thread(op2_entered.wait, 2.0)
+        assert op2_entered.is_set()
+        shared_ev.set()
+        results = await asyncio.wait_for(asyncio.gather(task1, task2, return_exceptions=True), timeout=2.0)
+        assert len(results) == 2
+        for res in results:
+            assert isinstance(res, ValidationError)
+            assert "cancelled" in str(res).lower()
+        assert destroyed["audio"] == 1
+        assert engine._lock.acquire(blocking=False)
+        engine._lock.release()
+    finally:
+        engine._validate_synthesis_params = orig_validate  # type: ignore[method-assign]
         engine.close()
     assert destroyed == {"audio": 1, "tts": 1}
 
